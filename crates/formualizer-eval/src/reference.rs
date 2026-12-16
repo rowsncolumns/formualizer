@@ -127,6 +127,16 @@ pub fn combine_references(
     a: &ReferenceType,
     b: &ReferenceType,
 ) -> Result<ReferenceType, ExcelError> {
+    combine_references_on_sheet(a, b, None)
+}
+
+/// [`combine_references`] for a formula on `current_sheet`: an end that names no sheet is on that
+/// sheet, so `Sheet1!A1:INDEX(B1:B3,3)` written on Sheet1 is `Sheet1!A1:B3`.
+pub fn combine_references_on_sheet(
+    a: &ReferenceType,
+    b: &ReferenceType,
+    current_sheet: Option<&str>,
+) -> Result<ReferenceType, ExcelError> {
     // Extract sheet and bounds as (sheet, (sr, sc, er, ec))
     fn to_bounds(r: &ReferenceType) -> Option<SheetBounds> {
         match r {
@@ -158,11 +168,20 @@ pub fn combine_references(
         ExcelError::new(ExcelErrorKind::Ref).with_message("Unsupported reference for ':'")
     })?;
 
-    // Sheets must match (both None or equal Some)
-    if sheet_a != sheet_b {
+    // Sheets must match; an end with no sheet is on the formula's own.
+    let same_sheet = match (&sheet_a, &sheet_b, current_sheet) {
+        (Some(a), Some(b), _) => a.eq_ignore_ascii_case(b),
+        (None, None, _) => true,
+        (Some(named), None, Some(current)) | (None, Some(named), Some(current)) => {
+            named.eq_ignore_ascii_case(current)
+        }
+        _ => false,
+    };
+    if !same_sheet {
         return Err(ExcelError::new(ExcelErrorKind::Ref)
             .with_message("Cannot combine references across sheets"));
     }
+    let sheet_a = sheet_a.or(sheet_b);
 
     let sr = a_sr.min(b_sr);
     let sc = a_sc.min(b_sc);

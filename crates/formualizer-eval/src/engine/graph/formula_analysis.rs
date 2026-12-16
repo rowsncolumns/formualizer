@@ -32,6 +32,60 @@ enum UnresolvedNamePolicy {
 impl DependencyGraph {
     // Helper methods for formula analysis / dependency extraction.
 
+    /// The rectangles the range-operator expressions on `ast`'s left spine can cover (see
+    /// `range_envelope`), each as a reference node the walkers register like any written range.
+    fn range_operator_envelopes(
+        &self,
+        ast: &ASTNode,
+        current_sheet_id: SheetId,
+        local_scopes: &[FxHashSet<String>],
+    ) -> Vec<ASTNode> {
+        use crate::engine::named_range::NamedDefinition;
+        let cell = |cell: &CellRef| (cell.coord.row() + 1, cell.coord.col() + 1);
+        let name_definition = |name: &str| {
+            let key = name.to_ascii_uppercase();
+            if local_scopes.iter().rev().any(|scope| scope.contains(&key)) {
+                return None;
+            }
+            let (start, end) = match &self.resolve_name_entry(name, current_sheet_id)?.definition {
+                NamedDefinition::Cell(at) => (at, at),
+                NamedDefinition::Range(range) => (&range.start, &range.end),
+                _ => return None,
+            };
+            let ((start_row, start_col), (end_row, end_col)) = (cell(start), cell(end));
+            Some(ReferenceType::Range {
+                sheet: Some(self.sheet_name(start.sheet_id).to_string()),
+                start_row: Some(start_row),
+                start_col: Some(start_col),
+                end_row: Some(end_row),
+                end_col: Some(end_col),
+                start_row_abs: true,
+                start_col_abs: true,
+                end_row_abs: true,
+                end_col_abs: true,
+            })
+        };
+        let current_sheet = self.sheet_name(current_sheet_id);
+        crate::engine::range_envelope::range_operators_on_left_spine(ast)
+            .filter_map(|node| {
+                crate::engine::range_envelope::range_operator_envelope(
+                    node,
+                    current_sheet,
+                    &name_definition,
+                )
+            })
+            .map(|reference| {
+                ASTNode::new(
+                    ASTNodeType::Reference {
+                        original: String::new(),
+                        reference,
+                    },
+                    None,
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn extract_dependencies(
         &mut self,
         ast: &ASTNode,
@@ -337,6 +391,27 @@ impl DependencyGraph {
             super::super::arena::ast::AstNodeData::BinaryOp { .. } => {
                 // A chain is as deep as it is long: walk its left spine with a loop (FX-02).
                 let (bottom, spine) = self.data_store.binary_chain(ast_id);
+                if spine
+                    .iter()
+                    .any(|(_, op_id, _)| self.data_store.resolve_ast_string(*op_id) == ":")
+                    && let Some(tree) = self.data_store.retrieve_ast(ast_id, &self.sheet_reg)
+                {
+                    for envelope in
+                        self.range_operator_envelopes(&tree, current_sheet_id, local_scopes)
+                    {
+                        self.extract_dependencies_recursive(
+                            &envelope,
+                            current_sheet_id,
+                            dependencies,
+                            range_dependencies,
+                            created_placeholders,
+                            named_dependencies,
+                            unresolved_names,
+                            local_scopes,
+                            unresolved_name_policy,
+                        )?;
+                    }
+                }
                 let operands =
                     std::iter::once(bottom).chain(spine.into_iter().map(|(_, _, right)| right));
                 for operand in operands {
@@ -817,6 +892,19 @@ impl DependencyGraph {
                 }
             },
             ASTNodeType::BinaryOp { .. } => {
+                for envelope in self.range_operator_envelopes(ast, current_sheet_id, local_scopes) {
+                    self.extract_dependencies_recursive(
+                        &envelope,
+                        current_sheet_id,
+                        dependencies,
+                        range_dependencies,
+                        created_placeholders,
+                        named_dependencies,
+                        unresolved_names,
+                        local_scopes,
+                        unresolved_name_policy,
+                    )?;
+                }
                 // A chain is as deep as it is long: walk its left spine with a loop (FX-02).
                 let (bottom, spine) = ast.binary_chain();
                 let operands = std::iter::once(bottom)

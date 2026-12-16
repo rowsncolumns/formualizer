@@ -337,6 +337,48 @@ impl<'a> IngestPipeline<'a> {
         }
     }
 
+    /// The rectangles the range-operator expressions on `ast`'s left spine can cover (see
+    /// `range_envelope`): `A1:INDEX(B1:B3,n)` reads inside `A1:B3` whatever `n` is.
+    fn range_operator_envelopes(
+        &self,
+        ast: &ASTNode,
+        current_sheet_id: SheetId,
+        local_scopes: &[FxHashSet<String>],
+    ) -> Vec<ReferenceType> {
+        let name_definition = |name: &str| {
+            let key = name.to_ascii_uppercase();
+            if local_scopes.iter().rev().any(|scope| scope.contains(&key)) {
+                return None;
+            }
+            let (start, end) = match self.names.resolve(name, current_sheet_id)?.target {
+                NamedTarget::Cell(at) => (at, at),
+                NamedTarget::Range(range) => (range.start, range.end),
+                NamedTarget::Other => return None,
+            };
+            Some(ReferenceType::Range {
+                sheet: Some(self.sheet_registry.name(start.sheet_id).to_string()),
+                start_row: Some(start.coord.row() + 1),
+                start_col: Some(start.coord.col() + 1),
+                end_row: Some(end.coord.row() + 1),
+                end_col: Some(end.coord.col() + 1),
+                start_row_abs: true,
+                start_col_abs: true,
+                end_row_abs: true,
+                end_col_abs: true,
+            })
+        };
+        let current_sheet = self.sheet_registry.name(current_sheet_id);
+        crate::engine::range_envelope::range_operators_on_left_spine(ast)
+            .filter_map(|node| {
+                crate::engine::range_envelope::range_operator_envelope(
+                    node,
+                    current_sheet,
+                    &name_definition,
+                )
+            })
+            .collect()
+    }
+
     fn collect_dependencies_tree(
         &mut self,
         ast: &ASTNode,
@@ -348,9 +390,14 @@ impl<'a> IngestPipeline<'a> {
             ASTNodeType::Reference { reference, .. } => {
                 self.collect_reference(reference, current_sheet_id, plan, local_scopes)
             }
-            ASTNodeType::BinaryOp { .. } => ast.try_for_each_chain_operand(|operand| {
-                self.collect_dependencies_tree(operand, current_sheet_id, plan, local_scopes)
-            }),
+            ASTNodeType::BinaryOp { .. } => {
+                for envelope in self.range_operator_envelopes(ast, current_sheet_id, local_scopes) {
+                    self.collect_reference(&envelope, current_sheet_id, plan, local_scopes)?;
+                }
+                ast.try_for_each_chain_operand(|operand| {
+                    self.collect_dependencies_tree(operand, current_sheet_id, plan, local_scopes)
+                })
+            }
             ASTNodeType::UnaryOp { expr, .. } => {
                 self.collect_dependencies_tree(expr, current_sheet_id, plan, local_scopes)
             }

@@ -20,6 +20,7 @@ pub mod live_edges;
 pub mod live_graph;
 pub mod lookup_index_cache;
 pub mod plan;
+pub(crate) mod range_envelope;
 pub mod range_view;
 pub mod resource_ledger;
 pub mod resource_observability;
