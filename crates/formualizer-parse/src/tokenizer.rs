@@ -762,7 +762,8 @@ fn colon_joins_two_operands(value: &str, formula: &str, after: usize) -> bool {
     let left = value.rsplit('!').next().unwrap_or(value);
     let is_ident_byte =
         |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'\\');
-    if left.is_empty() || !left.bytes().all(is_ident_byte) {
+    // `A1.:B2` is a trim reference: the dot belongs to the operator.
+    if left.is_empty() || left.ends_with('.') || !left.bytes().all(is_ident_byte) {
         return false;
     }
     let bytes = formula.as_bytes();

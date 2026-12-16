@@ -2166,6 +2166,9 @@ mod tests {
                 "=Sheet1!A1:B2",
                 "=Sheet1:Sheet3!A1",
                 "=Jan:Dec!B2:C3",
+                "=A1.:B2",
+                "=A1:.B2",
+                "=A1.:.B2",
             ] {
                 let expected = vec![(
                     TokenType::Operand,
