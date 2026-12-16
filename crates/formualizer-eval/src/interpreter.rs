@@ -1,8 +1,8 @@
 use crate::{
+    CellRef,
     broadcast::{broadcast_shape, project_index},
     coercion,
     traits::{ArgumentHandle, DefaultFunctionContext, EvaluationContext},
-    CellRef,
 };
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType};
@@ -417,7 +417,7 @@ impl<'a> Interpreter<'a> {
             ASTNodeType::BinaryOp { op, left, right } if op == ":" => {
                 let lref = self.evaluate_ast_as_reference(left)?;
                 let rref = self.evaluate_ast_as_reference(right)?;
-                crate::reference::combine_references(&lref, &rref)
+                self.range_reference_operands(&lref, &rref)
             }
             ASTNodeType::BinaryOp { op, left, right } if op == " " => {
                 let lref = self.evaluate_ast_as_reference(left)?;
@@ -506,7 +506,7 @@ impl<'a> Interpreter<'a> {
                 let rref =
                     self.evaluate_arena_ast_as_reference(*right_id, data_store, sheet_registry)?;
                 if op == ":" {
-                    crate::reference::combine_references(&lref, &rref)
+                    self.range_reference_operands(&lref, &rref)
                 } else {
                     self.intersect_reference_operands(&lref, &rref)
                 }
@@ -567,6 +567,18 @@ impl<'a> Interpreter<'a> {
         let left = self.concrete_reference_for_set_op(left)?;
         let right = self.concrete_reference_for_set_op(right)?;
         crate::reference::intersect_references(&left, &right, self.current_sheet)
+    }
+
+    /// The range operator `:` over two evaluated ends: the rectangle spanning both. An end may be
+    /// a defined name or a table (`A1:Last`), and an end that names no sheet is on the formula's.
+    fn range_reference_operands(
+        &self,
+        left: &ReferenceType,
+        right: &ReferenceType,
+    ) -> Result<ReferenceType, ExcelError> {
+        let left = self.concrete_reference_for_set_op(left)?;
+        let right = self.concrete_reference_for_set_op(right)?;
+        crate::reference::combine_references_on_sheet(&left, &right, Some(self.current_sheet))
     }
 
     fn concrete_reference_for_set_op(
@@ -947,7 +959,7 @@ impl<'a> Interpreter<'a> {
                         data_store,
                         sheet_registry,
                     )?;
-                    return match crate::reference::combine_references(&lref, &rref) {
+                    return match self.range_reference_operands(&lref, &rref) {
                         Ok(_r) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                             ExcelError::new(ExcelErrorKind::Ref).with_message(
                                 "Reference produced by ':' cannot be used directly as a value",
@@ -1673,7 +1685,7 @@ impl<'a> Interpreter<'a> {
                 // Compute a combined reference; in value context return #REF! for now.
                 let lref = self.evaluate_ast_as_reference(left)?;
                 let rref = self.evaluate_ast_as_reference(right)?;
-                match crate::reference::combine_references(&lref, &rref) {
+                match self.range_reference_operands(&lref, &rref) {
                     Ok(_r) => Err(ExcelError::new(ExcelErrorKind::Ref).with_message(
                         "Reference produced by ':' cannot be used directly as a value",
                     )),

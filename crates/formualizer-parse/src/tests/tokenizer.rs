@@ -2120,6 +2120,67 @@ mod tests {
         }
 
         #[test]
+        fn colon_before_a_call_is_op() {
+            // =A1:OFFSET(A1,0,1) is a range from A1 to what OFFSET returns, not a call of a
+            // function named `A1:OFFSET` (rowsncolumns/spreadsheet#2656).
+            let expected = vec![
+                (TokenType::Operand, TokenSubType::Range, "A1".to_string()),
+                (TokenType::OpInfix, TokenSubType::None, ":".to_string()),
+                (TokenType::Func, TokenSubType::Open, "OFFSET(".to_string()),
+                (TokenType::Operand, TokenSubType::Range, "A1".to_string()),
+                (TokenType::Sep, TokenSubType::Arg, ",".to_string()),
+                (TokenType::Operand, TokenSubType::Number, "0".to_string()),
+                (TokenType::Sep, TokenSubType::Arg, ",".to_string()),
+                (TokenType::Operand, TokenSubType::Number, "1".to_string()),
+                (TokenType::Func, TokenSubType::Close, ")".to_string()),
+            ];
+            assert_eq!(classic_non_ws("=A1:OFFSET(A1,0,1)"), expected);
+            assert_eq!(span_non_ws("=A1:OFFSET(A1,0,1)"), expected);
+        }
+
+        #[test]
+        fn colon_beside_a_name_is_op() {
+            for (formula, left, right) in [
+                ("=A1:Last", "A1", "Last"),
+                ("=First:Last", "First", "Last"),
+                ("=First:B2", "First", "B2"),
+                ("=Sheet1!A1:Last", "Sheet1!A1", "Last"),
+            ] {
+                let expected = vec![
+                    (TokenType::Operand, TokenSubType::Range, left.to_string()),
+                    (TokenType::OpInfix, TokenSubType::None, ":".to_string()),
+                    (TokenType::Operand, TokenSubType::Range, right.to_string()),
+                ];
+                assert_eq!(classic_non_ws(formula), expected, "{formula}");
+                assert_eq!(span_non_ws(formula), expected, "{formula}");
+            }
+        }
+
+        #[test]
+        fn colon_between_plain_corners_or_sheets_is_not_op() {
+            for formula in [
+                "=A1:B2",
+                "=A:C",
+                "=$A$1:$XFD$9",
+                "=1:3",
+                "=Sheet1!A1:B2",
+                "=Sheet1:Sheet3!A1",
+                "=Jan:Dec!B2:C3",
+                "=A1.:B2",
+                "=A1:.B2",
+                "=A1.:.B2",
+            ] {
+                let expected = vec![(
+                    TokenType::Operand,
+                    TokenSubType::Range,
+                    formula[1..].to_string(),
+                )];
+                assert_eq!(classic_non_ws(formula), expected, "{formula}");
+                assert_eq!(span_non_ws(formula), expected, "{formula}");
+            }
+        }
+
+        #[test]
         fn colon_inside_simple_range_is_not_op() {
             // =A1:B2 still tokenizes as a single Operand:Range.
             let expected = vec![(TokenType::Operand, TokenSubType::Range, "A1:B2".to_string())];

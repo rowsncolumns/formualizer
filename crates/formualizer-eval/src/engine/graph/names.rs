@@ -368,7 +368,7 @@ impl DependencyGraph {
 
         if let Some(dependents) = dependents_to_dirty {
             // Mark all dependents as dirty
-            for vertex_id in dependents {
+            for &vertex_id in &dependents {
                 self.mark_vertex_dirty(vertex_id);
             }
 
@@ -404,6 +404,20 @@ impl DependencyGraph {
                     self.rebuild_name_dependencies(vertex, &definition_snapshot, scope_value);
                 if !referenced_names.is_empty() {
                     self.attach_vertex_to_names(vertex, &referenced_names);
+                }
+            }
+
+            // A range that ends in the name (`A1:Last`) is registered as the rectangle spanning
+            // the cells the name stood for: register it again for the cells it stands for now.
+            for vertex_id in dependents {
+                if matches!(
+                    self.store.kind(vertex_id),
+                    VertexKind::FormulaScalar | VertexKind::FormulaArray
+                ) && let Some(ast) = self.get_formula(vertex_id)
+                    && crate::engine::range_envelope::has_range_operator(&ast)
+                {
+                    self.rebuild_formula_dependencies(vertex_id, &ast);
+                    self.mark_vertex_dirty(vertex_id);
                 }
             }
 

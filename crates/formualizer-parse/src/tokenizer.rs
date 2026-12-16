@@ -727,6 +727,70 @@ fn next_starts_reference_expression(formula: &str, mut offset: usize) -> bool {
     matches!(bytes[offset], b'(' | b'[' | b'\'' | b'$') || bytes[offset].is_ascii_alphabetic()
 }
 
+/// A cell, column or row corner as one side of a plain range token: `A1`, `$B$2`, `C`, `7`.
+fn is_plain_range_corner(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let letters_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let letters = i - letters_start;
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let digits = i - digits_start;
+    i == bytes.len() && letters <= 3 && (letters > 0 || digits > 0)
+}
+
+/// Whether the `:` after the pending token `value` is the range operator between two operands
+/// rather than the inside of one range token. It is when its right side is a call
+/// (`A1:OFFSET(A1,0,1)`, `A1:INDEX(B:B,3)`), or when either side is a name rather than a cell,
+/// column or row (`A1:Last`, `First:Last`): a range token holds two plain corners and nothing
+/// else. `after` is the offset past the colon.
+fn colon_joins_two_operands(value: &str, formula: &str, after: usize) -> bool {
+    if value.contains('[') {
+        return false;
+    }
+    let left = value.rsplit('!').next().unwrap_or(value);
+    let is_ident_byte =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'\\');
+    // `A1.:B2` is a trim reference: the dot belongs to the operator.
+    if left.is_empty() || left.ends_with('.') || !left.bytes().all(is_ident_byte) {
+        return false;
+    }
+    let bytes = formula.as_bytes();
+    let mut end = after;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    let right = &formula[after..end];
+    let starts_a_name = |text: &str| {
+        text.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'\\'))
+    };
+    if !starts_a_name(right) {
+        return false;
+    }
+    match bytes.get(end) {
+        Some(b'(') => true,
+        // A sheet qualifier, a 3-D sheet span, a structured reference or a further corner.
+        Some(b'!' | b'\'' | b'[' | b':') => false,
+        _ => {
+            (starts_a_name(left) || is_plain_range_corner(left))
+                && (!is_plain_range_corner(left) || !is_plain_range_corner(right))
+        }
+    }
+}
+
 fn next_reference_has_sheet_qualifier(formula: &str, mut offset: usize) -> bool {
     let bytes = formula.as_bytes();
     while offset < bytes.len() && matches!(bytes[offset], b' ' | b'\n') {
@@ -1337,6 +1401,7 @@ impl<'a> SpanTokenizer<'a> {
                 return false;
             }
             return reference_value_contains_range_colon(value)
+                || colon_joins_two_operands(value, self.formula.as_ref(), self.offset + 1)
                 || (value.contains('[')
                     && !(is_external_sheet_qualified(value)
                         && next_is_plain_corner(self.formula.as_ref(), self.offset + 1)))
@@ -2110,6 +2175,7 @@ impl Tokenizer {
                 return false;
             }
             return reference_value_contains_range_colon(value)
+                || colon_joins_two_operands(value, self.formula.as_ref(), self.offset + 1)
                 || (value.contains('[')
                     && !(is_external_sheet_qualified(value)
                         && next_is_plain_corner(self.formula.as_ref(), self.offset + 1)))
