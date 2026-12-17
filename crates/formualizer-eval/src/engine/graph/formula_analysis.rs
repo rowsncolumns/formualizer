@@ -65,14 +65,28 @@ impl DependencyGraph {
                 end_col_abs: true,
             })
         };
+        let table_range = |name: &str| {
+            let range = &self.resolve_table_entry(name)?.range;
+            Some(ReferenceType::Range {
+                sheet: Some(self.sheet_name(range.start.sheet_id).to_string()),
+                start_row: Some(range.start.coord.row() + 1),
+                start_col: Some(range.start.coord.col() + 1),
+                end_row: Some(range.end.coord.row() + 1),
+                end_col: Some(range.end.coord.col() + 1),
+                start_row_abs: true,
+                start_col_abs: true,
+                end_row_abs: true,
+                end_col_abs: true,
+            })
+        };
+        let ends = crate::engine::range_envelope::Ends {
+            name: &name_definition,
+            table: &table_range,
+        };
         let current_sheet = self.sheet_name(current_sheet_id);
         crate::engine::range_envelope::range_operators_on_left_spine(ast)
             .filter_map(|node| {
-                crate::engine::range_envelope::range_operator_envelope(
-                    node,
-                    current_sheet,
-                    &name_definition,
-                )
+                crate::engine::range_envelope::range_operator_envelope(node, current_sheet, &ends)
             })
             .map(|reference| {
                 ASTNode::new(

@@ -148,6 +148,19 @@ impl DependencyGraph {
             existing.totals_row = totals_row;
         }
 
+        // A range that ends in the table (`Table1[Amount]:E5`) is registered as the rectangle
+        // spanning the cells the table covered: register it again for the cells it covers now.
+        for dependent in self.get_dependents(vertex) {
+            if matches!(
+                self.store.kind(dependent),
+                VertexKind::FormulaScalar | VertexKind::FormulaArray
+            ) && let Some(ast) = self.get_formula(dependent)
+                && crate::engine::range_envelope::has_range_operator(&ast)
+            {
+                self.rebuild_formula_dependencies(dependent, &ast);
+            }
+        }
+
         // Propagate to dependents.
         self.mark_dirty(vertex);
         self.bump_symbol_revision();

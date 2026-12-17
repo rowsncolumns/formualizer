@@ -6,6 +6,10 @@
 //! rectangle beside the operands' own precedents, and the formula follows every cell it can
 //! read without being volatile (rowsncolumns/spreadsheet#2656).
 //!
+//! A table at an end (`Table1[Amount]:E5`) counts as the whole table, whatever part of it the
+//! reference names: the rectangle then covers every cell the range can read
+//! (rowsncolumns/spreadsheet#2679).
+//!
 //! An end whose cells cannot be bounded this way (`OFFSET` and `INDIRECT`, both volatile, or
 //! any call but `INDEX`) yields no rectangle, and the formula keeps only its operands'
 //! precedents.
@@ -39,10 +43,15 @@ fn span(a: Envelope, b: Envelope, current_sheet: &str) -> Option<Envelope> {
     ))
 }
 
-fn of_reference(
-    reference: &ReferenceType,
-    name_definition: &dyn Fn(&str) -> Option<ReferenceType>,
-) -> Option<Envelope> {
+/// What the walkers know of the workbook: the cell or range a defined name stands for (`None`
+/// for a `LET` / `LAMBDA` local, a constant, a formula or an undefined name), and the range a
+/// table covers, header and totals rows included (`None` for no such table).
+pub(crate) struct Ends<'a> {
+    pub(crate) name: &'a dyn Fn(&str) -> Option<ReferenceType>,
+    pub(crate) table: &'a dyn Fn(&str) -> Option<ReferenceType>,
+}
+
+fn of_reference(reference: &ReferenceType, ends: &Ends) -> Option<Envelope> {
     match reference {
         ReferenceType::Cell {
             sheet, row, col, ..
@@ -58,31 +67,34 @@ fn of_reference(
             end_col,
             ..
         } => Some((sheet.clone(), (*start_row, *start_col, *end_row, *end_col))),
-        ReferenceType::NamedRange(name) => match name_definition(name)? {
-            defined @ (ReferenceType::Cell { .. } | ReferenceType::Range { .. }) => {
-                of_reference(&defined, name_definition)
+        // A bare table name reads as the table (`Table1:E5`).
+        ReferenceType::NamedRange(name) => {
+            match (ends.name)(name).or_else(|| (ends.table)(name))? {
+                defined @ (ReferenceType::Cell { .. } | ReferenceType::Range { .. }) => {
+                    of_reference(&defined, ends)
+                }
+                _ => None,
             }
+        }
+        ReferenceType::Table(table) => match (ends.table)(&table.name)? {
+            range @ ReferenceType::Range { .. } => of_reference(&range, ends),
             _ => None,
         },
         _ => None,
     }
 }
 
-fn of_node(
-    node: &ASTNode,
-    current_sheet: &str,
-    name_definition: &dyn Fn(&str) -> Option<ReferenceType>,
-) -> Option<Envelope> {
+fn of_node(node: &ASTNode, current_sheet: &str, ends: &Ends) -> Option<Envelope> {
     match &node.node_type {
-        ASTNodeType::Reference { reference, .. } => of_reference(reference, name_definition),
+        ASTNodeType::Reference { reference, .. } => of_reference(reference, ends),
         ASTNodeType::BinaryOp { op, left, right } if op == ":" => span(
-            of_node(left, current_sheet, name_definition)?,
-            of_node(right, current_sheet, name_definition)?,
+            of_node(left, current_sheet, ends)?,
+            of_node(right, current_sheet, ends)?,
             current_sheet,
         ),
         // `INDEX` returns a part of the reference it is given.
         ASTNodeType::Function { name, args } if name.eq_ignore_ascii_case("INDEX") => {
-            of_node(args.first()?, current_sheet, name_definition)
+            of_node(args.first()?, current_sheet, ends)
         }
         _ => None,
     }
@@ -91,13 +103,10 @@ fn of_node(
 /// For `node` a range-operator expression (`left:right`): the rectangle that spans every cell
 /// its two ends can name, as a range reference. `None` for any other node and for an end that
 /// cannot be bounded.
-///
-/// `name_definition` answers the cell or range a defined name stands for, and `None` for a name
-/// that is a `LET` / `LAMBDA` local, a constant, a formula or undefined.
 pub(crate) fn range_operator_envelope(
     node: &ASTNode,
     current_sheet: &str,
-    name_definition: &dyn Fn(&str) -> Option<ReferenceType>,
+    ends: &Ends,
 ) -> Option<ReferenceType> {
     let ASTNodeType::BinaryOp { op, .. } = &node.node_type else {
         return None;
@@ -105,8 +114,7 @@ pub(crate) fn range_operator_envelope(
     if op != ":" {
         return None;
     }
-    let (sheet, (start_row, start_col, end_row, end_col)) =
-        of_node(node, current_sheet, name_definition)?;
+    let (sheet, (start_row, start_col, end_row, end_col)) = of_node(node, current_sheet, ends)?;
     Some(ReferenceType::Range {
         sheet,
         start_row,
