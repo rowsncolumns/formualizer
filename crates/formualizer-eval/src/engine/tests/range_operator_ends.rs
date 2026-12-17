@@ -6,7 +6,7 @@
 
 use crate::engine::named_range::{NameScope, NamedDefinition};
 use crate::engine::{Engine, EvalConfig};
-use crate::reference::{CellRef, Coord};
+use crate::reference::{CellRef, Coord, RangeRef};
 use crate::test_workbook::TestWorkbook;
 use formualizer_common::LiteralValue;
 use formualizer_parse::parser::parse;
@@ -172,4 +172,103 @@ fn formulas_loaded_in_a_batch_follow_the_cells_inside_the_range() {
     for (i, formula) in formulas.iter().enumerate() {
         assert_num(&e, i as u32 + 1, 5, 140.0, formula);
     }
+}
+
+fn put(engine: &mut Engine<TestWorkbook>, row: u32, col: u32, v: f64) {
+    engine
+        .set_cell_value("Sheet1", row, col, LiteralValue::Number(v))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+}
+
+fn table_range(engine: &Engine<TestWorkbook>, rows: (u32, u32), col: u32) -> RangeRef {
+    let sheet = engine.sheet_id("Sheet1").unwrap();
+    RangeRef::new(
+        CellRef::new(sheet, Coord::from_excel(rows.0, col, true, true)),
+        CellRef::new(sheet, Coord::from_excel(rows.1, col, true, true)),
+    )
+}
+
+/// `A:5` is column A to row 5: rows 1 to 5 of every column in use. `5:A` is from A5 down. A
+/// formula over either follows every cell of what it reads, not the one line its text names
+/// (rowsncolumns/spreadsheet#2679).
+#[test]
+fn a_column_beside_a_row_follows_the_rectangle_it_reads() {
+    let mut e = engine();
+    put(&mut e, 5, 5, 5.0);
+    set(&mut e, 8, 7, "=SUM(A:5)");
+    set(&mut e, 9, 7, "=SUM(5:A)");
+    e.evaluate_all().unwrap();
+    assert_num(&e, 8, 7, 45.0, "A:5");
+    assert_num(&e, 9, 7, 0.0, "5:A");
+
+    put(&mut e, 3, 4, 7.0);
+    assert_num(
+        &e,
+        8,
+        7,
+        52.0,
+        "A:5 after D3, inside the rectangle and outside column A",
+    );
+    put(&mut e, 4, 5, 100.0);
+    assert_num(&e, 8, 7, 152.0, "A:5 after E4");
+    put(&mut e, 6, 4, 1000.0);
+    assert_num(&e, 8, 7, 152.0, "A:5 after D6, below the rectangle");
+    put(&mut e, 3, 1, 10000.0);
+    assert_num(&e, 8, 7, 10149.0, "A:5 after A3");
+
+    put(&mut e, 7, 1, 2.0);
+    assert_num(&e, 9, 7, 2.0, "5:A after A7");
+    put(&mut e, 5, 1, 3.0);
+    assert_num(&e, 9, 7, 5.0, "5:A after A5");
+    assert_num(&e, 8, 7, 10152.0, "A:5 after A5");
+}
+
+/// A range with a table at an end reads the rectangle spanning the table's part and the other
+/// end; a formula over it follows every cell inside, and the table's growth
+/// (rowsncolumns/spreadsheet#2679).
+#[test]
+fn a_range_with_a_table_at_an_end_follows_the_rectangle_it_reads() {
+    let mut e = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    e.set_cell_value("Sheet1", 1, 3, LiteralValue::Text("Amount".into()))
+        .unwrap();
+    let range = table_range(&e, (1, 2), 3);
+    e.define_table("Table1", range, true, vec!["Amount".into()], false)
+        .unwrap();
+    put(&mut e, 5, 5, 5.0);
+    set(&mut e, 7, 1, "=SUM(Table1[Amount]:E5)");
+    e.evaluate_all().unwrap();
+    assert_num(&e, 7, 1, 5.0, "Table1[Amount]:E5");
+
+    put(&mut e, 5, 4, 7.0);
+    assert_num(&e, 7, 1, 12.0, "after D5, inside C2:E5 and in no table");
+    put(&mut e, 2, 3, 1.0);
+    assert_num(&e, 7, 1, 13.0, "after C2, in the table");
+
+    // The table moves down a row: the range reads C3:E5, then follows a cell of it.
+    let range = table_range(&e, (2, 3), 3);
+    e.update_table("Table1", range, true, vec!["Amount".into()], false)
+        .unwrap();
+    e.evaluate_all().unwrap();
+    assert_num(&e, 7, 1, 12.0, "the table one row lower");
+    put(&mut e, 4, 4, 20.0);
+    assert_num(&e, 7, 1, 32.0, "after D4, inside C3:E5");
+
+    // And grows a column to the left: the range reads B3:E5.
+    let sheet = e.sheet_id("Sheet1").unwrap();
+    let wider = RangeRef::new(
+        CellRef::new(sheet, Coord::from_excel(2, 2, true, true)),
+        CellRef::new(sheet, Coord::from_excel(3, 3, true, true)),
+    );
+    e.update_table(
+        "Table1",
+        wider,
+        true,
+        vec!["Key".into(), "Amount".into()],
+        false,
+    )
+    .unwrap();
+    e.evaluate_all().unwrap();
+    put(&mut e, 4, 3, 300.0);
+    assert_num(&e, 7, 1, 332.0, "after C4, inside C3:E5");
 }

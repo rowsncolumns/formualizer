@@ -1,5 +1,29 @@
 use super::*;
 
+/// Which stripes a range that is open on some side registers its reader under: `(by its
+/// columns, by its rows)`. Neither or both: the range is taken by its rectangle.
+///
+/// An open START is the first row or column; an open END is the last one in use, which no
+/// index names. So a range open at its END on one axis alone is registered by the lines of the
+/// other axis: `A:5` (column A to row 5: rows 1 to 5 of every column in use) by its rows, and
+/// `5:A` (from A5 down) by its column. Taken by its rectangle, such a range's open end
+/// collapsed onto its start, and a write inside it but outside that one line was missed
+/// (rowsncolumns/spreadsheet#2679).
+pub(super) fn stripe_axes(
+    s_row: Option<u32>,
+    e_row: Option<u32>,
+    s_col: Option<u32>,
+    e_col: Option<u32>,
+) -> (bool, bool) {
+    let col_stripes = (s_row.is_none() && e_row.is_none())
+        || (s_col.is_some() && e_col.is_some() && (s_row.is_none() || e_row.is_none()))
+        || (e_row.is_none() && e_col.is_some());
+    let row_stripes = (s_col.is_none() && e_col.is_none())
+        || (s_row.is_some() && e_row.is_some() && (s_col.is_none() || e_col.is_none()))
+        || (e_col.is_none() && e_row.is_some());
+    (col_stripes, row_stripes)
+}
+
 impl DependencyGraph {
     /// Public wrapper to add range-dependent edges.
     pub fn add_range_edges(
@@ -149,10 +173,7 @@ impl DependencyGraph {
                 self.record_self_loop(dependent);
             }
 
-            let col_stripes = (s_row.is_none() && e_row.is_none())
-                || (s_col.is_some() && e_col.is_some() && (s_row.is_none() || e_row.is_none()));
-            let row_stripes = (s_col.is_none() && e_col.is_none())
-                || (s_row.is_some() && e_row.is_some() && (s_col.is_none() || e_col.is_none()));
+            let (col_stripes, row_stripes) = stripe_axes(s_row, e_row, s_col, e_col);
 
             if col_stripes && !row_stripes {
                 let sc = s_col.unwrap_or(0);
@@ -367,10 +388,7 @@ impl DependencyGraph {
                 self.record_self_loop(dependent);
             }
 
-            let col_stripes = (s_row.is_none() && e_row.is_none())
-                || (s_col.is_some() && e_col.is_some() && (s_row.is_none() || e_row.is_none()));
-            let row_stripes = (s_col.is_none() && e_col.is_none())
-                || (s_row.is_some() && e_row.is_some() && (s_col.is_none() || e_col.is_none()));
+            let (col_stripes, row_stripes) = stripe_axes(s_row, e_row, s_col, e_col);
 
             if col_stripes && !row_stripes {
                 let sc = s_col.unwrap_or(0);

@@ -3423,10 +3423,8 @@ impl DependencyGraph {
 
                 let mut keys_to_clean = FxHashSet::default();
 
-                let col_stripes = (s_row.is_none() && e_row.is_none())
-                    || (s_col.is_some() && e_col.is_some() && (s_row.is_none() || e_row.is_none()));
-                let row_stripes = (s_col.is_none() && e_col.is_none())
-                    || (s_row.is_some() && e_row.is_some() && (s_col.is_none() || e_col.is_none()));
+                let (col_stripes, row_stripes) =
+                    range_deps::stripe_axes(s_row, e_row, s_col, e_col);
 
                 if col_stripes && !row_stripes {
                     let sc = s_col.unwrap_or(0);
