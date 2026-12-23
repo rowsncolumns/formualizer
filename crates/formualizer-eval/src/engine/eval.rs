@@ -3445,7 +3445,12 @@ where
     /// redirty). Replaces the bare `graph.redirty_volatiles()` call at every
     /// evaluation-flow exit; must run AFTER the flow's `clear_dirty_flags`.
     fn redirty_for_next_recalc(&mut self) {
-        self.graph.redirty_volatiles();
+        self.redirty_for_next_recalc_as(false);
+    }
+
+    /// [`Self::redirty_for_next_recalc`]; `fed` as [`DependencyGraph::redirty_volatiles`] has it.
+    fn redirty_for_next_recalc_as(&mut self, fed: bool) {
+        self.graph.redirty_volatiles(fed);
         let pending = std::mem::take(&mut self.pending_iterative_redirty);
         // Refresh the §4-persistence snapshot: these final values survive
         // structural edits that clear the computed overlay (the only value
@@ -3843,6 +3848,7 @@ where
     pub fn add_sheet(&mut self, name: &str) -> Result<SheetId, ExcelError> {
         let id = self.graph.add_sheet(name)?;
         self.ensure_arrow_sheet(name);
+        self.note_sheet_list_changed();
         // Adding a sheet does not change any existing span result or dependency.
         self.mark_topology_edited();
         Ok(id)
@@ -3884,8 +3890,17 @@ where
             })
             .collect::<Vec<_>>();
         self.graph.mark_vertices_dirty_batch(&duplicated_formulas);
+        self.note_sheet_list_changed();
         self.mark_topology_edited();
         Ok(new_id)
+    }
+
+    /// A sheet was added or renamed. What reads the list of sheets is dirtied where a
+    /// recalculation is narrow; a wide one is left as it was, and may keep such a value.
+    fn note_sheet_list_changed(&mut self) {
+        if self.config.narrow_recalculation {
+            self.graph.mark_readers_of_the_sheet_list_dirty();
+        }
     }
 
     fn ensure_arrow_sheet(&mut self, name: &str) {
@@ -3935,13 +3950,23 @@ where
         // lifecycle operations do not collapse the whole FormulaPlane.
         self.demote_spans_preserving_computed_overlays(sheet_id, Region::whole_sheet(sheet_id))
             .map_err(Self::editor_error_to_excel)?;
+        let narrow = self.config.narrow_recalculation && !self.graph.is_default_sheet(sheet_id);
+        if narrow {
+            self.graph.mark_readers_of_sheet_scope_dirty(sheet_id);
+        }
         self.graph.remove_sheet(sheet_id)?;
         self.arrow_sheets.sheets.retain(|s| s.name.as_ref() != name);
-        // Sheet removal can change cross-sheet refs, names, and default-sheet
-        // resolution. Until those domains have a complete exact dependency
-        // proof, retain the documented graph-owned global invalidation.
-        self.clear_all_computed_overlays();
-        self.mark_all_formula_vertices_dirty();
+        if narrow {
+            // The graph dirtied what read a cell, a range, a table or a name of the sheet. What is
+            // left is what reads the sheets themselves.
+            self.graph.mark_readers_of_the_sheet_list_dirty();
+        } else {
+            // Sheet removal can change cross-sheet refs, names, and default-sheet
+            // resolution. Until those domains have a complete exact dependency
+            // proof, retain the documented graph-owned global invalidation.
+            self.clear_all_computed_overlays();
+            self.mark_all_formula_vertices_dirty();
+        }
         self.clear_staged_formulas_for_sheet(&name);
         if self.row_visibility.remove(&sheet_id).is_some() {
             self.invalidate_row_visibility_mask_cache();
@@ -3994,6 +4019,7 @@ where
                 for v_id in sheet_vertices {
                     self.graph.mark_vertex_dirty(v_id);
                 }
+                self.note_sheet_list_changed();
                 // Sheet rename preserves SheetId and therefore formula dependencies.
                 self.mark_topology_edited();
                 Ok(())
@@ -20725,6 +20751,17 @@ where
         &mut self,
         delta: &mut DeltaCollector,
     ) -> Result<EvalResult, ExcelError> {
+        let result = self.evaluate_all_with_delta_collector_inner(delta);
+        if result.is_err() {
+            self.graph.wake_every_volatile_fed();
+        }
+        result
+    }
+
+    fn evaluate_all_with_delta_collector_inner(
+        &mut self,
+        delta: &mut DeltaCollector,
+    ) -> Result<EvalResult, ExcelError> {
         self.begin_evaluation_request();
         let _source_cache = self.source_cache_session();
         if self.config.defer_graph_building {
@@ -20749,6 +20786,8 @@ where
             .enable_virtual_dep_telemetry
             .then(|| self.start_virtual_dep_telemetry());
 
+        let skip_unchanged = self.config.narrow_recalculation && delta.mode != DeltaMode::Off;
+
         loop {
             let to_evaluate = self.graph.get_evaluation_vertices();
             if to_evaluate.is_empty() {
@@ -20765,6 +20804,16 @@ where
                 Self::accumulate_schedule_meta(t, &meta);
             }
 
+            // Formulas a volatile one feeds, left out until an input of theirs changes.
+            let mut waiting = if skip_unchanged {
+                to_evaluate
+                    .iter()
+                    .filter(|&&id| self.graph.waits_for_a_changed_input(id))
+                    .count()
+            } else {
+                0
+            };
+
             for &unit in &schedule.units {
                 match unit {
                     ScheduleUnit::Cycle(i) => {
@@ -20777,6 +20826,41 @@ where
                         {
                             cycle_errors += 1;
                         }
+                        if waiting > 0 {
+                            let woken = self.graph.wake_volatile_fed(&[], schedule.unit_cycle(i));
+                            waiting = waiting.saturating_sub(woken);
+                        }
+                    }
+                    ScheduleUnit::Layer(i) if waiting > 0 => {
+                        let layer = super::scheduler::Layer {
+                            vertices: (schedule.unit_layer(i).vertices.iter().copied())
+                                .filter(|&id| !self.graph.waits_for_a_changed_input(id))
+                                .collect(),
+                        };
+                        if layer.vertices.is_empty() {
+                            continue;
+                        }
+                        let recorded = delta.recorded();
+                        let before = self.held_values(&layer.vertices);
+                        computed_vertices +=
+                            if self.thread_pool.is_some() && layer.vertices.len() > 1 {
+                                self.evaluate_layer_parallel_with_delta(&layer, delta)?
+                            } else {
+                                self.evaluate_layer_sequential_with_delta(&layer, delta)?
+                            };
+                        // A formula whose value is not exactly the one it had; a name's is not
+                        // compared, and counts as changed.
+                        let changed: Vec<VertexId> = (layer.vertices.iter().copied())
+                            .zip(before.iter().zip(self.held_values(&layer.vertices)))
+                            .filter(|(_, (was, is))| {
+                                !matches!((was, is), (Some(was), Some(is)) if exactly_equal(was, is))
+                            })
+                            .map(|(id, _)| id)
+                            .collect();
+                        let woken = self
+                            .graph
+                            .wake_volatile_fed(&delta.changed_since(recorded), &changed);
+                        waiting = waiting.saturating_sub(woken);
                     }
                     ScheduleUnit::Layer(i) => {
                         let layer = schedule.unit_layer(i);
@@ -20801,13 +20885,26 @@ where
             for v in &changed_vertices {
                 self.graph.set_dirty(*v, true);
             }
-            let respill_continue =
-                !respill_redirtied.is_empty() && respill_passes < MAX_RESPILL_PASSES;
+            // An offset or an address in text may read a cell a spill filled after it was
+            // evaluated, and no edge says so. An array that stands moves nothing, so this ends.
+            let moved_under_dynamic = skip_unchanged
+                && self.graph.take_respill_moved()
+                && to_evaluate.iter().any(|&v| self.graph.is_dynamic(v));
+            let respill_continue = (moved_under_dynamic || !respill_redirtied.is_empty())
+                && respill_passes < MAX_RESPILL_PASSES;
             if respill_continue {
                 respill_passes += 1;
                 for v in &respill_redirtied {
                     self.graph.set_dirty(*v, true);
                 }
+            }
+            if skip_unchanged && (respill_continue || !changed_vertices.is_empty()) {
+                let again: Vec<VertexId> = changed_vertices
+                    .iter()
+                    .chain(respill_redirtied.iter().filter(|_| respill_continue))
+                    .copied()
+                    .collect();
+                self.graph.feed_from(&again);
             }
 
             if changed_vertices.is_empty() {
@@ -20837,7 +20934,7 @@ where
             self.last_virtual_dep_telemetry = t;
         }
 
-        self.redirty_for_next_recalc();
+        self.redirty_for_next_recalc_as(skip_unchanged);
         self.recalc_epoch = self.recalc_epoch.wrapping_add(1);
 
         Ok(EvalResult {
@@ -25364,6 +25461,23 @@ where
     }
 }
 
+/// Whether two values are the same to anything that reads them: `==`, but 0 is not -0, and a NaN
+/// equals nothing.
+fn exactly_equal(a: &LiteralValue, b: &LiteralValue) -> bool {
+    match (a, b) {
+        (LiteralValue::Number(a), LiteralValue::Number(b)) => {
+            a.to_bits() == b.to_bits() && !a.is_nan()
+        }
+        (LiteralValue::Array(a), LiteralValue::Array(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| exactly_equal(a, b))
+                })
+        }
+        _ => a == b,
+    }
+}
+
 // ── Effects pipeline (ticket 603) ──────────────────────────────────────────
 //
 // Compute → Plan → Apply separation for evaluation side-effects.
@@ -25595,6 +25709,19 @@ where
                     .cloned()
                     .unwrap_or(LiteralValue::Empty);
 
+                // The array stands over the cells it already fills, with the values they hold.
+                // Clearing and writing them again would dirty every reader of them.
+                if self.config.narrow_recalculation
+                    && preempted.is_empty()
+                    && self.spill_stands(vertex_id, &targets, &rows)
+                {
+                    self.spill_mgr.release_owner(vertex_id);
+                    return Ok(vec![Effect::WriteCell {
+                        vertex_id,
+                        value: top_left,
+                    }]);
+                }
+
                 let mut effects = Vec::new();
                 // Preempted anchors vacate first, so the commit's own plan finds their cells free.
                 let mut preempted: Vec<VertexId> = preempted.into_iter().collect();
@@ -25629,6 +25756,44 @@ where
                 self.plan_spill_error_effects(vertex_id, &msg, h, w)
             }
         }
+    }
+
+    /// Whether the array `rows` of `anchor` fills exactly the cells its spill holds now, each with
+    /// exactly the value it has.
+    fn spill_stands(
+        &self,
+        anchor: VertexId,
+        targets: &[CellRef],
+        rows: &[Vec<LiteralValue>],
+    ) -> bool {
+        self.graph.spill_cells_for_anchor(anchor) == Some(targets)
+            && targets
+                .iter()
+                .zip(rows.iter().flatten())
+                .all(|(cell, value)| {
+                    self.held_value(cell)
+                        .is_some_and(|held| exactly_equal(&held, value))
+                })
+    }
+
+    fn held_value(&self, cell: &CellRef) -> Option<LiteralValue> {
+        self.read_cell_value(
+            self.graph.sheet_name(cell.sheet_id),
+            cell.coord.row() + 1,
+            cell.coord.col() + 1,
+        )
+    }
+
+    /// The value each vertex of `ids` holds: `None` for a name, and for a cell that holds none.
+    fn held_values(&self, ids: &[VertexId]) -> Vec<Option<LiteralValue>> {
+        ids.iter()
+            .map(|&id| match self.graph.get_vertex_kind(id) {
+                VertexKind::FormulaScalar | VertexKind::FormulaArray => {
+                    self.held_value(&self.graph.get_cell_ref(id)?)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Excel's rule for dynamic arrays contending for the same cells. `anchor` wants to spill a

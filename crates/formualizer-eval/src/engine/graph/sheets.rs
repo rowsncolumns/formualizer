@@ -1,5 +1,7 @@
 use super::ast_utils::update_internal_sheet_references;
 use super::*;
+use crate::engine::arena::ast::AstNodeData;
+use crate::engine::arena::{AstNodeId, StringId};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 
 impl DependencyGraph {
@@ -25,6 +27,79 @@ impl DependencyGraph {
         // Heal formulas that were waiting on this sheet name.
         self.heal_orphaned_formulas(name);
         Ok(sheet_id)
+    }
+
+    /// Whether unqualified references outside a sheet resolve against `sheet_id`.
+    pub(crate) fn is_default_sheet(&self, sheet_id: SheetId) -> bool {
+        self.default_sheet_id == sheet_id
+    }
+
+    /// Dirty what reads a name scoped to `sheet_id`, before the sheet and its names go.
+    pub(crate) fn mark_readers_of_sheet_scope_dirty(&mut self, sheet_id: SheetId) {
+        let names: Vec<VertexId> = self
+            .sheet_named_ranges
+            .iter()
+            .filter(|((scope, _), _)| *scope == sheet_id)
+            .flat_map(|(_, name)| {
+                std::iter::once(name.vertex).chain(name.dependents.iter().copied())
+            })
+            .collect();
+        self.mark_dirty_many(&names);
+    }
+
+    /// Dirty the formulas whose value follows the list of sheets (`SHEET`, `SHEETS`, `INFO`), and
+    /// every name defined by a formula, which may call one of them.
+    pub(crate) fn mark_readers_of_the_sheet_list_dirty(&mut self) {
+        let mut asks: FxHashMap<StringId, bool> = FxHashMap::default();
+        let mut seen: FxHashMap<AstNodeId, bool> = FxHashMap::default();
+        let mut readers: Vec<VertexId> = Vec::new();
+        for (&vertex, &ast) in &self.vertex_formulas {
+            if self.calls_for_the_sheet_list(ast, &mut asks, &mut seen) {
+                readers.push(vertex);
+            }
+        }
+        readers.extend(
+            (self.named_ranges.values())
+                .chain(self.sheet_named_ranges.values())
+                .filter(|name| matches!(name.definition, NamedDefinition::Formula { .. }))
+                .map(|name| name.vertex),
+        );
+        self.mark_dirty_many(&readers);
+    }
+
+    fn calls_for_the_sheet_list(
+        &self,
+        id: AstNodeId,
+        asks: &mut FxHashMap<StringId, bool>,
+        seen: &mut FxHashMap<AstNodeId, bool>,
+    ) -> bool {
+        if let Some(&known) = seen.get(&id) {
+            return known;
+        }
+        let Some(node) = self.data_store.get_node(id) else {
+            return false;
+        };
+        let children: Vec<AstNodeId> = match node {
+            AstNodeData::Literal(_) | AstNodeData::Reference { .. } => Vec::new(),
+            AstNodeData::UnaryOp { expr_id, .. } => vec![*expr_id],
+            AstNodeData::BinaryOp {
+                left_id, right_id, ..
+            } => vec![*left_id, *right_id],
+            AstNodeData::Function { .. } => self.data_store.get_args(id).unwrap_or(&[]).to_vec(),
+            AstNodeData::Array { .. } => (self.data_store.get_array_elems(id))
+                .map(|(_, _, elements)| elements.to_vec())
+                .unwrap_or_default(),
+        };
+        let own = matches!(node, AstNodeData::Function { name_id, .. } if
+        *asks.entry(*name_id).or_insert_with(|| {
+            let name = self.data_store.resolve_ast_string(*name_id).to_uppercase();
+            let name = name.rsplit('.').next().unwrap_or(&name);
+            matches!(name, "SHEET" | "SHEETS" | "INFO")
+        }));
+        let found = own
+            || (children.into_iter()).any(|child| self.calls_for_the_sheet_list(child, asks, seen));
+        seen.insert(id, found);
+        found
     }
 
     /// Remove a sheet from the workbook.

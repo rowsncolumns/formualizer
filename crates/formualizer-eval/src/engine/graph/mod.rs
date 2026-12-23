@@ -408,6 +408,8 @@ pub struct DependencyGraph {
     /// cells on stale values).
     respill_capture_active: bool,
     respill_redirtied: FxHashSet<VertexId>,
+    /// While `respill_capture_active`: whether a spill filled or emptied a cell, read or not.
+    respill_moved: bool,
 
     /// Request-scoped admission budgets used by graph-owned mutation paths.
     admission_budget_override: Option<crate::engine::EvaluationBudgets>,
@@ -1337,6 +1339,7 @@ impl DependencyGraph {
             spill_cells_by_sheet: FxHashMap::default(),
             respill_capture_active: false,
             respill_redirtied: FxHashSet::default(),
+            respill_moved: false,
             admission_budget_override: None,
             first_load_assume_new: false,
             ensure_touched_sheets: FxHashSet::default(),
@@ -2725,6 +2728,12 @@ impl DependencyGraph {
     /// produced once by the flush). Loop-of-edits callers must not rely on
     /// per-edit transitive affected sets inside such a scope.
     pub(crate) fn mark_dirty_many(&mut self, vertex_ids: &[VertexId]) -> Vec<VertexId> {
+        self.mark_dirty_many_as(vertex_ids, false)
+    }
+
+    /// [`Self::mark_dirty_many`]; with `volatile_fed`, a clean dependent is marked as one only a
+    /// volatile formula feeds ([`VertexStore::set_volatile_fed`]).
+    fn mark_dirty_many_as(&mut self, vertex_ids: &[VertexId], volatile_fed: bool) -> Vec<VertexId> {
         if self.deferred_dirty_depth > 0 {
             self.deferred_dirty_pending.extend_from_slice(vertex_ids);
             return vertex_ids.to_vec();
@@ -2784,7 +2793,11 @@ impl DependencyGraph {
             affected.insert(id);
 
             // Mark vertex as dirty
-            self.store.set_dirty(id, true);
+            if volatile_fed && !self.store.is_volatile(id) {
+                self.store.set_volatile_fed(id);
+            } else {
+                self.store.set_dirty(id, true);
+            }
 
             // Add direct dependents to visit list
             if let Some(dependents) = self.dependents_slice(id) {
@@ -3020,9 +3033,107 @@ impl DependencyGraph {
     /// One multi-source propagation: many volatiles feeding one dependent
     /// component used to pay O(volatiles × component) (a full `mark_dirty`
     /// BFS per volatile); `mark_dirty_many` visits the component once.
-    pub(crate) fn redirty_volatiles(&mut self) {
+    ///
+    /// `fed`: the recalculation that ends was a full one, so a dependent that is clean holds the
+    /// value its inputs give, and is marked as one only a volatile formula feeds.
+    pub(crate) fn redirty_volatiles(&mut self, fed: bool) {
         let volatile_ids: Vec<VertexId> = self.volatile_vertices.iter().copied().collect();
-        let _ = self.mark_dirty_many(&volatile_ids);
+        let _ = self.mark_dirty_many_as(&volatile_ids, fed);
+    }
+
+    /// Another pass of the same recalculation evaluates `ids`, already dirty, and the volatile
+    /// formulas: what they feed is clean by now, and waits for one of them to come out changed.
+    pub(crate) fn feed_from(&mut self, ids: &[VertexId]) {
+        let _ = self.mark_dirty_many_as(ids, true);
+        self.redirty_volatiles(true);
+    }
+
+    /// Whether an evaluation may leave the vertex out until an input of its comes out changed. A
+    /// dynamic one reads cells no edge names, so it is always evaluated.
+    pub(crate) fn waits_for_a_changed_input(&self, id: VertexId) -> bool {
+        self.store.is_volatile_fed(id) && !self.store.is_volatile(id) && !self.store.is_dynamic(id)
+    }
+
+    /// The values of `rects` (0-based, inclusive) and of the vertices `ids` came out changed:
+    /// what reads one of them directly waits no longer. The number of formulas and names that
+    /// waited.
+    pub(crate) fn wake_volatile_fed(
+        &self,
+        rects: &[(SheetId, u32, u32, u32, u32)],
+        ids: &[VertexId],
+    ) -> usize {
+        let mut to_visit: Vec<VertexId> = Vec::new();
+        let read_by = |id: VertexId, to_visit: &mut Vec<VertexId>| {
+            if let Some(dependents) = self.dependents_slice(id) {
+                to_visit.extend(dependents.iter().copied());
+            } else {
+                to_visit.extend(self.get_dependents(id));
+            }
+            if let Some(names) = self.cell_to_name_dependents.get(&id) {
+                to_visit.extend(names.iter().copied());
+            }
+        };
+        // One rectangle a column: a formula woken for a cell between two changed ones is only
+        // evaluated once more than it had to be.
+        let mut columns: FxHashMap<(SheetId, u32), (u32, u32)> = FxHashMap::default();
+        for &(sheet_id, start_row, start_col, end_row, end_col) in rects {
+            for col in start_col..=end_col {
+                let rows = columns
+                    .entry((sheet_id, col))
+                    .or_insert((start_row, end_row));
+                rows.0 = rows.0.min(start_row);
+                rows.1 = rows.1.max(end_row);
+                for row in start_row..=end_row {
+                    let cell = self.make_cell_ref_internal(sheet_id, row, col);
+                    if let Some(&id) = self.get_vertex_id_for_address(&cell) {
+                        read_by(id, &mut to_visit);
+                    }
+                }
+            }
+        }
+        for ((sheet_id, col), (start_row, end_row)) in columns {
+            to_visit.extend(
+                self.collect_range_dependents_for_rect(sheet_id, start_row, col, end_row, col),
+            );
+        }
+        for &id in ids {
+            read_by(id, &mut to_visit);
+            to_visit.extend(self.collect_range_dependents_for_vertex(id));
+        }
+        let mut seen: FxHashSet<VertexId> = FxHashSet::default();
+        let mut woken = 0;
+        while let Some(id) = to_visit.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let waited = self.waits_for_a_changed_input(id);
+            if self.store.is_volatile_fed(id) {
+                self.store.set_dirty(id, true);
+            }
+            if matches!(
+                self.store.kind(id),
+                VertexKind::FormulaScalar
+                    | VertexKind::FormulaArray
+                    | VertexKind::NamedScalar
+                    | VertexKind::NamedArray
+            ) {
+                woken += usize::from(waited);
+            } else {
+                // Nothing evaluates it: what reads it reads the change through it.
+                read_by(id, &mut to_visit);
+            }
+        }
+        woken
+    }
+
+    /// Nothing waits for a changed input any more: a recalculation that failed may have changed
+    /// some.
+    pub(crate) fn wake_every_volatile_fed(&self) {
+        for &id in self.formula_dirty.legacy_iter() {
+            if self.store.is_volatile_fed(id) {
+                self.store.set_dirty(id, true);
+            }
+        }
     }
 
     /// Re-marks members of iterating SCCs (and, via propagation, their
@@ -3868,7 +3979,13 @@ impl DependencyGraph {
         }
     }
 
+    /// Whether a spill filled or emptied a cell since the last call.
+    pub(crate) fn take_respill_moved(&mut self) -> bool {
+        std::mem::take(&mut self.respill_moved)
+    }
+
     fn capture_respill_redirtied(&mut self, affected: &[VertexId]) {
+        self.respill_moved = true;
         for &vid in affected {
             if matches!(
                 self.store.kind(vid),

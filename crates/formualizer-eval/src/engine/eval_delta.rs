@@ -197,6 +197,20 @@ impl DeltaCollector {
         }
     }
 
+    /// How many changes were recorded, for [`Self::changed_since`].
+    pub(crate) fn recorded(&self) -> usize {
+        self.changed.len()
+    }
+
+    /// The changes recorded after the first `recorded`, `(sheet, first row, first column, last
+    /// row, last column)`, 0-based.
+    pub(crate) fn changed_since(&self, recorded: usize) -> Vec<(SheetId, u32, u32, u32, u32)> {
+        self.changed[recorded..]
+            .iter()
+            .map(|(sheet, r)| (*sheet, r.start_row, r.start_col, r.end_row, r.end_col))
+            .collect()
+    }
+
     #[inline]
     pub(crate) fn record_cell(&mut self, sheet_id: SheetId, row0: u32, col0: u32) {
         self.record_region(sheet_id, row0, col0, row0, col0);

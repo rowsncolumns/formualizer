@@ -180,6 +180,7 @@ mod lazy_branch_cycle_1147;
 mod let_range_bindings;
 mod live_edges;
 mod locale_name_49969;
+mod narrow_recalculation;
 mod range_operator_ends;
 mod reference_only_args_cycle;
 mod regression_pairwise_blanks;

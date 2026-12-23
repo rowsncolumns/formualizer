@@ -427,10 +427,32 @@ impl VertexStore {
         if idx >= self.flags.len() {
             return; // Out of bounds
         }
+        self.flags[idx].fetch_and(!Self::VOLATILE_FED, Ordering::Release);
         if dirty {
             self.flags[idx].fetch_or(0x01, Ordering::Release);
         } else {
             self.flags[idx].fetch_and(!0x01, Ordering::Release);
+        }
+    }
+
+    /// The flag of a vertex that is dirty only because a volatile formula feeds it.
+    const VOLATILE_FED: u8 = 0x10;
+
+    /// Whether the vertex was clean when the last full recalculation ended and is dirty only
+    /// because a volatile formula feeds it: its value stands unless one of its inputs comes out
+    /// changed. Any [`Self::set_dirty`] ends that.
+    #[inline]
+    pub fn is_volatile_fed(&self, id: VertexId) -> bool {
+        self.flags(id) & Self::VOLATILE_FED != 0
+    }
+
+    /// Mark a clean vertex dirty as [`Self::is_volatile_fed`] has it; a dirty one is left as it is.
+    #[inline]
+    pub fn set_volatile_fed(&self, id: VertexId) {
+        if !self.is_dirty(id)
+            && let Some(idx) = self.vertex_id_to_index(id)
+        {
+            self.flags[idx].fetch_or(0x01 | Self::VOLATILE_FED, Ordering::Release);
         }
     }
 

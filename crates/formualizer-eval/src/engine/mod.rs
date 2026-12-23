@@ -861,6 +861,15 @@ pub struct EvalConfig {
     /// dirty) iterates it again.
     pub iterate_circular_on_every_recalc: bool,
 
+    /// Recalculate only what can have changed (`false`, the default, recalculates more):
+    ///
+    /// - in a full recalculation with a delta, a formula a volatile one feeds is evaluated only
+    ///   when an input of its came out changed, and an array that spills the same values over the
+    ///   same cells again leaves its readers alone. The volatile formulas themselves are always
+    ///   evaluated;
+    /// - a deleted sheet dirties what read it, not every formula of the workbook.
+    pub narrow_recalculation: bool,
+
     /// Excel's Manual calculation mode, as `INFO("recalc")` reports it. The host decides when to
     /// evaluate; the engine only reports the mode.
     pub manual_calculation: bool,
@@ -931,6 +940,7 @@ impl Default for EvalConfig {
             max_formula_plane_cache_bytes: 64 * 1024 * 1024,
             lookup_index_cache_max_bytes: 64 * 1024 * 1024,
             iterate_circular_on_every_recalc: true,
+            narrow_recalculation: false,
             manual_calculation: false,
             locale_name: None,
         }
