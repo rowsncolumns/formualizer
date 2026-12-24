@@ -1187,6 +1187,43 @@ pub(crate) fn implicit_intersection_cell(
     }
 }
 
+/// A cell's `(sheet, row, column)`, 1-based; no sheet is the formula's own.
+type CellOnSheet<'r> = (Option<&'r str>, u32, u32);
+
+/// [`implicit_intersection_cell`] of a reference, an open side (`A:A`, `A2:A`, `1:1`) running to
+/// the edge of the grid. `None` for a reference that is not one rectangle of cells.
+pub(crate) fn implicit_intersection_pick(
+    reference: &ReferenceType,
+    (cur_row, cur_col): (u32, u32),
+) -> Option<Result<CellOnSheet<'_>, ExcelError>> {
+    const LAST_ROW: u32 = 1_048_576;
+    const LAST_COL: u32 = 16_384;
+    match reference {
+        ReferenceType::Cell {
+            sheet, row, col, ..
+        } => Some(Ok((sheet.as_deref(), *row, *col))),
+        ReferenceType::Range {
+            sheet,
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+            ..
+        } => Some(
+            implicit_intersection_cell(
+                cur_row,
+                cur_col,
+                start_row.unwrap_or(1),
+                start_col.unwrap_or(1),
+                end_row.unwrap_or(LAST_ROW),
+                end_col.unwrap_or(LAST_COL),
+            )
+            .map(|(row, col)| (sheet.as_deref(), row, col)),
+        ),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub struct SingleFn;
 
@@ -1292,29 +1329,19 @@ impl Function for SingleFn {
             other => other.clone(),
         };
         // Outside any cell (a name evaluated on its own) the `@` operator intersects with A1.
-        let (cur_row, cur_col) = match ctx.current_cell() {
-            Some(cell) => (
+        let current = ctx.current_cell().map_or((1, 1), |cell| {
+            (
                 cell.coord.row().saturating_add(1),
                 cell.coord.col().saturating_add(1),
-            ),
-            None => (1, 1),
-        };
-        match base {
-            ReferenceType::Cell { .. } => Some(Ok(base)),
-            ReferenceType::Range {
-                sheet,
-                start_row: Some(sr),
-                start_col: Some(sc),
-                end_row: Some(er),
-                end_col: Some(ec),
-                ..
-            } => Some(
-                implicit_intersection_cell(cur_row, cur_col, sr, sc, er, ec)
-                    .map(|(row, col)| ReferenceType::cell(sheet, row, col)),
-            ),
-            // Open-ended ranges, tables, 3-D spans: intersect the materialised range view.
-            _ => None,
+            )
+        });
+        // A cell keeps its spelling; tables and 3-D spans intersect the materialised range view.
+        if matches!(base, ReferenceType::Cell { .. }) {
+            return Some(Ok(base));
         }
+        implicit_intersection_pick(&base, current).map(|pick| {
+            pick.map(|(sheet, row, col)| ReferenceType::cell(sheet.map(str::to_string), row, col))
+        })
     }
 
     fn eval<'a, 'b, 'c>(

@@ -349,6 +349,15 @@ impl<'a, R: EvaluationContext> NamedRangeResolver for RecordingContext<'a, R> {
         self.engine.named_range_reference_definition(name)
     }
 
+    fn named_reference(
+        &self,
+        name: &str,
+        current_sheet: &str,
+    ) -> Option<formualizer_parse::parser::ReferenceType> {
+        self.record_name(name);
+        self.engine.named_reference(name, current_sheet)
+    }
+
     fn named_range_is_constant(&self, name: &str) -> bool {
         self.engine.named_range_is_constant(name)
     }

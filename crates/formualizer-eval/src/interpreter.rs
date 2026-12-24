@@ -917,23 +917,17 @@ impl<'a> Interpreter<'a> {
                     let spill = self.spill_range_of_anchor_reference(&anchor)?;
                     return self.eval_reference_to_calc(&spill);
                 }
-                let expr = self.evaluate_arena_ast(*expr_id, data_store, sheet_registry)?;
-
                 if op == "@" {
-                    // Prefer reference-aware implicit intersection so we don't depend on
-                    // RangeView absolute coordinates (important for lightweight test contexts).
-                    if let Some(AstNodeData::Reference { ref_type, .. }) =
-                        data_store.get_node(*expr_id)
-                    {
-                        let reference = data_store
-                            .reconstruct_reference_type_for_eval(ref_type, sheet_registry);
-                        let v = self.implicit_intersection_from_reference(&reference);
+                    let reference =
+                        self.evaluate_arena_ast_as_reference(*expr_id, data_store, sheet_registry);
+                    if let Some(v) = self.implicit_intersection_from_reference(reference) {
                         return Ok(crate::traits::CalcValue::Scalar(v));
                     }
-
+                    let expr = self.evaluate_arena_ast(*expr_id, data_store, sheet_registry)?;
                     let v = self.eval_implicit_intersection_calc(expr);
                     return Ok(crate::traits::CalcValue::Scalar(v));
                 }
+                let expr = self.evaluate_arena_ast(*expr_id, data_store, sheet_registry)?;
                 // For now, materialize for operators. Future: virtual range ops.
                 let v = expr.into_literal();
                 match v {
@@ -1420,11 +1414,10 @@ impl<'a> Interpreter<'a> {
             return Ok(self.eval_reference_to_calc(&spill)?.into_literal());
         }
         if op == "@" {
-            if let ASTNodeType::Reference { reference, .. } = &expr.node_type {
-                let reference = self.effective_reference(reference)?;
-                return Ok(self.implicit_intersection_from_reference(&reference));
+            let reference = self.evaluate_ast_as_reference(expr);
+            if let Some(v) = self.implicit_intersection_from_reference(reference) {
+                return Ok(v);
             }
-
             let cv = self.evaluate_ast(expr)?;
             return Ok(self.eval_implicit_intersection_calc(cv));
         }
@@ -1525,77 +1518,35 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn implicit_intersection_from_reference(&self, reference: &ReferenceType) -> LiteralValue {
-        let (cur_r1, cur_c1) = match self.current_cell {
-            Some(cell) => (
+    /// The cell `@reference` reads: the one of the reference on the formula's row or column.
+    /// The reference's own bounds decide, not its used cells: an open side (`A:A`) runs to the
+    /// edge of the grid, and an empty cell stays blank. `None` where the operand is no
+    /// reference to a rectangle; its value is intersected then.
+    fn implicit_intersection_from_reference(
+        &self,
+        reference: Result<ReferenceType, ExcelError>,
+    ) -> Option<LiteralValue> {
+        let reference = match reference.ok()? {
+            ReferenceType::NamedRange(name) => {
+                self.context.named_reference(&name, self.current_sheet)?
+            }
+            reference => reference,
+        };
+        let reference = self.concrete_reference_for_set_op(&reference).ok()?;
+        let current = self.current_cell.map_or((1, 1), |cell| {
+            (
                 cell.coord.row().saturating_add(1),
                 cell.coord.col().saturating_add(1),
-            ),
-            None => (1u32, 1u32),
-        };
-
-        match reference {
-            ReferenceType::Cell {
-                sheet, row, col, ..
-            } => {
-                let sheet_name = sheet.as_deref().unwrap_or(self.current_sheet);
-                match self
-                    .context
-                    .resolve_cell_reference(Some(sheet_name), *row, *col)
-                {
-                    Ok(v) => v,
-                    Err(e) => LiteralValue::Error(e),
-                }
-            }
-            ReferenceType::Range {
-                sheet,
-                start_row,
-                start_col,
-                end_row,
-                end_col,
-                ..
-            } => {
-                let sheet_name = sheet.as_deref().unwrap_or(self.current_sheet);
-
-                let (sr, sc, er, ec) = match (start_row, start_col, end_row, end_col) {
-                    (Some(sr), Some(sc), Some(er), Some(ec)) => (*sr, *sc, *er, *ec),
-                    _ => {
-                        // For open-ended/infinite ranges, fall back to the RangeView-based path.
-                        // This path may be less precise in minimal test contexts.
-                        let cv = match self.eval_reference_to_calc(reference) {
-                            Ok(cv) => cv,
-                            Err(e) => return LiteralValue::Error(e),
-                        };
-                        return self.eval_implicit_intersection_calc(cv);
-                    }
-                };
-
-                // The same pick as the function spelling `SINGLE(range)` — Excel persists `@`
-                // as `_xlfn.SINGLE`, so the two must never drift.
-                let pick = match crate::builtins::reference_fns::implicit_intersection_cell(
-                    cur_r1, cur_c1, sr, sc, er, ec,
-                ) {
-                    Ok(pick) => pick,
-                    Err(e) => return LiteralValue::Error(e),
-                };
-
-                match self
-                    .context
-                    .resolve_cell_reference(Some(sheet_name), pick.0, pick.1)
-                {
-                    Ok(v) => v,
-                    Err(e) => LiteralValue::Error(e),
-                }
-            }
-            // Named ranges / tables / external: fall back to materializing and intersecting.
-            other => {
-                let cv = match self.eval_reference_to_calc(other) {
-                    Ok(cv) => cv,
-                    Err(e) => return LiteralValue::Error(e),
-                };
-                self.eval_implicit_intersection_calc(cv)
-            }
-        }
+            )
+        });
+        // The same pick as the function spelling `SINGLE(range)`: a file stores `@` as
+        // `_xlfn.SINGLE`, so the two must never drift.
+        let pick = crate::builtins::reference_fns::implicit_intersection_pick(&reference, current)?;
+        let value = pick.and_then(|(sheet, row, col)| {
+            self.context
+                .resolve_cell_reference_value(sheet, row, col, self.current_sheet)
+        });
+        Some(value.unwrap_or_else(LiteralValue::Error))
     }
 
     /// Excel's lenient text→number coercion for operators: locale-aware numeric text and
