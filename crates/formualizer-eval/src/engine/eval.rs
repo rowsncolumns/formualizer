@@ -23248,6 +23248,51 @@ where
         }
     }
 
+    fn named_reference(
+        &self,
+        name: &str,
+        current_sheet: &str,
+    ) -> Option<formualizer_parse::parser::ReferenceType> {
+        use crate::engine::named_range::NamedDefinition;
+        let sheet = self
+            .graph
+            .sheet_id(current_sheet)
+            .unwrap_or_else(|| self.graph.default_sheet_id());
+        let Some(entry) = self.graph.resolve_name_entry(name, sheet) else {
+            // A bare table name.
+            return self.named_range_reference_definition(name);
+        };
+        let absolute = |cell: &CellRef| (cell.coord.row() + 1, cell.coord.col() + 1);
+        match &entry.definition {
+            NamedDefinition::Cell(cell) => {
+                let (row, col) = absolute(cell);
+                let sheet = self.graph.sheet_name(cell.sheet_id).to_string();
+                Some(ReferenceType::cell(Some(sheet), row, col))
+            }
+            NamedDefinition::Range(range) => {
+                let (start_row, start_col) = absolute(&range.start);
+                let (end_row, end_col) = absolute(&range.end);
+                Some(ReferenceType::range(
+                    Some(self.graph.sheet_name(range.start.sheet_id).to_string()),
+                    Some(start_row),
+                    Some(start_col),
+                    Some(end_row),
+                    Some(end_col),
+                ))
+            }
+            NamedDefinition::Formula { ast, .. } => self
+                .formula_name_reference(ast, entry.scope, current_sheet)
+                .or_else(|| match &ast.node_type {
+                    ASTNodeType::Reference {
+                        reference: reference @ ReferenceType::Table(_),
+                        ..
+                    } => Some(reference.clone()),
+                    _ => None,
+                }),
+            NamedDefinition::Literal(_) => None,
+        }
+    }
+
     fn named_range_is_constant(&self, name: &str) -> bool {
         use crate::engine::named_range::NamedDefinition;
         self.graph

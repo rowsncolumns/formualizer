@@ -1270,6 +1270,13 @@ pub trait NamedRangeResolver: Send + Sync {
         None
     }
 
+    /// The reference a name stands for as a formula on `current_sheet` reads it (the sheet's own
+    /// name before the workbook's): its cell or range, or the range or table column its formula
+    /// is. `None` for a name that is a value, and for resolvers that do not track definitions.
+    fn named_reference(&self, _name: &str, _current_sheet: &str) -> Option<ReferenceType> {
+        None
+    }
+
     /// True when the name exists and is a named CONSTANT (`MyRate = 0.1`, `Label = "x"`) rather
     /// than anything reference-shaped. `INDIRECT` of such a name is `#REF!` in Excel.
     fn named_range_is_constant(&self, _name: &str) -> bool {
