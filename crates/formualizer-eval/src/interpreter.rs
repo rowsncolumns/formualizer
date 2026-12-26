@@ -878,7 +878,7 @@ impl<'a> Interpreter<'a> {
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
         if !self.one_end {
             let formula = self.with_one_end();
-            if crate::side_by_side::may_need_one_end(&formula, node_id, data_store)
+            if crate::side_by_side::may_need_one_end(self, node_id, data_store)
                 && let Some(node) =
                     data_store.reconstruct_ast_node(node_id, sheet_registry, &|literal| {
                         self.bound_literal(literal)

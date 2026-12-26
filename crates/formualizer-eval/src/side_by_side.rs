@@ -26,23 +26,33 @@ enum Rows {
 }
 
 fn rows_of(interp: &Interpreter<'_>, name: &str) -> Rows {
-    let Some(fun) = interp.context.get_function("", name) else {
-        return Rows::None;
-    };
-    match fun.name() {
+    listed(name).unwrap_or_else(|| {
+        let Some(fun) = interp.context.get_function("", name) else {
+            return Rows::None;
+        };
+        // `name` may be another name of it.
+        listed(fun.name()).unwrap_or(if fun.caps().contains(FnCaps::ELEMENTWISE) {
+            Rows::All
+        } else {
+            Rows::None
+        })
+    })
+}
+
+fn listed(name: &str) -> Option<Rows> {
+    match name {
         "BASE" | "CHOOSE" | "CORREL" | "COVARIANCE.P" | "COVARIANCE.S" | "DECIMAL" | "FILTER"
         | "FORECAST.LINEAR" | "GROUPBY" | "GROWTH" | "HSTACK" | "IF" | "IFERROR" | "IFNA"
         | "IFS" | "INTERCEPT" | "LINEST" | "LOGEST" | "MAP" | "PEARSON" | "PIVOTBY" | "RSQ"
         | "SLOPE" | "SORTBY" | "STEYX" | "SUMPRODUCT" | "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2"
-        | "SWITCH" | "T.TEST" | "TREND" => Rows::All,
-        "AVERAGEIF" | "COUNTIF" | "SUMIF" => Rows::Of(|i| i == 1),
-        "COUNTIFS" => Rows::Of(|i| i % 2 == 1),
-        "AVERAGEIFS" | "MAXIFS" | "MINIFS" | "SUMIFS" => Rows::Of(|i| i > 0 && i % 2 == 0),
+        | "SWITCH" | "T.TEST" | "TREND" => Some(Rows::All),
+        "AVERAGEIF" | "COUNTIF" | "SUMIF" => Some(Rows::Of(|i| i == 1)),
+        "COUNTIFS" => Some(Rows::Of(|i| i % 2 == 1)),
+        "AVERAGEIFS" | "MAXIFS" | "MINIFS" | "SUMIFS" => Some(Rows::Of(|i| i > 0 && i % 2 == 0)),
         "HLOOKUP" | "LOOKUP" | "MATCH" | "SORT" | "VLOOKUP" | "XLOOKUP" | "XMATCH" => {
-            Rows::Of(|i| i == 0)
+            Some(Rows::Of(|i| i == 0))
         }
-        _ if fun.caps().contains(FnCaps::ELEMENTWISE) => Rows::All,
-        _ => Rows::None,
+        _ => None,
     }
 }
 
@@ -52,40 +62,55 @@ fn is_row_by_row(op: &str) -> bool {
 
 /// Asked of every formula: can it hold two whole columns read next to each other?
 pub(crate) fn may_need_one_end(interp: &Interpreter<'_>, id: AstNodeId, data: &DataStore) -> bool {
-    let (mut open, mut ranges, mut together, mut parts) = (false, 0, false, 0);
-    let (mut rest, mut functions) = (vec![id], Vec::new());
-    while let Some(id) = rest.pop() {
-        parts += 1;
-        if parts > MOST_PARTS {
-            return false;
+    let mut seen = Seen::default();
+    seen.look(id, data, &|_| false);
+    if seen.parts > MOST_PARTS || !seen.open || seen.ranges < 2 {
+        return false;
+    }
+    if !seen.together {
+        seen.look(id, data, &|name| matches!(rows_of(interp, name), Rows::All));
+    }
+    seen.together
+}
+
+#[derive(Default)]
+struct Seen {
+    parts: usize,
+    ranges: usize,
+    open: bool,
+    /// Something goes through its operands row by row.
+    together: bool,
+}
+
+impl Seen {
+    fn look(&mut self, id: AstNodeId, data: &DataStore, row_by_row: &dyn Fn(&str) -> bool) {
+        self.parts += 1;
+        if self.parts > 2 * MOST_PARTS {
+            return;
         }
         match data.get_node(id) {
             Some(AstNodeData::Reference { .. }) => {
-                open |= data.reference_is_open(id);
-                ranges += 1;
+                self.open |= data.reference_is_open(id);
+                self.ranges += 1;
             }
-            Some(AstNodeData::UnaryOp { expr_id, .. }) => rest.push(*expr_id),
+            Some(AstNodeData::UnaryOp { expr_id, .. }) => self.look(*expr_id, data, row_by_row),
             Some(AstNodeData::BinaryOp {
                 left_id, right_id, ..
             }) => {
-                together = true;
-                rest.extend([*right_id, *left_id]);
+                self.together = true;
+                self.look(*left_id, data, row_by_row);
+                self.look(*right_id, data, row_by_row);
             }
             Some(AstNodeData::Function { name_id, .. }) => {
                 let args = data.get_args(id).unwrap_or_default();
-                if args.len() > 1 {
-                    functions.push(*name_id);
+                self.together |= args.len() > 1 && row_by_row(data.resolve_ast_string(*name_id));
+                for arg in args {
+                    self.look(*arg, data, row_by_row);
                 }
-                rest.extend(args);
             }
             _ => {}
         }
     }
-    open && ranges > 1
-        && (together
-            || functions
-                .iter()
-                .any(|name| matches!(rows_of(interp, data.resolve_ast_string(*name)), Rows::All)))
 }
 
 /// `formula` with one end for the references that are read next to each other, where they have
