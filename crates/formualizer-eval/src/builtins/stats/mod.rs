@@ -79,7 +79,7 @@ fn collect_numeric_stats_with(
         }
 
         if let Ok(view) = a.range_view() {
-            view.for_each_cell(&mut |v| {
+            view.for_each_stored_cell(&mut |v| {
                 match v {
                     LiteralValue::Error(e) => return Err(e.clone()),
                     LiteralValue::Number(n) => out.push(*n),
@@ -8757,7 +8757,7 @@ fn collect_numeric_a(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError> {
         }
 
         if let Ok(view) = a.range_view() {
-            view.for_each_cell(&mut |v| {
+            view.for_each_stored_cell(&mut |v| {
                 match v {
                     LiteralValue::Error(e) => return Err(e.clone()),
                     LiteralValue::Number(n) => out.push(*n),

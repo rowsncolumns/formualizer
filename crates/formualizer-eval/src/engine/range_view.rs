@@ -479,7 +479,20 @@ impl<'a> RangeView<'a> {
         }
     }
 
-    /// Iterate overlapping chunks by row segment.
+    /// How many of the view's rows, from its top, the sheet stores; the rest are blank.
+    ///
+    /// A sheet stores more rows as soon as a calculation writes a result below the last one, so
+    /// this number depends on what was calculated before. [`Self::iter_row_chunks`], everything
+    /// built on it (`numbers_slices`, `type_tags_slices`, …) and
+    /// [`Self::for_each_stored_cell`] stop here: a caller whose answer depends on blank cells
+    /// has to count the blank rows below too, or it answers by the order of the calculation.
+    pub fn stored_rows(&self) -> usize {
+        (self.sheet().nrows as usize)
+            .saturating_sub(self.sr)
+            .min(self.rows)
+    }
+
+    /// Iterate overlapping chunks by row segment, down to [`Self::stored_rows`].
     pub fn iter_row_chunks(&self) -> RowChunkIterator<'_> {
         RowChunkIterator {
             view: self,
@@ -487,8 +500,23 @@ impl<'a> RangeView<'a> {
         }
     }
 
-    /// Row-major cell traversal.
+    /// Row-major cell traversal of the whole view, the blank rows below the stored ones included.
     pub fn for_each_cell(
+        &self,
+        f: &mut dyn FnMut(&LiteralValue) -> Result<(), ExcelError>,
+    ) -> Result<(), ExcelError> {
+        self.for_each_stored_cell(f)?;
+        for _ in self.stored_rows()..self.rows {
+            for _ in 0..self.cols {
+                f(&LiteralValue::Empty)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Row-major traversal of the cells in the stored rows: for a caller that passes over a
+    /// blank cell, which has nothing to read below them (see [`Self::stored_rows`]).
+    pub fn for_each_stored_cell(
         &self,
         f: &mut dyn FnMut(&LiteralValue) -> Result<(), ExcelError>,
     ) -> Result<(), ExcelError> {

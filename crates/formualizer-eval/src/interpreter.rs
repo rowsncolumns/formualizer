@@ -1854,7 +1854,7 @@ impl<'a> Interpreter<'a> {
             // it would cost a full read of a range the function never materialized.
             CalcValue::Range(rv) if rv.is_owned() => {
                 let mut dirty = false;
-                let _ = rv.for_each_cell(&mut |v| {
+                let _ = rv.for_each_stored_cell(&mut |v| {
                     if non_finite(v) {
                         dirty = true;
                         return Err(ExcelError::new_num());

@@ -183,7 +183,7 @@ impl Function for XorFn {
         for a in args {
             if let Ok(view) = a.range_view() {
                 let mut err: Option<LiteralValue> = None;
-                view.for_each_cell(&mut |val| {
+                view.for_each_stored_cell(&mut |val| {
                     match val {
                         LiteralValue::Boolean(b) => {
                             saw_logical = true;

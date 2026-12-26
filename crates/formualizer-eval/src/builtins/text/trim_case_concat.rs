@@ -16,8 +16,12 @@ fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, Excel
 }
 
 /// Every value an argument contributes, flattening ranges and arrays in row-major order so
-/// `TEXTJOIN(",",TRUE,A1:A3)` joins all three cells rather than `A1` alone.
-fn flattened_values(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<LiteralValue>, ExcelError> {
+/// `TEXTJOIN(",",TRUE,A1:A3)` joins all three cells rather than `A1` alone. `blanks` is whether
+/// the caller has a use for the blank rows below a range's stored ones.
+fn flattened_values(
+    arg: &ArgumentHandle<'_, '_>,
+    blanks: bool,
+) -> Result<Vec<LiteralValue>, ExcelError> {
     Ok(match arg.value()? {
         crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)) => {
             rows.into_iter().flatten().collect()
@@ -25,10 +29,15 @@ fn flattened_values(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<LiteralValue>, E
         crate::traits::CalcValue::Scalar(v) => vec![v],
         crate::traits::CalcValue::Range(rv) => {
             let mut out = Vec::new();
-            rv.for_each_cell(&mut |v| {
+            let mut keep = |v: &LiteralValue| {
                 out.push(v.clone());
                 Ok(())
-            })?;
+            };
+            if blanks {
+                rv.for_each_cell(&mut keep)?;
+            } else {
+                rv.for_each_stored_cell(&mut keep)?;
+            }
             out
         }
         crate::traits::CalcValue::Callable(_) => vec![LiteralValue::Error(
@@ -414,7 +423,7 @@ impl Function for ConcatFn {
         // CONCATENATE, which reads a scalar per argument.
         let mut out = String::new();
         for a in args {
-            for v in flattened_values(a)? {
+            for v in flattened_values(a, false)? {
                 out.push_str(&literal_text(v)?);
             }
         }
@@ -582,7 +591,7 @@ impl Function for TextJoinFn {
         // Collect text values — ranges/arrays contribute every cell, not just their top-left.
         let mut parts = Vec::new();
         for arg in args.iter().skip(2) {
-            for v in flattened_values(arg)? {
+            for v in flattened_values(arg, !ignore_empty)? {
                 match v {
                     LiteralValue::Error(e) => {
                         return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));

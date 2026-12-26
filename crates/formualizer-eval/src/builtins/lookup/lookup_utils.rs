@@ -576,29 +576,29 @@ fn find_exact_empty_in_view(
     view: &RangeView<'_>,
     vertical: bool,
 ) -> Result<Option<usize>, ExcelError> {
-    if vertical {
-        for res in view.type_tags_slices() {
-            let (row_start, _row_len, cols) = res?;
-            if !cols.is_empty() {
-                let arr = &cols[0];
-                for i in 0..arr.len() {
-                    if !arr.is_null(i) && arr.value(i) == crate::arrow_store::TypeTag::Empty as u8 {
-                        return Ok(Some(row_start + i));
-                    }
-                }
-            }
-        }
-    } else {
-        for res in view.type_tags_slices() {
-            let (_row_start, _row_len, cols) = res?;
-            for (c, arr) in cols.iter().enumerate() {
-                if !arr.is_null(0) && arr.value(0) == crate::arrow_store::TypeTag::Empty as u8 {
-                    return Ok(Some(c));
-                }
-            }
+    let is_blank = |tags: &arrow_array::UInt8Array, i: usize| {
+        !tags.is_null(i) && tags.value(i) == crate::arrow_store::TypeTag::Empty as u8
+    };
+    for res in view.type_tags_slices() {
+        let (row_start, _row_len, cols) = res?;
+        let found = if vertical {
+            cols.first()
+                .and_then(|tags| (0..tags.len()).find(|&i| is_blank(tags, i)))
+                .map(|i| row_start + i)
+        } else {
+            cols.iter().position(|tags| is_blank(tags, 0))
+        };
+        if found.is_some() {
+            return Ok(found);
         }
     }
-    Ok(None)
+    // The rows below the stored ones are blank.
+    let stored = view.stored_rows();
+    Ok(if vertical {
+        (stored < view.dims().0).then_some(stored)
+    } else {
+        (stored == 0 && !view.is_empty()).then_some(0)
+    })
 }
 
 #[cfg(test)]

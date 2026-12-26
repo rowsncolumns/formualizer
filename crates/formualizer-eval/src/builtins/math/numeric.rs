@@ -2040,7 +2040,7 @@ impl Function for SeriesSumFn {
 
         let mut coeffs: Vec<f64> = Vec::new();
         if let Ok(view) = args[3].range_view() {
-            view.for_each_cell(&mut |cell| {
+            view.for_each_stored_cell(&mut |cell| {
                 match cell {
                     LiteralValue::Error(e) => return Err(e.clone()),
                     other => coeffs.push(coerce_num_in(ctx, other)?),
@@ -2072,7 +2072,10 @@ impl Function for SeriesSumFn {
 
         let mut sum = 0.0;
         for (i, c) in coeffs.into_iter().enumerate() {
-            sum += c * x.powf(n + (i as f64) * m);
+            // A blank cell of the range is a 0: its power may be past the largest number.
+            if c != 0.0 {
+                sum += c * x.powf(n + (i as f64) * m);
+            }
         }
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(sum)))
@@ -2146,7 +2149,7 @@ impl Function for SumsqFn {
         let mut total = 0.0;
         for arg in args {
             if let Ok(view) = arg.range_view() {
-                view.for_each_cell(&mut |cell| {
+                view.for_each_stored_cell(&mut |cell| {
                     match cell {
                         LiteralValue::Error(e) => return Err(e.clone()),
                         LiteralValue::Number(n) => total += n * n,
