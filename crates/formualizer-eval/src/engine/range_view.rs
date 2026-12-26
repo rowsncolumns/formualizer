@@ -45,12 +45,30 @@ pub enum RangeKind {
     Mixed,
 }
 
+#[derive(Clone)]
 pub struct ChunkCol {
     pub numbers: Option<arrow_array::ArrayRef>,
     pub booleans: Option<arrow_array::ArrayRef>,
     pub text: Option<arrow_array::ArrayRef>,
     pub errors: Option<arrow_array::ArrayRef>,
     pub type_tag: arrow_array::ArrayRef,
+}
+
+impl ChunkCol {
+    /// `len` rows of a column that hold nothing.
+    fn blank(len: usize) -> Self {
+        Self {
+            numbers: Some(arrow_array::new_null_array(&DataType::Float64, len)),
+            booleans: Some(arrow_array::new_null_array(&DataType::Boolean, len)),
+            text: Some(arrow_array::new_null_array(&DataType::Utf8, len)),
+            errors: Some(arrow_array::new_null_array(&DataType::UInt8, len)),
+            type_tag: Arc::new(arrow_array::UInt8Array::from(vec![
+                arrow_store::TypeTag::Empty
+                    as u8;
+                len
+            ])),
+        }
+    }
 }
 
 pub struct ChunkSlice {
@@ -105,69 +123,36 @@ impl<'a> Iterator for RowChunkIterator<'a> {
             let rel_off = is - start;
 
             let mut cols = Vec::with_capacity(self.view.cols);
+            // Columns that hold nothing in these rows are alike: they share one set of arrays.
+            let mut blank: Option<ChunkCol> = None;
             for col_idx in self.view.sc..=self.view.ec {
-                if col_idx >= sheet.columns.len() {
-                    let numbers = Some(arrow_array::new_null_array(&DataType::Float64, seg_len));
-                    let booleans = Some(arrow_array::new_null_array(&DataType::Boolean, seg_len));
-                    let text = Some(arrow_array::new_null_array(&DataType::Utf8, seg_len));
-                    let errors = Some(arrow_array::new_null_array(&DataType::UInt8, seg_len));
-                    let type_tag: arrow_array::ArrayRef =
-                        Arc::new(arrow_array::UInt8Array::from(vec![
-                            arrow_store::TypeTag::Empty
-                                as u8;
-                            seg_len
-                        ]));
-                    cols.push(ChunkCol {
-                        numbers,
-                        booleans,
-                        text,
-                        errors,
-                        type_tag,
-                    });
-                } else {
-                    let col = &sheet.columns[col_idx];
-                    let Some(ch) = col.chunk(ci) else {
-                        let numbers =
-                            Some(arrow_array::new_null_array(&DataType::Float64, seg_len));
-                        let booleans =
-                            Some(arrow_array::new_null_array(&DataType::Boolean, seg_len));
-                        let text = Some(arrow_array::new_null_array(&DataType::Utf8, seg_len));
-                        let errors = Some(arrow_array::new_null_array(&DataType::UInt8, seg_len));
-                        let type_tag: arrow_array::ArrayRef =
-                            Arc::new(arrow_array::UInt8Array::from(vec![
-                                arrow_store::TypeTag::Empty
-                                    as u8;
-                                seg_len
-                            ]));
-                        cols.push(ChunkCol {
-                            numbers,
-                            booleans,
-                            text,
-                            errors,
-                            type_tag,
-                        });
-                        continue;
-                    };
+                let stored = sheet.columns.get(col_idx).and_then(|col| col.chunk(ci));
+                let Some(ch) = stored else {
+                    cols.push(
+                        blank
+                            .get_or_insert_with(|| ChunkCol::blank(seg_len))
+                            .clone(),
+                    );
+                    continue;
+                };
 
-                    let numbers_base: arrow_array::ArrayRef = ch.numbers_or_null();
-                    let booleans_base: arrow_array::ArrayRef = ch.booleans_or_null();
-                    let text_base: arrow_array::ArrayRef = ch.text_or_null();
-                    let errors_base: arrow_array::ArrayRef = ch.errors_or_null();
+                let numbers_base: arrow_array::ArrayRef = ch.numbers_or_null();
+                let booleans_base: arrow_array::ArrayRef = ch.booleans_or_null();
+                let text_base: arrow_array::ArrayRef = ch.text_or_null();
+                let errors_base: arrow_array::ArrayRef = ch.errors_or_null();
 
-                    let numbers = Some(numbers_base.slice(rel_off, seg_len));
-                    let booleans = Some(booleans_base.slice(rel_off, seg_len));
-                    let text = Some(text_base.slice(rel_off, seg_len));
-                    let errors = Some(errors_base.slice(rel_off, seg_len));
-                    let type_tag: arrow_array::ArrayRef =
-                        Arc::new(ch.type_tag.slice(rel_off, seg_len));
-                    cols.push(ChunkCol {
-                        numbers,
-                        booleans,
-                        text,
-                        errors,
-                        type_tag,
-                    });
-                }
+                let numbers = Some(numbers_base.slice(rel_off, seg_len));
+                let booleans = Some(booleans_base.slice(rel_off, seg_len));
+                let text = Some(text_base.slice(rel_off, seg_len));
+                let errors = Some(errors_base.slice(rel_off, seg_len));
+                let type_tag: arrow_array::ArrayRef = Arc::new(ch.type_tag.slice(rel_off, seg_len));
+                cols.push(ChunkCol {
+                    numbers,
+                    booleans,
+                    text,
+                    errors,
+                    type_tag,
+                });
             }
             return Some(Ok(ChunkSlice {
                 row_start: is - self.view.sr,
@@ -306,6 +291,42 @@ impl<'a> RangeView<'a> {
             cols,
             cancel_token: self.cancel_token.clone(),
         }
+    }
+
+    /// Column `col` of this view, as a view of its own.
+    pub(crate) fn column(&self, col: usize) -> RangeView<'a> {
+        self.sub_view(0, col, self.rows, 1)
+    }
+
+    /// Whether the sheet holds nothing at all in rows `rel_start..rel_start + len` of column `col`.
+    /// `false` says only that it may hold something there.
+    pub(crate) fn is_blank_segment(&self, col: usize, rel_start: usize, len: usize) -> bool {
+        let sheet = self.sheet();
+        let Some(column) = sheet.columns.get(self.sc + col) else {
+            return true;
+        };
+        let start = self.sr + rel_start;
+        let end = start + len;
+        let first = sheet
+            .chunk_starts
+            .partition_point(|&s| s <= start)
+            .saturating_sub(1);
+        sheet.chunk_starts[first..]
+            .iter()
+            .enumerate()
+            .take_while(|&(_, &s)| s < end)
+            .all(|(i, _)| column.chunk(first + i).is_none())
+    }
+
+    /// How many of this view's rows and columns, from its first on, the sheet reaches: every cell
+    /// past them is blank.
+    pub(crate) fn stored_dims(&self) -> (usize, usize) {
+        let sheet = self.sheet();
+        (
+            self.rows
+                .min((sheet.nrows as usize).saturating_sub(self.sr)),
+            self.cols.min(sheet.columns.len().saturating_sub(self.sc)),
+        )
     }
 
     #[inline]
@@ -807,10 +828,11 @@ impl<'a> RangeView<'a> {
             let cs = res?;
             let mut out_cols: Vec<Arc<arrow_array::StringArray>> =
                 Vec::with_capacity(cs.cols.len());
+            let mut blank: Option<Arc<arrow_array::StringArray>> = None;
             let sheet = self.sheet();
             let chunk_starts = &sheet.chunk_starts;
 
-            for (local_c, col_idx) in (self.sc..=self.ec).enumerate() {
+            for col_idx in self.sc..=self.ec {
                 // Identify chunk
                 let abs_seg_start = self.sr + cs.row_start;
                 let ch_idx = match chunk_starts.binary_search(&abs_seg_start) {
@@ -818,13 +840,12 @@ impl<'a> RangeView<'a> {
                     Err(0) => 0,
                     Err(i) => i - 1,
                 };
-                if col_idx >= sheet.columns.len() {
-                    out_cols.push(Arc::new(arrow_array::StringArray::new_null(cs.row_len)));
-                    continue;
-                }
-                let col = &sheet.columns[col_idx];
-                let Some(ch) = col.chunk(ch_idx) else {
-                    out_cols.push(Arc::new(arrow_array::StringArray::new_null(cs.row_len)));
+                let stored = sheet.columns.get(col_idx).and_then(|col| col.chunk(ch_idx));
+                let Some(ch) = stored else {
+                    let blank = blank.get_or_insert_with(|| {
+                        Arc::new(arrow_array::StringArray::new_null(cs.row_len))
+                    });
+                    out_cols.push(blank.clone());
                     continue;
                 };
                 let rel_off = (self.sr + cs.row_start) - chunk_starts[ch_idx];

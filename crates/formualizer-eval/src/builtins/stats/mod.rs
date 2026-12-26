@@ -2339,7 +2339,12 @@ fn eval_maxminifs<'a, 'b>(
         }
     };
 
-    let (rows, cols) = target_view.dims();
+    // A blank cell of the target adds nothing, whatever the criteria say, so only the cells the
+    // sheet reaches are looked at.
+    let (rows, cols) = target_view.stored_dims();
+    let filled_cols: Vec<usize> = (0..cols)
+        .filter(|&c| !target_view.is_blank_segment(c, 0, rows))
+        .collect();
 
     // Parse all criteria
     let mut criteria_ranges = Vec::new();
@@ -2366,7 +2371,7 @@ fn eval_maxminifs<'a, 'b>(
     let mut result: Option<f64> = None;
 
     for r in 0..rows {
-        for c in 0..cols {
+        for &c in &filled_cols {
             // Check all criteria
             let mut all_match = true;
             for (crit_idx, pred) in predicates.iter().enumerate() {
