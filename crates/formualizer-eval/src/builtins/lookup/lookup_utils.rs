@@ -86,8 +86,8 @@ pub fn sort_ordering(a: &LiteralValue, b: &LiteralValue, ascending: bool) -> std
 /// range_lookup column is `…, -1, 0, 1, …, A–Z, FALSE, TRUE`: values compare by TYPE first
 /// (numbers < text < logicals < errors), then within the type exactly like `cmp_for_sort`, with NO
 /// cross-type coercion — `TRUE` is not 1 and `"1"` is not 1, so `MATCH("1",{1;2;3},1)` is 3 (the text
-/// is above every number) and `MATCH(1,{TRUE;2;3},1)` is `#N/A`. A blank cell reads as 0, as it
-/// does everywhere else in a lookup vector. Exact match keeps `cmp_for_lookup`.
+/// is above every number) and `MATCH(1,{TRUE;2;3},1)` is `#N/A`. A blank cell reads as 0
+/// here (in an exact match it does not). Exact match keeps `cmp_for_lookup`.
 pub fn cmp_for_approx_lookup(a: &LiteralValue, b: &LiteralValue) -> std::cmp::Ordering {
     fn blank_as_zero(v: &LiteralValue) -> std::borrow::Cow<'_, LiteralValue> {
         match v {
@@ -178,6 +178,16 @@ impl<'a> PreparedLookupMatcher<'a> {
                 .map(|o| o == 0)
                 .unwrap_or(false),
         }
+    }
+}
+
+/// The lookup value `MATCH`, `VLOOKUP` and `HLOOKUP` look for: Excel reads a blank one as 0,
+/// and in their exact match no lookup value finds a blank cell. `XLOOKUP` and `XMATCH` keep it
+/// blank, and it finds the blank cells.
+pub(crate) fn blank_needle_as_zero(needle: LiteralValue) -> LiteralValue {
+    match needle {
+        LiteralValue::Empty => LiteralValue::Number(0.0),
+        other => other,
     }
 }
 
@@ -396,22 +406,21 @@ pub fn wildcard_pattern_match(pattern: &str, text: &str) -> bool {
 }
 
 /// Find index of exact (or wildcard) match in values; returns first match (Excel semantics).
+/// A blank value is never one (see [`blank_needle_as_zero`]).
 pub fn find_exact_index(
     values: &[LiteralValue],
     needle: &LiteralValue,
     wildcard: bool,
 ) -> Option<usize> {
     let matcher = PreparedLookupMatcher::new(needle, wildcard);
-    for (i, v) in values.iter().enumerate() {
-        if matcher.matches(v) {
-            return Some(i);
-        }
-    }
-    None
+    values
+        .iter()
+        .position(|v| !matches!(v, LiteralValue::Empty) && matcher.matches(v))
 }
 
 /// Find index of exact (or wildcard) match in a 1D RangeView; returns first match (Excel semantics).
-/// Supports both single-column (vertical) and single-row (horizontal) views.
+/// Supports both single-column (vertical) and single-row (horizontal) views. Only a blank needle
+/// matches a blank cell here (see [`blank_needle_as_zero`] and [`blank_for_zero`]).
 pub fn find_exact_index_in_view(
     view: &RangeView<'_>,
     needle: &LiteralValue,
@@ -436,6 +445,16 @@ pub fn find_exact_index_in_view(
         LiteralValue::Error(e) => Err(e.clone()),
         _ => Ok(None),
     }
+}
+
+/// What `XLOOKUP` and `XMATCH` look for when no cell equals `needle`: a blank cell, for a 0.
+pub(crate) fn blank_for_zero(needle: &LiteralValue) -> Option<LiteralValue> {
+    let zero = match needle {
+        LiteralValue::Number(n) => n.abs() < 1e-12,
+        LiteralValue::Int(i) => *i == 0,
+        _ => false,
+    };
+    zero.then_some(LiteralValue::Empty)
 }
 
 fn find_exact_number_in_view(
@@ -465,13 +484,6 @@ fn find_exact_number_in_view(
                 }
             }
         }
-    }
-
-    // Excel-like semantics: Empty cells compare equal to numeric zero.
-    if n.abs() < 1e-12
-        && let Some(idx) = find_exact_empty_in_view(view, vertical)?
-    {
-        return Ok(Some(idx));
     }
 
     Ok(None)
