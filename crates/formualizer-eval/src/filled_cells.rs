@@ -1,8 +1,12 @@
 //! An argument's cells with the blank ones counted instead of held, for a function that pairs or
 //! joins cells by their place: a range may name 2^34 of them, nearly all blank.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use formualizer_common::{ExcelError, LiteralValue};
 
+use crate::array_size::check_array_size;
 use crate::coercion::MAX_CELL_TEXT_CHARS;
 use crate::engine::range_view::RangeView;
 
@@ -69,6 +73,86 @@ impl FilledCells {
             let right = b.next_if(|(i, _)| *i == at).map_or(BLANK, |(_, v)| v);
             f(left, right)?;
         }
+    }
+}
+
+/// The rows of a range, or its columns, each by its filled cells and their places in it, for a
+/// function that compares whole lines.
+pub struct FilledLines {
+    lines: Vec<Vec<(u32, LiteralValue)>>,
+    width: usize,
+    by_col: bool,
+}
+
+impl FilledLines {
+    pub fn of_view(view: &RangeView<'_>, by_col: bool) -> Result<Self, ExcelError> {
+        let (rows, cols) = view.dims();
+        let (count, width) = if by_col { (cols, rows) } else { (rows, cols) };
+        let mut lines = vec![Vec::new(); count];
+        view.for_each_filled_cell_at(&mut |r, c, v| {
+            let (line, at) = if by_col { (c, r) } else { (r, c) };
+            lines[line].push((at as u32, v.clone()));
+            Ok(())
+        })?;
+        Ok(Self {
+            lines,
+            width,
+            by_col,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// The first of each line that differs from those before it, in the order met, with how many
+    /// times it was met. `compared` is a cell as the lines are compared by.
+    pub fn distinct(
+        &self,
+        compared: impl Fn(&LiteralValue) -> LiteralValue,
+    ) -> Vec<(usize, usize)> {
+        let mut met: HashMap<Vec<(u32, LiteralValue)>, usize> = HashMap::new();
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let key = line.iter().map(|(at, v)| (*at, compared(v))).collect();
+            match met.entry(key) {
+                Entry::Occupied(at) => order[*at.get()].1 += 1,
+                Entry::Vacant(place) => {
+                    place.insert(order.len());
+                    order.push((i, 1));
+                }
+            }
+        }
+        order
+    }
+
+    /// The lines `kept` as the rows of an array, columns side by side where they are columns.
+    pub fn rows_of(&self, kept: &[usize]) -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
+        let (rows, cols) = if self.by_col {
+            (self.width, kept.len())
+        } else {
+            (kept.len(), self.width)
+        };
+        check_array_size(rows, cols)?;
+        if kept.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![vec![LiteralValue::Empty; cols]; rows];
+        for (i, &line) in kept.iter().enumerate() {
+            for (at, v) in &self.lines[line] {
+                let (r, c) = if self.by_col {
+                    (*at as usize, i)
+                } else {
+                    (i, *at as usize)
+                };
+                out[r][c] = v.clone();
+            }
+        }
+        Ok(out)
     }
 }
 

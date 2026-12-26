@@ -17,6 +17,11 @@ pub const MAX_ARRAY_VALUES: u64 = 48 << 20;
 /// The most values one step may hold at once, its operands and its result together.
 pub const MAX_VALUES_AT_ONCE: u64 = 2 * MAX_ARRAY_VALUES;
 
+/// The most cells one formula may fill. A filled cell costs far more than a value of an array
+/// does: a browser's 4 GB hold this many of them and no more. A column of a sheet's full height
+/// and half of the next one.
+pub const MAX_FILLED_CELLS: u64 = 3 << 19;
+
 /// `#NUM!` for an array of more values than [`MAX_ARRAY_VALUES`]. Its size goes with the error, so
 /// that a formula which would have shown the array can say `#SPILL!` where it does not fit.
 pub fn check_array_size(rows: usize, cols: usize) -> Result<(), ExcelError> {

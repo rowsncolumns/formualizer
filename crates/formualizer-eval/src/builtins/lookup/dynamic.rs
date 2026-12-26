@@ -30,7 +30,6 @@ use crate::function::Function; // FnCaps imported via macro
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
-use std::collections::HashMap;
 
 /* ─────────────────── generated-array allocation guard ───────────────────
  *
@@ -1938,60 +1937,14 @@ impl Function for UniqueFn {
             false
         };
 
-        if by_col {
-            #[derive(Hash, Eq, PartialEq, Clone)]
-            struct ColKey(Vec<LiteralValue>);
-
-            let mut order: Vec<ColKey> = Vec::new();
-            let mut counts: HashMap<ColKey, usize> = HashMap::new();
-
-            for c in 0..cols {
-                let mut col_vals: Vec<LiteralValue> = Vec::with_capacity(rows);
-                for r in 0..rows {
-                    col_vals.push(view.get_cell(r, c));
-                }
-                let key = ColKey(col_vals);
-                if !counts.contains_key(&key) {
-                    order.push(key.clone());
-                }
-                *counts.entry(key).or_insert(0) += 1;
-            }
-
-            let kept: Vec<Vec<LiteralValue>> = order
-                .into_iter()
-                .filter(|k| !exactly_once || counts.get(k) == Some(&1))
-                .map(|k| k.0)
-                .collect();
-            // Unique columns stay columns: transpose the kept column vectors back into rows.
-            let out: Vec<Vec<LiteralValue>> = (0..rows)
-                .map(|r| kept.iter().map(|col| col[r].clone()).collect())
-                .collect();
-            return Ok(collapse_if_scalar(out, _ctx.date_system()));
-        }
-
-        #[derive(Hash, Eq, PartialEq, Clone)]
-        struct RowKey(Vec<LiteralValue>);
-
-        let mut order: Vec<RowKey> = Vec::new();
-        let mut counts: HashMap<RowKey, usize> = HashMap::new();
-        for r in 0..rows {
-            let mut row_vals: Vec<LiteralValue> = Vec::with_capacity(cols);
-            for c in 0..cols {
-                row_vals.push(view.get_cell(r, c));
-            }
-            let key = RowKey(row_vals);
-            if !counts.contains_key(&key) {
-                order.push(key.clone());
-            }
-            *counts.entry(key).or_insert(0) += 1;
-        }
-
-        let mut out: Vec<Vec<LiteralValue>> = Vec::new();
-        for k in order {
-            if !exactly_once || counts.get(&k) == Some(&1) {
-                out.push(k.0);
-            }
-        }
+        let lines = crate::filled_cells::FilledLines::of_view(&view, by_col)?;
+        let kept: Vec<usize> = lines
+            .distinct(LiteralValue::clone)
+            .into_iter()
+            .filter(|(_, met)| !exactly_once || *met == 1)
+            .map(|(line, _)| line)
+            .collect();
+        let out = lines.rows_of(&kept)?;
         Ok(collapse_if_scalar(out, _ctx.date_system()))
     }
 }

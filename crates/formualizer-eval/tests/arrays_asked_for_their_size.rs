@@ -312,3 +312,39 @@ fn a_text_that_keeps_blanks_ends_where_a_cell_is_full() {
     let got = answer_at(&mut e, 3, 3, "=TEXTJOIN(\",\",FALSE,Data!A1:XFD1048576)");
     assert_eq!(kind(&got), Some(ExcelErrorKind::Div));
 }
+
+#[test]
+fn an_array_fills_as_many_cells_as_the_engine_can_hold() {
+    let mut e = sheet(5);
+    // One column more than fits the bound: read by a function it is an array like any other.
+    let many = "SEQUENCE(1024,1537)";
+    assert_eq!(
+        answer_at(&mut e, 3, 3, &format!("=MAX({many})")),
+        num(1_573_888.0)
+    );
+    let got = answer_at(&mut e, 3, 3, &format!("={many}"));
+    assert_eq!(kind(&got), Some(ExcelErrorKind::Num));
+    // Where the cells are used, or are not there, it is the error a smaller array gets.
+    e.set_cell_value("Out", 1_026, 1_539, num(1.0)).unwrap();
+    let got = answer_at(&mut e, 3, 3, &format!("={many}"));
+    assert_eq!(kind(&got), Some(ExcelErrorKind::Spill));
+    let got = answer_at(&mut e, 3, 15_000, &format!("={many}"));
+    assert_eq!(kind(&got), Some(ExcelErrorKind::Spill));
+}
+
+#[test]
+fn unique_compares_the_lines_of_a_whole_sheet_by_their_filled_cells() {
+    let mut e = sheet(5);
+    for (f, expected) in [
+        // Five rows, no two alike, and the blank ones below.
+        ("=ROWS(UNIQUE(Data!A1:XFD1048576))", 6.0),
+        ("=ROWS(UNIQUE(Data!A1:D9))", 6.0),
+        ("=ROWS(UNIQUE(Data!A1:XFD1048576,FALSE,TRUE))", 5.0),
+        ("=COLUMNS(UNIQUE(Data!A1:XFD9,TRUE))", 5.0),
+        ("=COLUMNS(UNIQUE(Data!A1:XFD1048576,TRUE))", 5.0),
+        ("=COUNT(UNIQUE(Data!A1:XFD1048576,TRUE))", 15.0),
+        ("=INDEX(UNIQUE(Data!A1:XFD1048576),4,3)", 2.0),
+    ] {
+        assert_eq!(answer_at(&mut e, 3, 3, f), num(expected), "{f}");
+    }
+}

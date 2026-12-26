@@ -27051,11 +27051,29 @@ impl<R: EvaluationContext> Engine<R> {
     ///   labels) stays blank in Excel, and the array cannot yet tell those from dereferenced blanks.
     /// - An array that is not built for its size ([`crate::array_size`]) is `#SPILL!`, as a built one
     ///   would be, where it would not have fitted from this cell on.
+    /// - An array of too many values to fill the cells with is `#NUM!`, and `#SPILL!` where one of
+    ///   those cells is used.
     fn published_formula_result(&self, vertex_id: VertexId, value: LiteralValue) -> LiteralValue {
         match value {
             LiteralValue::Array(rows) if rows.is_empty() || rows.iter().any(|r| r.is_empty()) => {
                 LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Calc).with_message("Empty array"),
+                )
+            }
+            LiteralValue::Array(rows) if self.has_too_many_cells_to_fill(vertex_id, &rows) => {
+                let (h, w) = (rows.len(), rows[0].len());
+                let kind = if self.fills_used_cells(vertex_id, h, w) {
+                    ExcelErrorKind::Spill
+                } else {
+                    ExcelErrorKind::Num
+                };
+                LiteralValue::Error(
+                    ExcelError::new(kind)
+                        .with_message("The array fills too many cells")
+                        .with_extra(formualizer_common::ExcelErrorExtra::Spill {
+                            expected_rows: h as u32,
+                            expected_cols: w as u32,
+                        }),
                 )
             }
             LiteralValue::Empty => LiteralValue::Number(0.0),
@@ -27068,6 +27086,46 @@ impl<R: EvaluationContext> Engine<R> {
             }
             other => other,
         }
+    }
+
+    /// Whether an array that fits the sheet from its cell on has more values than cells may be
+    /// filled from one formula ([`crate::array_size::MAX_FILLED_CELLS`]).
+    fn has_too_many_cells_to_fill(&self, vertex_id: VertexId, rows: &[Vec<LiteralValue>]) -> bool {
+        let (h, w) = (rows.len() as u64, rows[0].len() as u64);
+        h * w > crate::array_size::MAX_FILLED_CELLS
+            && self.graph.get_cell_ref(vertex_id).is_some_and(|cell| {
+                u64::from(cell.coord.row()) + h <= 1_048_576
+                    && u64::from(cell.coord.col()) + w <= 16_384
+            })
+    }
+
+    /// Whether one of the cells an array of `h` rows and `w` columns would fill has a value that
+    /// isn't the formula's own.
+    fn fills_used_cells(&self, vertex_id: VertexId, h: usize, w: usize) -> bool {
+        let Some(anchor) = self.graph.get_cell_ref(vertex_id) else {
+            return false;
+        };
+        let name = self.graph.sheet_name(anchor.sheet_id);
+        let Some(sheet) = self.sheet_store().sheet(name) else {
+            return false;
+        };
+        let (row, col) = (anchor.coord.row() as usize, anchor.coord.col() as usize);
+        sheet
+            .range_view(row, col, row + h - 1, col + w - 1)
+            .for_each_filled_cell_at(&mut |r, c, _| {
+                let cell = self.graph.make_cell_ref_internal(
+                    anchor.sheet_id,
+                    (row + r) as u32,
+                    (col + c) as u32,
+                );
+                if cell == anchor
+                    || self.graph.spill_registry_anchor_for_cell(cell) == Some(vertex_id)
+                {
+                    return Ok(());
+                }
+                Err(ExcelError::new(ExcelErrorKind::Spill))
+            })
+            .is_err()
     }
 
     /// Whether `error` stands for an array that this formula would show, too large to be built and

@@ -569,6 +569,53 @@ pub(crate) fn logical_text_arg(
     Some(crate::coercion::to_logical(text_value))
 }
 
+/// What a branch of an array `IF` gives: a range is read where it stands.
+enum Branch<'b> {
+    One(LiteralValue),
+    Values(Vec<Vec<LiteralValue>>),
+    Cells(crate::engine::range_view::RangeView<'b>),
+}
+
+impl<'b> Branch<'b> {
+    fn of(arg: &ArgumentHandle<'_, 'b>) -> Result<Self, ExcelError> {
+        Ok(match arg.value()? {
+            crate::traits::CalcValue::Range(view) if view.dims() != (1, 1) => Self::Cells(view),
+            value => match value.into_literal() {
+                LiteralValue::Array(rows) => Self::Values(rows),
+                v => Self::One(v),
+            },
+        })
+    }
+
+    fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::One(_) => (1, 1),
+            Self::Values(rows) => (rows.len(), rows.first().map_or(0, Vec::len)),
+            Self::Cells(view) => view.dims(),
+        }
+    }
+
+    /// The size of the array it holds, beside the condition and the result.
+    fn held(&self) -> (usize, usize) {
+        match self {
+            Self::Cells(_) => (0, 0),
+            _ => self.dims(),
+        }
+    }
+
+    fn at(&self, i: usize, j: usize) -> LiteralValue {
+        let (rows, cols) = self.dims();
+        let (r, c) = (if rows == 1 { 0 } else { i }, if cols == 1 { 0 } else { j });
+        let value = match self {
+            _ if r >= rows || c >= cols => None,
+            Self::One(v) => Some(v.clone()),
+            Self::Values(values) => values[r].get(c).cloned(),
+            Self::Cells(view) => Some(view.get_cell(r, c)),
+        };
+        value.unwrap_or_else(|| LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)))
+    }
+}
+
 /// `IF` over an array condition: element `(i, j)` takes the matching element of the
 /// chosen branch (scalar branches broadcast, vector branches stretch along their unit
 /// dimension, cells a shorter branch does not reach are `#N/A`). An omitted false branch
@@ -578,34 +625,15 @@ fn if_elementwise<'a, 'b, 'c>(
     args: &'c [ArgumentHandle<'a, 'b>],
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
     let shape = (conds.len(), conds.first().map(|r| r.len()).unwrap_or(0));
-    let branch = |idx: usize| -> Result<Option<Vec<Vec<LiteralValue>>>, ExcelError> {
-        Ok(match args.get(idx) {
-            None => None,
-            Some(a) => Some(match a.value()?.into_literal() {
-                LiteralValue::Array(rows) => rows,
-                v => vec![vec![v]],
-            }),
-        })
+    let when_true = args.get(1).map(Branch::of).transpose()?;
+    let when_false = args.get(2).map(Branch::of).transpose()?;
+    let held = |branch: &Option<Branch<'b>>| branch.as_ref().map_or((0, 0), Branch::held);
+    crate::array_size::check_held(&[held(&when_true), held(&when_false)], shape)?;
+    // The caller has seen to it that there are two arguments or three.
+    let pick = |branch: &Option<Branch<'b>>, i: usize, j: usize| match branch {
+        Some(branch) => branch.at(i, j),
+        None => LiteralValue::Boolean(false),
     };
-    let when_true = branch(1)?.unwrap_or_default();
-    let when_false = branch(2)?;
-    let pick = |rows: &[Vec<LiteralValue>], i: usize, j: usize| -> LiteralValue {
-        let (br, bc) = (rows.len(), rows.first().map(|r| r.len()).unwrap_or(0));
-        let r = if br == 1 { 0 } else { i };
-        let c = if bc == 1 { 0 } else { j };
-        match rows.get(r).and_then(|row| row.get(c)) {
-            Some(v) => v.clone(),
-            None => LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
-        }
-    };
-    let shape_of = |rows: &[Vec<LiteralValue>]| (rows.len(), rows.first().map_or(0, Vec::len));
-    crate::array_size::check_held(
-        &[
-            shape_of(&when_true),
-            when_false.as_deref().map_or((0, 0), shape_of),
-        ],
-        shape,
-    )?;
     let mut out = Vec::with_capacity(shape.0);
     // A row of the condition is gone once its row of the result is there.
     for (i, row) in conds.into_iter().enumerate() {
@@ -614,10 +642,7 @@ fn if_elementwise<'a, 'b, 'c>(
             out_row.push(match if_truthy(cond, true) {
                 Err(e) => LiteralValue::Error(e),
                 Ok(true) => pick(&when_true, i, j),
-                Ok(false) => match &when_false {
-                    Some(rows) => pick(rows, i, j),
-                    None => LiteralValue::Boolean(false),
-                },
+                Ok(false) => pick(&when_false, i, j),
             });
         }
         out.push(out_row);
