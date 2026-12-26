@@ -287,9 +287,9 @@ impl DependencyGraph {
 
                             let height = er.saturating_sub(sr) + 1;
                             let width = ec.saturating_sub(sc) + 1;
-                            let size = (width * height) as usize;
+                            let size = u64::from(width) * u64::from(height);
 
-                            if size <= self.config.range_expansion_limit {
+                            if size <= self.config.range_expansion_limit as u64 {
                                 // Expand to individual cells.
                                 let sheet_id = match sheet {
                                     Some(name) => self.resolve_existing_sheet_id(name)?,
@@ -619,8 +619,8 @@ impl DependencyGraph {
                     if sr > er || sc > ec {
                         return Err(ExcelError::new(ExcelErrorKind::Ref));
                     }
-                    let size = ((ec - sc + 1) * (er - sr + 1)) as usize;
-                    if size <= self.config.range_expansion_limit {
+                    let size = u64::from(ec - sc + 1) * u64::from(er - sr + 1);
+                    if size <= self.config.range_expansion_limit as u64 {
                         for row in sr..=er {
                             for col in sc..=ec {
                                 let coord = Coord::from_excel(row, col, true, true);
@@ -793,9 +793,9 @@ impl DependencyGraph {
 
                         let height = er.saturating_sub(sr) + 1;
                         let width = ec.saturating_sub(sc) + 1;
-                        let size = (width * height) as usize;
+                        let size = u64::from(width) * u64::from(height);
 
-                        if size <= self.config.range_expansion_limit {
+                        if size <= self.config.range_expansion_limit as u64 {
                             // Expand to individual cells.
                             let sheet_id = match sheet {
                                 Some(name) => self.resolve_existing_sheet_id(name)?,

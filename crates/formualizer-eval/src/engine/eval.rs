@@ -2264,6 +2264,14 @@ fn compute_criteria_mask(
         Array as _, ArrayRef, BooleanArray, Float64Array, StringArray, builder::BooleanBuilder,
     };
 
+    let (rows, cols) = view.dims();
+    if rows == 0 || col_in_view >= cols {
+        return None;
+    }
+    // The slices below are of every column of the view they are asked of, so they are asked of
+    // this column alone.
+    let view = &view.column(col_in_view);
+
     // Helper: apply a numeric predicate to a single Float64Array chunk
     fn apply_numeric_pred(
         chunk: &Float64Array,
@@ -2331,10 +2339,18 @@ fn compute_criteria_mask(
         let mut bool_parts: Vec<BooleanArray> = Vec::new();
         for res in view.numbers_slices() {
             let (rs, _rl, cols_seg) = res.ok()?;
-            if col_in_view < cols_seg.len() {
-                let chunk = cols_seg[col_in_view].as_ref();
+            if let Some(chunk) = cols_seg.first() {
+                let chunk = chunk.as_ref();
                 let mask = apply_numeric_pred(chunk, pred)?;
-                if needs_cell_fill && mask.null_count() > 0 {
+                if needs_cell_fill && view.is_blank_segment(0, rs, mask.len()) {
+                    let blank_matches = crate::builtins::utils::criteria_match(
+                        pred,
+                        &formualizer_common::LiteralValue::Empty,
+                    );
+                    let mut bb = BooleanBuilder::with_capacity(mask.len());
+                    bb.append_n(mask.len(), blank_matches);
+                    bool_parts.push(bb.finish());
+                } else if needs_cell_fill && mask.null_count() > 0 {
                     let mut bb = BooleanBuilder::with_capacity(mask.len());
                     for i in 0..mask.len() {
                         if mask.is_valid(i) {
@@ -2342,7 +2358,7 @@ fn compute_criteria_mask(
                         } else {
                             bb.append_value(crate::builtins::utils::criteria_match(
                                 pred,
-                                &view.get_cell(rs + i, col_in_view),
+                                &view.get_cell(rs + i, 0),
                             ));
                         }
                     }
@@ -2415,11 +2431,7 @@ fn compute_criteria_mask(
         criteria_mask_test_hooks::inc_total();
 
         let slices = view.slice_lowered_text(cs.row_start, cs.row_len);
-        if col_in_view >= slices.len() {
-            return None;
-        }
-
-        let seg_opt = slices[col_in_view].as_ref().map(|a| a.as_ref());
+        let seg_opt = slices.first()?.as_ref().map(|a| a.as_ref());
         let seg = match seg_opt {
             Some(s) => s,
             None => {

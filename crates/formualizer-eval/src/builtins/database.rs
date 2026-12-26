@@ -95,32 +95,22 @@ fn parse_criteria_range(
     criteria_view: &crate::engine::range_view::RangeView<'_>,
     db_headers: &[LiteralValue],
 ) -> Result<Vec<Vec<(usize, CriteriaPredicate)>>, ExcelError> {
-    let (crit_rows, crit_cols) = criteria_view.dims();
+    // Rows and columns past the ones the sheet reaches are blank, and a blank cell is no criterion.
+    let (crit_rows, crit_cols) = criteria_view.stored_dims();
     if crit_rows < 1 || crit_cols < 1 {
         return Ok(vec![]);
     }
 
-    // First row is criteria headers - map to database column indices
-    let mut crit_col_map: Vec<Option<usize>> = Vec::with_capacity(crit_cols);
+    // First row is criteria headers - map to database column indices. A criteria column whose
+    // header names no database column sets no criterion.
+    let mut crit_col_map: Vec<(usize, usize)> = Vec::new();
     for c in 0..crit_cols {
-        let crit_header = criteria_view.get_cell(0, c);
-        if let LiteralValue::Text(name) = &crit_header {
+        if let LiteralValue::Text(name) = &criteria_view.get_cell(0, c) {
             let name_lower = name.to_lowercase();
-            let mut found = None;
-            for (i, h) in db_headers.iter().enumerate() {
-                if let LiteralValue::Text(hdr) = h
-                    && hdr.to_lowercase() == name_lower
-                {
-                    found = Some(i);
-                    break;
-                }
-            }
-            crit_col_map.push(found);
-        } else if matches!(crit_header, LiteralValue::Empty) {
-            crit_col_map.push(None);
-        } else {
-            // Non-text, non-empty header - try to match as-is
-            crit_col_map.push(None);
+            let found = db_headers.iter().position(
+                |h| matches!(h, LiteralValue::Text(hdr) if hdr.to_lowercase() == name_lower),
+            );
+            crit_col_map.extend(found.map(|db_col| (c, db_col)));
         }
     }
 
@@ -130,17 +120,15 @@ fn parse_criteria_range(
         let mut row_criteria = Vec::new();
         let mut has_any_criteria = false;
 
-        for (c, db_col) in crit_col_map.iter().enumerate() {
+        for &(c, db_col) in &crit_col_map {
             let crit_val = criteria_view.get_cell(r, c);
             if matches!(crit_val, LiteralValue::Empty) {
                 continue;
             }
 
-            if let Some(db_col) = db_col {
-                let pred = parse_criteria(&crit_val)?;
-                row_criteria.push((*db_col, pred));
-                has_any_criteria = true;
-            }
+            let pred = parse_criteria(&crit_val)?;
+            row_criteria.push((db_col, pred));
+            has_any_criteria = true;
         }
 
         if has_any_criteria {
