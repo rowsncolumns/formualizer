@@ -91,7 +91,15 @@ fn spelled(formula: &str, last_row: Option<u32>) -> String {
 }
 
 /// Three columns, each the longest once.
-const LENGTHS: [(u32, u32, u32); 5] = [(12, 7, 9), (7, 12, 9), (7, 9, 12), (9, 9, 9), (0, 6, 3)];
+const LENGTHS: [(u32, u32, u32); 7] = [
+    (12, 7, 9),
+    (7, 12, 9),
+    (7, 9, 12),
+    (9, 9, 9),
+    (0, 6, 3),
+    (6, 0, 9),
+    (0, 0, 8),
+];
 
 /// Each spelling with an end two rows below the data: those rows change none of these answers.
 #[test]
@@ -167,10 +175,6 @@ fn the_blank_rows_of_a_whole_column_are_counted_and_reached() {
                 "COUNTIFS(A,\"\",B,\">0\")",
                 (1..=b).filter(|r| *r > a || r % 5 == 4).count() as f64,
             ),
-            // A blank cell as the criterion is 0 to Excel, not blank.
-            ("COUNTIF(B,Out!Z99)", 0.0),
-            ("COUNTIFS(B,Out!Z99,A,\"\")", 0.0),
-            ("SUM(COUNTIF(B,Out!Z98:Z99))", 0.0),
             ("SUM(INDEX(A,7000))", 0.0),
             ("SUM(INDEX(A,1048576))", 0.0),
             ("SUM(INDEX(A:B,900,2))", 0.0),
@@ -233,6 +237,70 @@ fn an_array_in_cells_ends_where_its_columns_are_stored() {
         assert_eq!(at(rows), last, "{formula} in its last row");
         assert_eq!(at(rows + 1), LiteralValue::Empty, "{formula} below it");
         e.set_cell_value("Top", 1, 1, LiteralValue::Empty).unwrap();
+    }
+}
+
+/// A column with nothing in it goes as far as the filled one beside it, not to the end of the
+/// sheet; where all of them are empty nothing changes.
+#[test]
+fn an_empty_column_has_no_end_of_its_own() {
+    let mut e = sheet(0, 900, 0);
+    for (formula, expected) in [
+        ("ROWS(A&B)", 900.0),
+        ("ROWS(B*(A=\"\")*(C=\"\"))", 900.0),
+        ("ROWS(IF(A=\"\",B,0))", 900.0),
+        ("ROWS(FILTER(B,A=\"\"))", 900.0),
+        ("SUMPRODUCT((A=3)*B)", 0.0),
+        ("SUMPRODUCT((A=\"\")*(B>0))", 900.0),
+        ("LET(a,A,SUMPRODUCT((a=\"\")*(B>0)))", 900.0),
+        ("COUNTIFS(A,\"\",B,\">0\")", 900.0),
+        ("ROWS(A&C)", f64::from(ROWS)),
+        ("SUMPRODUCT((A=\"\")*(C=\"\"))", f64::from(ROWS)),
+        ("ROWS(A*2)", f64::from(ROWS)),
+    ] {
+        let got = answer(&mut e, &spelled(formula, None));
+        assert_eq!(got, num(expected), "{formula}");
+    }
+    // Data only above the rows that are read.
+    for formula in [
+        "=ROWS(Data!B950:B&Data!A950:A)",
+        "=SUM(Data!B950:B*Data!C950:C)",
+    ] {
+        assert!(
+            matches!(answer(&mut e, formula), LiteralValue::Number(_)),
+            "{formula}"
+        );
+    }
+}
+
+/// Each blank cell among several criteria is what a single one is.
+#[test]
+fn blank_cells_among_the_criteria_match_no_blank_row() {
+    // A blank cell as the criterion is 0 to Excel, not blank.
+    let mut e = sheet(12, 7, 9);
+    for (row, b, c) in [(1, 7.0, 2.0), (3, 1.5, 1.0), (4, 2.0, 4.0)] {
+        e.set_cell_value("Out", row, 26, num(b)).unwrap();
+        e.set_cell_value("Out", row, 27, num(c)).unwrap();
+    }
+    for (formula, expected) in [
+        // B holds no blank, so a blank criterion counts nothing.
+        ("COUNTIF(B,Out!Z99)", 0.0),
+        ("COUNTIFS(B,Out!Z99,A,\"\")", 0.0),
+        ("SUM(COUNTIF(B,Out!Z1:Z5))", 7.0),
+        ("INDEX(COUNTIF(B,Out!Z1:Z5),2)", 0.0),
+        ("SUM(COUNTIFS(B,Out!Z1:Z5))", 7.0),
+        ("SUM(COUNTIFS(B,Out!Z1:Z5,C,Out!AA1:AA5))", 2.0),
+        ("SUM(COUNTIFS(B,Out!Z1:Z5,A,\"\"))", 1.0),
+        ("SUM(COUNTIF(B,Out!Z:Z))", 7.0),
+        ("SUMPRODUCT(1/COUNTIF(C,C))", 9.0),
+        // The two blank cells inside A are one kind, as they are over `A1:A12`.
+        ("SUMPRODUCT(1/COUNTIF(A,A))", 5.0),
+    ] {
+        let got = answer(&mut e, &spelled(formula, None));
+        let LiteralValue::Number(got) = got else {
+            panic!("{formula}: {got:?}")
+        };
+        assert!((got - expected).abs() < 1e-9, "{formula}: {got}");
     }
 }
 
@@ -303,6 +371,73 @@ fn an_edit_moves_the_last_row() {
     assert_eq!(shown(&mut e), [4.0, 4.0, 12.0].map(num));
     e.set_cell_value("Data", 6, 2, num(1.0)).unwrap();
     assert_eq!(shown(&mut e), [5.0, 5.0, 13.0].map(num));
+}
+
+/// One formula and a column of them, after values below the shorter column's last row, below
+/// both, and in a column that was empty.
+#[test]
+fn values_below_the_data_and_in_an_empty_column_are_seen() {
+    let mut e = sheet(4, 7, 0);
+    let formulas = |row: u32| {
+        [
+            format!("=SUMPRODUCT((Data!$A:$A=\"\")*(Data!$B:$B>0)*{row})"),
+            format!("=SUMPRODUCT((Data!$C:$C=5)*Data!$B:$B)+{row}"),
+            format!("=COUNTIFS(Data!$A:$A,\"\",Data!$B:$B,\">0\")+{row}"),
+            format!("=COUNTIFS(Data!$C:$C,\"<>5\",Data!$B:$B,\">\"&{row})"),
+        ]
+    };
+    for row in 1..=40 {
+        for (i, formula) in formulas(row).iter().enumerate() {
+            e.set_cell_formula("Down", row, 1 + i as u32, parse(formula).unwrap())
+                .unwrap();
+        }
+    }
+    let mut kept: Vec<(u32, u32, f64)> = (1..=4).map(|r| (r, 1, 3.0)).collect();
+    kept.extend((1..=7).map(|r| (r, 2, [2.0, 1.5, 7.0][(r % 3) as usize])));
+    kept.retain(|(r, c, _)| !(*c == 1 && r % 5 == 4));
+    for (row, col, v) in [
+        (0, 0, 0.0),
+        (6, 1, 9.0),
+        (9, 2, 4.0),
+        (12, 2, 3.0),
+        (3, 3, 5.0),
+        (20, 3, 5.0),
+        (20, 2, 8.0),
+        (25, 1, 1.0),
+    ] {
+        if row > 0 {
+            e.set_cell_value("Data", row, col, num(v)).unwrap();
+            kept.push((row, col, v));
+        }
+        e.evaluate_all().unwrap();
+        let at = |row: u32, col: u32| {
+            kept.iter()
+                .find(|(r, c, _)| (*r, *c) == (row, col))
+                .map(|(_, _, v)| *v)
+        };
+        let beside_blank = (1..=30)
+            .filter(|r| at(*r, 1).is_none() && at(*r, 2).is_some())
+            .count() as f64;
+        let fives: f64 = (1..=30)
+            .filter(|r| at(*r, 3) == Some(5.0))
+            .filter_map(|r| at(r, 2))
+            .sum();
+        for down in [1u32, 2, 17, 40] {
+            let n = f64::from(down);
+            let above = (1..=30)
+                .filter(|r| at(*r, 3) != Some(5.0) && at(*r, 2).is_some_and(|b| b > n))
+                .count() as f64;
+            let expected = [beside_blank * n, fives + n, beside_blank + n, above];
+            for (i, expected) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    e.get_cell_value("Down", down, 1 + i as u32),
+                    Some(num(expected)),
+                    "{} after {v} in row {row} of column {col}",
+                    formulas(down)[i]
+                );
+            }
+        }
+    }
 }
 
 /// Formulas filled down share one shape: their own rows move, the last row does not.

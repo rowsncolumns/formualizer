@@ -424,8 +424,8 @@ fn name_of(node: &ASTNode) -> String {
 /// The rows (or the columns) of the references that are read next to each other.
 #[derive(Clone, Copy, Default)]
 struct Lines {
-    start: u32,
-    last: u32,
+    start: Option<u32>,
+    last: Option<u32>,
     /// One of them has no end.
     open: bool,
     differ: bool,
@@ -440,12 +440,12 @@ impl Lines {
             // One row goes with every row.
             return;
         }
-        let last = end.unwrap_or_else(|| stored().unwrap_or(all));
-        let first = self.last == 0;
-        self.apart |= end.is_some_and(|end| end != all) || (!first && self.start != start);
-        self.differ |= !first && self.last != last;
+        self.apart |= end.is_some_and(|end| end != all) || self.start.is_some_and(|s| s != start);
         self.open |= end.is_none();
-        self.start = start;
+        // With nothing stored it goes as far as the others do; alone it is the whole sheet.
+        let last = end.or_else(stored).filter(|last| *last >= start);
+        self.differ |= self.start.is_some() && self.last != last;
+        self.start = Some(start);
         self.last = self.last.max(last);
     }
 
@@ -454,6 +454,7 @@ impl Lines {
     }
 
     fn end(self) -> Option<u32> {
-        (self.open && self.differ && !self.apart).then_some(self.last)
+        self.last
+            .filter(|_| self.open && self.differ && !self.apart)
     }
 }
