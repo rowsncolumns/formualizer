@@ -1471,8 +1471,11 @@ impl Function for CountAFn {
         for a in args {
             if let Ok(view) = a.range_view() {
                 for res in view.type_tags_slices() {
-                    let (_, _, tag_cols) = res?;
-                    for col in tag_cols {
+                    let (row_start, row_len, tag_cols) = res?;
+                    for (c, col) in tag_cols.into_iter().enumerate() {
+                        if view.is_blank_segment(c, row_start, row_len) {
+                            continue;
+                        }
                         for i in 0..col.len() {
                             if col.value(i) != crate::arrow_store::TypeTag::Empty as u8 {
                                 cnt += 1;
@@ -1576,10 +1579,14 @@ impl Function for CountBlankFn {
                 let mut text_it = view.text_slices();
 
                 while let (Some(tag_res), Some(text_res)) = (tag_it.next(), text_it.next()) {
-                    let (_, _, tag_cols) = tag_res?;
+                    let (row_start, row_len, tag_cols) = tag_res?;
                     let (_, _, text_cols) = text_res?;
 
-                    for (tc, xc) in tag_cols.into_iter().zip(text_cols.into_iter()) {
+                    for (c, (tc, xc)) in tag_cols.into_iter().zip(text_cols).enumerate() {
+                        if view.is_blank_segment(c, row_start, row_len) {
+                            cnt += row_len as i64;
+                            continue;
+                        }
                         let text_arr = xc
                             .as_any()
                             .downcast_ref::<arrow_array::StringArray>()

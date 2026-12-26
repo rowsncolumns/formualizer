@@ -98,6 +98,7 @@ fn a_range_over_every_column_reads_a_long_sheet_too() {
         ("=SUM(Sheet1!A:XFD)", 539_998.0),
         ("=COUNTA(Sheet1!A:XFD)", 270_000.0),
         ("=MAX(Sheet1!A:XFD)", 6.0),
+        ("=COUNTBLANK(Sheet1!A:XFD)", 1_474_290_000.0),
         ("=COUNTIF(Sheet1!A:XFD,3)", 12_857.0),
     ] {
         let got = within_limit(formula, move || answer(&mut sheet(90_000), formula));
