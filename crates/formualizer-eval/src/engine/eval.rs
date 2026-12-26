@@ -27050,7 +27050,7 @@ impl<R: EvaluationContext> Engine<R> {
     ///   are left as they are: a blank a function builds into its result (GROUPBY / PIVOTBY subtotal
     ///   labels) stays blank in Excel, and the array cannot yet tell those from dereferenced blanks.
     /// - An array that is not built for its size ([`crate::array_size`]) is `#SPILL!`, as a built one
-    ///   would be, where it would not have fitted from this cell on.
+    ///   would be, where it would not have fitted from this cell on or a cell there is used.
     /// - An array of too many values to fill the cells with is `#NUM!`, and `#SPILL!` where one of
     ///   those cells is used.
     fn published_formula_result(&self, vertex_id: VertexId, value: LiteralValue) -> LiteralValue {
@@ -27077,10 +27077,10 @@ impl<R: EvaluationContext> Engine<R> {
                 )
             }
             LiteralValue::Empty => LiteralValue::Number(0.0),
-            LiteralValue::Error(e) if self.is_array_that_would_not_fit(vertex_id, &e) => {
+            LiteralValue::Error(e) if self.is_array_that_would_not_spill(vertex_id, &e) => {
                 LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Spill)
-                        .with_message("Spill exceeds sheet bounds")
+                        .with_message("The array has too many values")
                         .with_extra(e.extra),
                 )
             }
@@ -27100,16 +27100,32 @@ impl<R: EvaluationContext> Engine<R> {
     }
 
     /// Whether one of the cells an array of `h` rows and `w` columns would fill has a value that
-    /// isn't the formula's own.
+    /// isn't the formula's own, or a formula, calculated or not.
     fn fills_used_cells(&self, vertex_id: VertexId, h: usize, w: usize) -> bool {
         let Some(anchor) = self.graph.get_cell_ref(vertex_id) else {
             return false;
         };
+        let (row, col) = (anchor.coord.row() as usize, anchor.coord.col() as usize);
+        let (last_row, last_col) = ((row + h - 1) as u32, (col + w - 1) as u32);
+        let other_formula = |&id: &VertexId| {
+            id != vertex_id
+                && matches!(
+                    self.graph.get_vertex_kind(id),
+                    VertexKind::FormulaScalar | VertexKind::FormulaArray
+                )
+        };
+        if self
+            .graph
+            .vertices_in_region(anchor.sheet_id, row as u32, last_row, col as u32, last_col)
+            .iter()
+            .any(other_formula)
+        {
+            return true;
+        }
         let name = self.graph.sheet_name(anchor.sheet_id);
         let Some(sheet) = self.sheet_store().sheet(name) else {
             return false;
         };
-        let (row, col) = (anchor.coord.row() as usize, anchor.coord.col() as usize);
         sheet
             .range_view(row, col, row + h - 1, col + w - 1)
             .for_each_filled_cell_at(&mut |r, c, _| {
@@ -27128,9 +27144,9 @@ impl<R: EvaluationContext> Engine<R> {
             .is_err()
     }
 
-    /// Whether `error` stands for an array that this formula would show, too large to be built and
-    /// too large for the cells from this one on.
-    fn is_array_that_would_not_fit(&self, vertex_id: VertexId, error: &ExcelError) -> bool {
+    /// Whether `error` stands for an array that this formula would show, too large to be built, and
+    /// one that would not have had its cells either: they are used, or the sheet ends before.
+    fn is_array_that_would_not_spill(&self, vertex_id: VertexId, error: &ExcelError) -> bool {
         let formualizer_common::ExcelErrorExtra::Spill {
             expected_rows: rows,
             expected_cols: cols,
@@ -27147,12 +27163,14 @@ impl<R: EvaluationContext> Engine<R> {
         let last_row = u64::from(cell.coord.row()) + u64::from(rows);
         let last_col = u64::from(cell.coord.col()) + u64::from(cols);
         error.kind == ExcelErrorKind::Num
-            && (last_row > 1_048_576 || last_col > 16_384)
             && self
                 .graph
                 .data_store()
                 .retrieve_ast(formula, self.graph.sheet_reg())
                 .is_some_and(|ast| self.shows_array(&ast, rows, cols))
+            && (last_row > 1_048_576
+                || last_col > 16_384
+                || self.fills_used_cells(vertex_id, rows as usize, cols as usize))
     }
 
     /// Whether the result of `node` has a value for each cell of a range as high as `rows` or as

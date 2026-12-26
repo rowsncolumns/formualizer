@@ -328,6 +328,16 @@ fn an_array_fills_as_many_cells_as_the_engine_can_hold() {
     e.set_cell_value("Out", 1_026, 1_539, num(1.0)).unwrap();
     let got = answer_at(&mut e, 3, 3, &format!("={many}"));
     assert_eq!(kind(&got), Some(ExcelErrorKind::Spill));
+    // A formula is in the way before it has a value.
+    let lower = parse("=1+1").unwrap();
+    e.set_cell_formula("Out", 900, 2_000, lower).unwrap();
+    let got = answer_at(&mut e, 3, 1_000, &format!("={many}"));
+    assert_eq!(kind(&got), Some(ExcelErrorKind::Spill));
+    // So it is for an array that isn't built at all.
+    let got = answer_at(&mut e, 1, 1_999, "=Data!A1:AX1048576*2");
+    assert_eq!(kind(&got), Some(ExcelErrorKind::Spill));
+    let got = answer_at(&mut e, 1, 3_000, "=Data!A1:AX1048576*2");
+    assert_eq!(kind(&got), Some(ExcelErrorKind::Num));
     let got = answer_at(&mut e, 3, 15_000, &format!("={many}"));
     assert_eq!(kind(&got), Some(ExcelErrorKind::Spill));
 }
@@ -346,5 +356,19 @@ fn unique_compares_the_lines_of_a_whole_sheet_by_their_filled_cells() {
         ("=INDEX(UNIQUE(Data!A1:XFD1048576),4,3)", 2.0),
     ] {
         assert_eq!(answer_at(&mut e, 3, 3, f), num(expected), "{f}");
+    }
+}
+
+#[test]
+fn an_array_without_values_stays_one_beside_a_value() {
+    let mut e = sheet(5);
+    for f in [
+        "=UNIQUE(Data!B1:B2,FALSE,TRUE)",
+        "=UNIQUE(Data!B1:B2,FALSE,TRUE)+1",
+        "=1&UNIQUE(Data!B1:B2,FALSE,TRUE)",
+        "=IF(UNIQUE(Data!B1:B2,FALSE,TRUE)=1,1,2)",
+    ] {
+        let got = answer_at(&mut e, 3, 3, f);
+        assert_eq!(kind(&got), Some(ExcelErrorKind::Calc), "{f}");
     }
 }
