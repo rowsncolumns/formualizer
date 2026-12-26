@@ -109,7 +109,6 @@ pub struct LookupIndex {
     pub(crate) bytes: usize,
     pub(crate) entries: FxHashMap<LookupHashKey, DuplicateIndices>,
     pub(crate) cell_values: Box<[LiteralValue]>,
-    pub(crate) first_empty: Option<usize>,
 }
 
 impl LookupIndex {
@@ -138,7 +137,6 @@ impl LookupIndex {
 
         let mut entries: FxHashMap<LookupHashKey, DuplicateIndices> = FxHashMap::default();
         let mut cell_values = Vec::with_capacity(len);
-        let mut first_empty = None;
         let mut error_count = 0usize;
 
         for idx in 0..len {
@@ -161,9 +159,6 @@ impl LookupIndex {
             }
             if matches!(value, LiteralValue::Error(_)) {
                 error_count += 1;
-            }
-            if matches!(value, LiteralValue::Empty) && first_empty.is_none() {
-                first_empty = Some(idx);
             }
             if let Some(key) = LookupHashKey::from_literal(&value) {
                 let dups = entries.entry(key).or_insert_with(|| DuplicateIndices {
@@ -190,7 +185,6 @@ impl LookupIndex {
             bytes,
             entries,
             cell_values: cell_values.into_boxed_slice(),
-            first_empty,
         }))
     }
 
@@ -201,7 +195,7 @@ impl LookupIndex {
             let same = self.entries.get(&LookupHashKey::from_literal(needle)?)?;
             return Some(same.first);
         };
-        let found = steps_near(n)
+        steps_near(n)
             .into_iter()
             .filter_map(|step| {
                 let near = self.entries.get(&LookupHashKey::Number(step))?;
@@ -210,11 +204,7 @@ impl LookupIndex {
                     .copied()
                     .find(|&idx| cmp_for_lookup(needle, &self.cell_values[idx]) == Some(0))
             })
-            .min();
-        if n.abs() < 1e-12 {
-            return found.or(self.first_empty);
-        }
-        found
+            .min()
     }
 }
 

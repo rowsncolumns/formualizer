@@ -10,7 +10,8 @@
 //!   TODO(excel-nuance): refine boolean/text/number coercion differences.
 
 use super::lookup_utils::{
-    cmp_for_approx_lookup, find_exact_index, is_sorted_ascending, is_sorted_descending,
+    blank_needle_as_zero, cmp_for_approx_lookup, find_exact_index, is_sorted_ascending,
+    is_sorted_descending,
 };
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::engine::lookup_index_cache::LookupAxis;
@@ -177,7 +178,7 @@ impl Function for MatchFn {
             )));
         }
         let cv = args[0].value()?;
-        let lookup_value = cv.into_literal();
+        let lookup_value = blank_needle_as_zero(cv.into_literal());
         if let LiteralValue::Error(e) = lookup_value {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
@@ -493,7 +494,7 @@ impl Function for VLookupFn {
                 ExcelError::new(ExcelErrorKind::Na),
             )));
         }
-        let lookup_value = args[0].value()?.into_literal();
+        let lookup_value = blank_needle_as_zero(args[0].value()?.into_literal());
 
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
@@ -745,7 +746,7 @@ impl Function for HLookupFn {
                 ExcelError::new(ExcelErrorKind::Na),
             )));
         }
-        let lookup_value = args[0].value()?.into_literal();
+        let lookup_value = blank_needle_as_zero(args[0].value()?.into_literal());
 
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();

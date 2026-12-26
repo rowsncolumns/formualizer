@@ -20,7 +20,10 @@
 //! - PERFORMANCE: streaming FILTER without full materialization; UNIQUE using smallvec for tiny sets.
 
 use super::super::utils::collapse_if_scalar;
-use super::lookup_utils::{PreparedLookupMatcher, cmp_for_approx_lookup, sort_ordering};
+use super::lookup_utils::{
+    PreparedLookupMatcher, blank_for_zero, cmp_for_approx_lookup, find_exact_index_in_view,
+    sort_ordering,
+};
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::engine::lookup_index_cache::LookupAxis;
 use crate::function::Function; // FnCaps imported via macro
@@ -419,18 +422,20 @@ impl Function for XLookupFn {
                 } else {
                     LookupAxis::RowInView(0)
                 };
-                if let Some(index) = _ctx.get_lookup_index(&lookup_view, axis) {
-                    found = index.find_first_exact(&needle);
-                } else {
-                    found = super::lookup_utils::find_exact_index_in_view(
-                        &lookup_view,
-                        &needle,
-                        false,
-                    )?;
+                let index = _ctx.get_lookup_index(&lookup_view, axis);
+                let first = |needle: &LiteralValue| match &index {
+                    Some(index) => Ok(index.find_first_exact(needle)),
+                    None => find_exact_index_in_view(&lookup_view, needle, false),
+                };
+                found = first(&needle)?;
+                if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
+                    found = first(&blank)?;
                 }
             } else if search_mode == 1 && lookup_rows > 0 && lookup_cols > 0 {
-                found =
-                    super::lookup_utils::find_exact_index_in_view(&lookup_view, &needle, wildcard)?;
+                found = find_exact_index_in_view(&lookup_view, &needle, wildcard)?;
+                if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
+                    found = find_exact_index_in_view(&lookup_view, &blank, false)?;
+                }
             } else if search_mode == -1 {
                 for i in (0..lookup_len).rev() {
                     let cand = if vertical {
@@ -759,11 +764,10 @@ impl Function for XMatchFn {
             if search_mode == 1 || search_mode == 2 {
                 // Forward search (first to last) or binary ascending (treated as forward for exact)
                 if lookup_rows > 0 && lookup_cols > 0 {
-                    found = super::lookup_utils::find_exact_index_in_view(
-                        &lookup_view,
-                        &needle,
-                        wildcard,
-                    )?;
+                    found = find_exact_index_in_view(&lookup_view, &needle, wildcard)?;
+                    if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
+                        found = find_exact_index_in_view(&lookup_view, &blank, false)?;
+                    }
                 }
             } else if search_mode == -1 || search_mode == -2 {
                 // Reverse search (last to first) or binary descending (treated as reverse for exact)
