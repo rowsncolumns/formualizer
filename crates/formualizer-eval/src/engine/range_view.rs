@@ -1171,7 +1171,8 @@ impl<'a> RangeView<'a> {
         out_cols
     }
 
-    /// Slice typed lowered text arrays for a specific row interval (relative to view).
+    /// Slice typed lowered text arrays for a specific row interval (relative to view). A cell
+    /// that holds no text is null here, whether it was loaded, typed or calculated.
     pub fn slice_lowered_text(
         &self,
         rel_start: usize,
@@ -1233,10 +1234,9 @@ impl<'a> RangeView<'a> {
                                 .as_any()
                                 .downcast_ref::<arrow_array::StringArray>()
                                 .unwrap();
-                            cascade
-                                .select_lowered_text(seg_range, base_sa)
-                                .as_ref()
-                                .clone()
+                            let base_tags = ch.type_tag.slice(rel_off_in_chunk, seg_len);
+                            let tags = cascade.select_type_tags(seg_range.clone(), &base_tags);
+                            texts_alone(&cascade.select_lowered_text(seg_range, base_sa), &tags)
                         } else {
                             let sl = base_lowered.slice(rel_off_in_chunk, seg_len);
                             sl.as_any()
@@ -1282,6 +1282,23 @@ impl<'a> RangeView<'a> {
         }
         out_cols
     }
+}
+
+/// `lowered` without what the overlay spells out for a number, a date or a logical: a text
+/// criterion (`COUNTIF(A:A,"*")`) matches texts alone.
+fn texts_alone(
+    lowered: &arrow_array::StringArray,
+    tags: &arrow_array::UInt8Array,
+) -> arrow_array::StringArray {
+    let text = arrow_array::UInt8Array::new_scalar(arrow_store::TypeTag::Text as u8);
+    let other = crate::compute_prelude::cmp::neq(tags, &text).expect("type tag comparison");
+    // Marks cells as null; the texts themselves are not copied.
+    arrow_select::nullif::nullif(lowered, &other)
+        .expect("text cells")
+        .as_any()
+        .downcast_ref::<arrow_array::StringArray>()
+        .expect("text cells type")
+        .clone()
 }
 
 #[inline]
