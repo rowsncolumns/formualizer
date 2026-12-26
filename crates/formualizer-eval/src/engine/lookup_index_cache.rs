@@ -59,8 +59,8 @@ impl Hash for LookupHashKey {
 impl LookupHashKey {
     pub(crate) fn from_literal(value: &LiteralValue) -> Option<Self> {
         match value {
-            LiteralValue::Number(n) => Some(Self::Number(normalize_f64_bits(*n))),
-            LiteralValue::Int(i) => Some(Self::Number(normalize_f64_bits(*i as f64))),
+            LiteralValue::Number(n) => Some(Self::Number(steps_near(*n)[0])),
+            LiteralValue::Int(i) => Some(Self::Number(steps_near(*i as f64)[0])),
             LiteralValue::Text(s) => Some(Self::Text(s.to_lowercase().into_boxed_str())),
             LiteralValue::Boolean(b) => Some(Self::Boolean(*b)),
             LiteralValue::Empty => Some(Self::Empty),
@@ -75,16 +75,26 @@ impl LookupHashKey {
     }
 }
 
-fn normalize_f64_bits(n: f64) -> u64 {
-    if n.is_nan() {
-        return f64::NAN.to_bits();
+/// An exact lookup takes two numbers less than 1e-12 apart for one ([`cmp_for_lookup`]), so the
+/// index files a number under the step of 2^-38 (3.6e-12) nearest to it, the first of these, and
+/// a lookup value near the edge of its step reads the one beyond too, the second. From 2^14 on
+/// two numbers are never that close unless they are equal, and each is filed under its own bits.
+fn steps_near(n: f64) -> SmallVec<[u64; 2]> {
+    const STEPS_IN_ONE: f64 = (1u64 << 38) as f64;
+    /// 1e-12 in steps, rounded up.
+    const REACH: f64 = 0.28;
+    if n.is_nan() || n.abs() >= f64::from(1u32 << 14) {
+        return SmallVec::from_slice(&[n.to_bits()]);
     }
-    let rounded = n.round();
-    if (n - rounded).abs() < 1e-12 {
-        rounded.to_bits()
-    } else {
-        n.to_bits()
+    let at = n * STEPS_IN_ONE;
+    let step = at.round();
+    let mut steps = SmallVec::from_slice(&[step as i64 as u64]);
+    if at - step + REACH > 0.5 {
+        steps.push((step as i64 + 1) as u64);
+    } else if at - step - REACH < -0.5 {
+        steps.push((step as i64 - 1) as u64);
     }
+    steps
 }
 
 #[derive(Debug, Clone, Default)]
@@ -132,10 +142,23 @@ impl LookupIndex {
         let mut error_count = 0usize;
 
         for idx in 0..len {
-            let value = match axis {
-                LookupAxis::ColumnInView(col) => view.get_cell(idx, col),
-                LookupAxis::RowInView(row) => view.get_cell(row, idx),
+            let (row, col) = match axis {
+                LookupAxis::ColumnInView(col) => (idx, col),
+                LookupAxis::RowInView(row) => (row, idx),
             };
+            let mut value = view.get_cell(row, col);
+            // A date or a time is found by the number it is stored as.
+            if matches!(
+                value,
+                LiteralValue::Date(_)
+                    | LiteralValue::DateTime(_)
+                    | LiteralValue::Time(_)
+                    | LiteralValue::Duration(_)
+            ) && let Some(Some(stored)) =
+                view.sub_view(row, col, 1, 1).slice_numbers(0, 1).first()
+            {
+                value = LiteralValue::Number(stored.value(0));
+            }
             if matches!(value, LiteralValue::Error(_)) {
                 error_count += 1;
             }
@@ -171,43 +194,32 @@ impl LookupIndex {
         }))
     }
 
+    /// The first cell an exact match finds: the one a walk of the cells finds
+    /// (`find_exact_index_in_view`), which answers instead while there is no index.
     pub(crate) fn find_first_exact(&self, needle: &LiteralValue) -> Option<usize> {
-        let hash_key = LookupHashKey::from_literal(needle)?;
-        if let Some(dups) = self.entries.get(&hash_key) {
-            for &idx in &dups.all {
-                if cmp_for_lookup(needle, &self.cell_values[idx]) == Some(0) {
-                    return Some(idx);
-                }
-            }
+        let Some(n) = number_of(needle) else {
+            let same = self.entries.get(&LookupHashKey::from_literal(needle)?)?;
+            return Some(same.first);
+        };
+        let found = steps_near(n)
+            .into_iter()
+            .filter_map(|step| {
+                let near = self.entries.get(&LookupHashKey::Number(step))?;
+                near.all
+                    .iter()
+                    .copied()
+                    .find(|&idx| cmp_for_lookup(needle, &self.cell_values[idx]) == Some(0))
+            })
+            .min();
+        if n.abs() < 1e-12 {
+            return found.or(self.first_empty);
         }
-        if let Some(n) = numeric_zero_candidate(needle)
-            && n.abs() < 1e-12
-        {
-            return self.first_empty;
-        }
-        None
-    }
-
-    pub(crate) fn find_last_exact(&self, needle: &LiteralValue) -> Option<usize> {
-        let hash_key = LookupHashKey::from_literal(needle)?;
-        if let Some(dups) = self.entries.get(&hash_key) {
-            for &idx in dups.all.iter().rev() {
-                if cmp_for_lookup(needle, &self.cell_values[idx]) == Some(0) {
-                    return Some(idx);
-                }
-            }
-        }
-        if let Some(n) = numeric_zero_candidate(needle)
-            && n.abs() < 1e-12
-        {
-            return self.first_empty;
-        }
-        None
+        found
     }
 }
 
-fn numeric_zero_candidate(needle: &LiteralValue) -> Option<f64> {
-    match needle {
+fn number_of(value: &LiteralValue) -> Option<f64> {
+    match value {
         LiteralValue::Number(n) => Some(*n),
         LiteralValue::Int(i) => Some(*i as f64),
         _ => None,
