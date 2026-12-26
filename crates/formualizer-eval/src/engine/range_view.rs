@@ -1267,9 +1267,9 @@ fn texts_alone(
     tags: &arrow_array::UInt8Array,
 ) -> arrow_array::StringArray {
     let text = arrow_array::UInt8Array::new_scalar(arrow_store::TypeTag::Text as u8);
-    let is_text = crate::compute_prelude::cmp::eq(tags, &text).expect("type tag comparison");
-    let none = arrow_array::Scalar::new(arrow_array::StringArray::new_null(1));
-    crate::compute_prelude::zip_select(&is_text, lowered, &none)
+    let other = crate::compute_prelude::cmp::neq(tags, &text).expect("type tag comparison");
+    // Marks cells as null; the texts themselves are not copied.
+    arrow_select::nullif::nullif(lowered, &other)
         .expect("text cells")
         .as_any()
         .downcast_ref::<arrow_array::StringArray>()
