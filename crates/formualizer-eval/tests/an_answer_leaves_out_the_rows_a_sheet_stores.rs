@@ -53,8 +53,9 @@ fn shown(v: Option<LiteralValue>) -> String {
     }
 }
 
-/// Every function whose answer once followed the stored rows, each with the answer it has in
-/// Excel (the four of `FORECAST.ETS` with the one they have here where no row is missing).
+/// Every function whose answer once followed the stored rows, with `SUMIFS`, `AVERAGEIFS`,
+/// `VLOOKUP` and `HLOOKUP` beside them, each with the answer it has in Excel (the four of
+/// `FORECAST.ETS` with the one they have here where no row is missing).
 const ANSWERS: &[(&str, &str)] = &[
     ("COUNTBLANK(H7:H11)", "5"),
     ("COUNTBLANK(F3:G11)", "12"),
