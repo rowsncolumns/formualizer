@@ -224,8 +224,13 @@ fn every_function_answers_the_same_whatever_rows_the_sheet_stores() {
     lists.retain(|list| list.iter().any(|a| a.contains(':')));
 
     // A function that panics on an argument it does not expect is not what is asked here.
-    let quiet = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    // The threads that ask have no name; the other test's failure is still told.
+    let loud = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name().is_some() {
+            loud(info);
+        }
+    }));
     let (names, lists) = (&names, &lists);
     let apart: Vec<String> = std::thread::scope(|scope| {
         let shares: Vec<_> = (0..WORKERS)
@@ -246,6 +251,6 @@ fn every_function_answers_the_same_whatever_rows_the_sheet_stores() {
             .collect();
         shares.into_iter().flat_map(|s| s.join().unwrap()).collect()
     });
-    std::panic::set_hook(quiet);
+    drop(std::panic::take_hook());
     assert!(apart.is_empty(), "answered by the stored rows: {apart:#?}");
 }
