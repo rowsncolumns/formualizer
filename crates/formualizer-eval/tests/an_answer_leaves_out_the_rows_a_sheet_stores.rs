@@ -96,42 +96,39 @@ const ANSWERS: &[(&str, &str)] = &[
     ("FORECAST.ETS.STAT(Sheet2!B1:B9,F3:F11,1)", "0.1"),
 ];
 
-/// The same question before and after a formula lower on the sheet is calculated: both are in one
-/// workbook, and the place they are calculated at is fixed by what they read.
+/// Each question before and after a formula lower on the sheet is calculated, in one workbook:
+/// the lower formula reads the first answer, and the second question waits for the lower result.
 #[test]
 fn one_calculation_answers_a_question_the_same_before_and_after_a_lower_result() {
-    let mut e = engine();
-    seed(&mut e, false);
-    for r in 1..=60u32 {
-        e.set_cell_value("Sheet2", r, 1, number(1.0)).unwrap();
-    }
-    for r in 1..=3u32 {
-        e.set_cell_value("Sheet2", r, 2, number(f64::from(2 * r)))
-            .unwrap();
-    }
-    let mut set = |sheet: &str, r: u32, c: u32, text: &str| {
-        e.set_cell_formula(sheet, r, c, parse(text).unwrap())
-            .unwrap();
-    };
-    // L40 is what stores the lower rows; each late question waits for it through Sheet3!C1.
-    set("Sheet1", 40, 12, "=A1");
-    set("Sheet3", 1, 3, "=0*Sheet1!L40");
-    for (i, (question, _)) in ANSWERS.iter().enumerate() {
-        let question = asked_from_another_sheet(question);
-        set("Sheet3", i as u32 + 1, 1, &format!("={question}"));
-        set(
-            "Sheet3",
-            i as u32 + 1,
-            2,
-            &format!("=IF(C$1=0,{question},0)"),
-        );
-    }
-    e.evaluate_all().unwrap();
-    let apart: Vec<String> = (1u32..)
-        .zip(ANSWERS)
-        .filter_map(|(r, (question, expected))| {
-            let early = shown(e.get_cell_value("Sheet3", r, 1));
-            let late = shown(e.get_cell_value("Sheet3", r, 2));
+    let apart: Vec<String> = ANSWERS
+        .iter()
+        .filter_map(|(question, expected)| {
+            let mut e = engine();
+            seed(&mut e, false);
+            for r in 1..=60u32 {
+                e.set_cell_value("Sheet2", r, 1, number(1.0)).unwrap();
+            }
+            for r in 1..=3u32 {
+                e.set_cell_value("Sheet2", r, 2, number(f64::from(2 * r)))
+                    .unwrap();
+            }
+            let asked = asked_from_another_sheet(question);
+            for (sheet, r, c, text) in [
+                ("Sheet3", 1, 1, format!("={asked}")),
+                ("Sheet1", 40, 12, "=ISERROR(Sheet3!A1)".to_string()),
+                (
+                    "Sheet3",
+                    1,
+                    2,
+                    format!("=IF(ISLOGICAL(Sheet1!L40),{asked},0)"),
+                ),
+            ] {
+                e.set_cell_formula(sheet, r, c, parse(&text).unwrap())
+                    .unwrap();
+            }
+            e.evaluate_all().unwrap();
+            let early = shown(e.get_cell_value("Sheet3", 1, 1));
+            let late = shown(e.get_cell_value("Sheet3", 1, 2));
             (early != *expected || late != *expected)
                 .then(|| format!("{question}: {early} before the lower result, {late} after"))
         })
