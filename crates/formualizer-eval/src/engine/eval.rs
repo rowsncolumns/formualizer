@@ -27106,20 +27106,15 @@ impl<R: EvaluationContext> Engine<R> {
             return false;
         };
         let (row, col) = (anchor.coord.row() as usize, anchor.coord.col() as usize);
-        let (last_row, last_col) = ((row + h - 1) as u32, (col + w - 1) as u32);
-        let other_formula = |&id: &VertexId| {
+        let in_the_way = |id: VertexId| {
             id != vertex_id
-                && matches!(
-                    self.graph.get_vertex_kind(id),
-                    VertexKind::FormulaScalar | VertexKind::FormulaArray
-                )
+                && self.graph.get_cell_ref(id).is_some_and(|cell| {
+                    cell.sheet_id == anchor.sheet_id
+                        && (row..row + h).contains(&(cell.coord.row() as usize))
+                        && (col..col + w).contains(&(cell.coord.col() as usize))
+                })
         };
-        if self
-            .graph
-            .vertices_in_region(anchor.sheet_id, row as u32, last_row, col as u32, last_col)
-            .iter()
-            .any(other_formula)
-        {
+        if self.graph.formula_vertices().into_iter().any(in_the_way) {
             return true;
         }
         let name = self.graph.sheet_name(anchor.sheet_id);
