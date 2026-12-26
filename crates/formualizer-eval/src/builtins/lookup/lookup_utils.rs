@@ -487,6 +487,10 @@ fn find_exact_text_in_view(
     let compiled_wildcard = (wildcard && (s.contains('*') || s.contains('?') || s.contains('~')))
         .then(|| CompiledWildcardPattern::from_folded(&needle_folded));
 
+    // The text lane also spells out a number or a logical that was calculated or typed since the
+    // sheet was loaded; a text equals a text alone.
+    let is_text = |row: usize, col: usize| matches!(view.get_cell(row, col), LiteralValue::Text(_));
+
     if vertical {
         for res in view.lowered_text_slices() {
             let (row_start, _row_len, cols) = res?;
@@ -496,10 +500,10 @@ fn find_exact_text_in_view(
                     if !arr.is_null(i) {
                         let val = arr.value(i);
                         if let Some(pattern) = &compiled_wildcard {
-                            if pattern.matches_folded(val) {
+                            if pattern.matches_folded(val) && is_text(row_start + i, 0) {
                                 return Ok(Some(row_start + i));
                             }
-                        } else if val == needle_folded {
+                        } else if val == needle_folded && is_text(row_start + i, 0) {
                             return Ok(Some(row_start + i));
                         }
                     }
@@ -513,10 +517,10 @@ fn find_exact_text_in_view(
                 if !arr.is_null(0) {
                     let val = arr.value(0);
                     if let Some(pattern) = &compiled_wildcard {
-                        if pattern.matches_folded(val) {
+                        if pattern.matches_folded(val) && is_text(0, c) {
                             return Ok(Some(c));
                         }
-                    } else if val == needle_folded {
+                    } else if val == needle_folded && is_text(0, c) {
                         return Ok(Some(c));
                     }
                 }
