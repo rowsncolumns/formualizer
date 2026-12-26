@@ -268,15 +268,7 @@ fn materialise_range<'a, 'b>(
     if let Ok(r) = arg.as_reference_or_eval() {
         let current_sheet = ctx.current_sheet();
         let rv = ctx.resolve_range_view(&r, current_sheet)?;
-        let (rows, cols) = rv.dims();
-        let mut data = Vec::with_capacity(rows);
-        rv.for_each_row(&mut |row| {
-            let mut owned = Vec::with_capacity(cols);
-            owned.extend_from_slice(row);
-            data.push(owned);
-            Ok(())
-        })?;
-        Ok(data)
+        rv.owned_rows()
     } else {
         let v = arg.value()?.into_literal();
         match v {

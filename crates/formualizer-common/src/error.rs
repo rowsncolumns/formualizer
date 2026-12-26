@@ -267,7 +267,8 @@ pub enum ExcelErrorExtra {
 pub struct ExcelError {
     pub kind: ExcelErrorKind,
     pub message: Option<String>,
-    pub context: Option<ErrorContext>,
+    /// Boxed: few errors carry one, and it would make every value of every array larger.
+    pub context: Option<Box<ErrorContext>>,
     pub extra: ExcelErrorExtra,
 }
 
@@ -298,13 +299,13 @@ impl ExcelError {
 
     /// Attach generic row/column coordinates.
     pub fn with_location(mut self, row: u32, col: u32) -> Self {
-        self.context = Some(ErrorContext {
+        self.context = Some(Box::new(ErrorContext {
             row: Some(row),
             col: Some(col),
             origin_row: None,
             origin_col: None,
             origin_sheet: None,
-        });
+        }));
         self
     }
 
@@ -315,13 +316,13 @@ impl ExcelError {
             ctx.origin_row = Some(row);
             ctx.origin_col = Some(col);
         } else {
-            self.context = Some(ErrorContext {
+            self.context = Some(Box::new(ErrorContext {
                 row: None,
                 col: None,
                 origin_row: Some(row),
                 origin_col: Some(col),
                 origin_sheet: sheet,
-            });
+            }));
         }
         self
     }

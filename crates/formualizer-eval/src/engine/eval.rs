@@ -17461,7 +17461,7 @@ where
         // If array result, perform spill from the anchor cell
         match result {
             Ok(cv) => {
-                let result_literal = published_formula_result(cv.into_literal());
+                let result_literal = self.published_formula_result(vertex_id, cv.into_literal());
                 match result_literal {
                     LiteralValue::Array(rows) => {
                         // Update kind to FormulaArray for tracking
@@ -22043,7 +22043,7 @@ where
         // Only formula vertices spill dynamic arrays into the grid.
         let is_formula = matches!(kind, VertexKind::FormulaScalar | VertexKind::FormulaArray);
         if is_formula {
-            match published_formula_result(result) {
+            match self.published_formula_result(vertex_id, result) {
                 LiteralValue::Array(rows) => {
                     self.apply_array_result_from_parallel(
                         vertex_id,
@@ -25577,7 +25577,7 @@ where
             }]);
         }
 
-        match published_formula_result(computed_value) {
+        match self.published_formula_result(vertex_id, computed_value) {
             LiteralValue::Array(rows) => self.plan_array_effects(vertex_id, rows),
             other => self.plan_scalar_effects(vertex_id, other),
         }
@@ -27033,27 +27033,106 @@ where
     }
 }
 
-/// The value a formula cell holds for the result its expression evaluated to — the one place every
-/// formula result (scalar or array, sequential, parallel or effects-planned) passes through before
-/// it is published to the grid.
-///
-/// - Excel has no zero-sized array: a result with no rows or no columns shows `#CALC!` (an "empty
-///   array" calc error). Normalising here keeps a `0×n` / `n×0` shape out of the spill machinery,
-///   whose inverted `anchor..=anchor+0-1` rectangles trapped the engine
-///   (rowsncolumns/spreadsheet#939 G-01).
-/// - A formula cell never holds a blank scalar result: Excel dereferences a final reference to an
-///   empty cell (`=Z2`, `=XLOOKUP(…)` landing on an empty cell, `=IF(TRUE,Z2)`, a missing `IF`
-///   value argument) to the number 0. So the cell is not blank — `ISBLANK` of it is FALSE and
-///   references to it read 0. A direct reference to the empty cell INSIDE a formula is untouched
-///   (`=Z2=""`, `=ISBLANK(Z2)` stay TRUE), as is an explicit `=""`, which is text. Array elements
-///   are left as they are: a blank a function builds into its result (GROUPBY / PIVOTBY subtotal
-///   labels) stays blank in Excel, and the array cannot yet tell those from dereferenced blanks.
-fn published_formula_result(value: LiteralValue) -> LiteralValue {
-    match value {
-        LiteralValue::Array(rows) if rows.is_empty() || rows.iter().any(|r| r.is_empty()) => {
-            LiteralValue::Error(ExcelError::new(ExcelErrorKind::Calc).with_message("Empty array"))
+impl<R: EvaluationContext> Engine<R> {
+    /// The value a formula cell holds for the result its expression evaluated to — the one place every
+    /// formula result (scalar or array, sequential, parallel or effects-planned) passes through before
+    /// it is published to the grid.
+    ///
+    /// - Excel has no zero-sized array: a result with no rows or no columns shows `#CALC!` (an "empty
+    ///   array" calc error). Normalising here keeps a `0×n` / `n×0` shape out of the spill machinery,
+    ///   whose inverted `anchor..=anchor+0-1` rectangles trapped the engine
+    ///   (rowsncolumns/spreadsheet#939 G-01).
+    /// - A formula cell never holds a blank scalar result: Excel dereferences a final reference to an
+    ///   empty cell (`=Z2`, `=XLOOKUP(…)` landing on an empty cell, `=IF(TRUE,Z2)`, a missing `IF`
+    ///   value argument) to the number 0. So the cell is not blank — `ISBLANK` of it is FALSE and
+    ///   references to it read 0. A direct reference to the empty cell INSIDE a formula is untouched
+    ///   (`=Z2=""`, `=ISBLANK(Z2)` stay TRUE), as is an explicit `=""`, which is text. Array elements
+    ///   are left as they are: a blank a function builds into its result (GROUPBY / PIVOTBY subtotal
+    ///   labels) stays blank in Excel, and the array cannot yet tell those from dereferenced blanks.
+    /// - An array that is not built for its size ([`crate::array_size`]) is `#SPILL!`, as a built one
+    ///   would be, where it would not have fitted from this cell on.
+    fn published_formula_result(&self, vertex_id: VertexId, value: LiteralValue) -> LiteralValue {
+        match value {
+            LiteralValue::Array(rows) if rows.is_empty() || rows.iter().any(|r| r.is_empty()) => {
+                LiteralValue::Error(
+                    ExcelError::new(ExcelErrorKind::Calc).with_message("Empty array"),
+                )
+            }
+            LiteralValue::Empty => LiteralValue::Number(0.0),
+            LiteralValue::Error(e) if self.is_array_that_would_not_fit(vertex_id, &e) => {
+                LiteralValue::Error(
+                    ExcelError::new(ExcelErrorKind::Spill)
+                        .with_message("Spill exceeds sheet bounds")
+                        .with_extra(e.extra),
+                )
+            }
+            other => other,
         }
-        LiteralValue::Empty => LiteralValue::Number(0.0),
-        other => other,
+    }
+
+    /// Whether `error` stands for an array that this formula would show, too large to be built and
+    /// too large for the cells from this one on.
+    fn is_array_that_would_not_fit(&self, vertex_id: VertexId, error: &ExcelError) -> bool {
+        let formualizer_common::ExcelErrorExtra::Spill {
+            expected_rows: rows,
+            expected_cols: cols,
+        } = error.extra
+        else {
+            return false;
+        };
+        let (Some(cell), Some(formula)) = (
+            self.graph.get_cell_ref(vertex_id),
+            self.graph.get_formula_id(vertex_id),
+        ) else {
+            return false;
+        };
+        let last_row = u64::from(cell.coord.row()) + u64::from(rows);
+        let last_col = u64::from(cell.coord.col()) + u64::from(cols);
+        error.kind == ExcelErrorKind::Num
+            && (last_row > 1_048_576 || last_col > 16_384)
+            && self
+                .graph
+                .data_store()
+                .retrieve_ast(formula, self.graph.sheet_reg())
+                .is_some_and(|ast| self.shows_array(&ast, rows, cols))
+    }
+
+    /// Whether the result of `node` has a value for each cell of a range as high as `rows` or as
+    /// wide as `cols`: the range itself, or operators and functions that answer cell by cell.
+    fn shows_array(&self, node: &ASTNode, rows: u32, cols: u32) -> bool {
+        match &node.node_type {
+            ASTNodeType::Reference {
+                reference:
+                    ReferenceType::Range {
+                        start_row,
+                        end_row,
+                        start_col,
+                        end_col,
+                        ..
+                    },
+                ..
+            } => {
+                // An open end reaches as far as the array does.
+                let spans = |start: &Option<u32>, end: &Option<u32>, size: u32| match (start, end) {
+                    (Some(start), Some(end)) => end.abs_diff(*start) + 1 == size,
+                    _ => true,
+                };
+                spans(start_row, end_row, rows) || spans(start_col, end_col, cols)
+            }
+            ASTNodeType::UnaryOp { expr, .. } => self.shows_array(expr, rows, cols),
+            ASTNodeType::BinaryOp { left, right, .. } => {
+                self.shows_array(left, rows, cols) || self.shows_array(right, rows, cols)
+            }
+            ASTNodeType::Function { name, args } => {
+                let by_cell = matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "IF" | "IFERROR" | "IFNA"
+                ) || self
+                    .get_function("", name)
+                    .is_some_and(|f| f.caps().contains(FnCaps::ELEMENTWISE));
+                by_cell && args.iter().any(|arg| self.shows_array(arg, rows, cols))
+            }
+            _ => false,
+        }
     }
 }

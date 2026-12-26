@@ -3,6 +3,7 @@ use super::super::utils::{
     coerce_num_for, coerce_num_in, lift_elementwise,
 };
 use crate::args::ArgSchema;
+use crate::filled_cells::FilledCells;
 use crate::function::Function;
 use crate::function_contract::FunctionDependencyContract;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -2038,12 +2039,16 @@ impl Function for SeriesSumFn {
             other => coerce_num_in(ctx, &other)?,
         };
 
-        let mut coeffs: Vec<f64> = Vec::new();
+        // The coefficients that are not blank, with their places: a blank one is a 0.
+        let mut coeffs: Vec<(f64, f64)> = Vec::new();
         if let Ok(view) = args[3].range_view() {
-            view.for_each_stored_cell(&mut |cell| {
+            let cols = view.dims().1 as f64;
+            view.for_each_filled_cell_at(&mut |r, c, cell| {
                 match cell {
                     LiteralValue::Error(e) => return Err(e.clone()),
-                    other => coeffs.push(coerce_num_in(ctx, other)?),
+                    other => {
+                        coeffs.push((r as f64 * cols + c as f64, coerce_num_in(ctx, other)?));
+                    }
                 }
                 Ok(())
             })?;
@@ -2058,7 +2063,9 @@ impl Function for SeriesSumFn {
                                         LiteralValue::Error(e),
                                     ));
                                 }
-                                other => coeffs.push(coerce_num_in(ctx, &other)?),
+                                other => {
+                                    coeffs.push((coeffs.len() as f64, coerce_num_in(ctx, &other)?))
+                                }
                             }
                         }
                     }
@@ -2066,15 +2073,15 @@ impl Function for SeriesSumFn {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                other => coeffs.push(coerce_num_in(ctx, &other)?),
+                other => coeffs.push((0.0, coerce_num_in(ctx, &other)?)),
             }
         }
 
         let mut sum = 0.0;
-        for (i, c) in coeffs.into_iter().enumerate() {
-            // A blank cell of the range is a 0: its power may be past the largest number.
+        for (i, c) in coeffs {
+            // The power of a 0 may be past the largest number.
             if c != 0.0 {
-                sum += c * x.powf(n + (i as f64) * m);
+                sum += c * x.powf(n + i * m);
             }
         }
 
@@ -2149,7 +2156,7 @@ impl Function for SumsqFn {
         let mut total = 0.0;
         for arg in args {
             if let Ok(view) = arg.range_view() {
-                view.for_each_stored_cell(&mut |cell| {
+                view.for_each_filled_cell(&mut |cell| {
                     match cell {
                         LiteralValue::Error(e) => return Err(e.clone()),
                         LiteralValue::Number(n) => total += n * n,
@@ -3031,43 +3038,43 @@ impl Function for IsoCeilingFn {
 
 /* ─────────────────── SUMX2MY2, SUMX2PY2, SUMXMY2 ─────────────────── */
 
-fn collect_nums_from_arg<'a, 'b>(
-    arg: &'a crate::traits::ArgumentHandle<'a, 'b>,
-) -> Result<Vec<f64>, ExcelError> {
-    let mut out = Vec::new();
-    if let Ok(view) = arg.range_view() {
-        view.for_each_cell(&mut |cell| {
-            match cell {
-                LiteralValue::Error(e) => return Err(e.clone()),
-                LiteralValue::Number(n) => out.push(*n),
-                LiteralValue::Int(i) => out.push(*i as f64),
-                LiteralValue::Boolean(b) => out.push(if *b { 1.0 } else { 0.0 }),
-                _ => out.push(0.0),
-            }
-            Ok(())
-        })?;
-    } else {
-        match arg.value()?.into_literal() {
-            LiteralValue::Error(e) => return Err(e),
-            LiteralValue::Array(rows) => {
-                for row in rows {
-                    for cell in row {
-                        match cell {
-                            LiteralValue::Error(e) => return Err(e),
-                            LiteralValue::Number(n) => out.push(n),
-                            LiteralValue::Int(i) => out.push(i as f64),
-                            LiteralValue::Boolean(b) => out.push(if b { 1.0 } else { 0.0 }),
-                            _ => out.push(0.0),
-                        }
-                    }
-                }
-            }
-            other => {
-                out.push(coerce_num_for(arg, &other)?);
-            }
-        }
+/// The sum of `term` over the pairs two arguments of one size make, or `None` where their sizes
+/// differ. A text or a blank is a 0.
+fn sum_of_pairs(
+    args: &[ArgumentHandle<'_, '_>],
+    term: impl Fn(f64, f64) -> f64,
+) -> Result<Option<f64>, ExcelError> {
+    let (xs, ys) = (pair_cells(&args[0])?, pair_cells(&args[1])?);
+    if xs.len != ys.len {
+        return Ok(None);
     }
-    Ok(out)
+    let number = |v: &LiteralValue| match v {
+        LiteralValue::Number(n) => *n,
+        LiteralValue::Int(i) => *i as f64,
+        LiteralValue::Boolean(true) => 1.0,
+        _ => 0.0,
+    };
+    let mut total = 0.0;
+    xs.for_each_pair(&ys, |x, y| {
+        total += term(number(x), number(y));
+        Ok::<_, ExcelError>(())
+    })?;
+    Ok(Some(total))
+}
+
+fn pair_cells(arg: &ArgumentHandle<'_, '_>) -> Result<FilledCells, ExcelError> {
+    if let Ok(view) = arg.range_view() {
+        return FilledCells::of_view(&view)?.or_first_error();
+    }
+    match arg.value()?.into_literal() {
+        LiteralValue::Error(e) => Err(e),
+        LiteralValue::Array(rows) => {
+            FilledCells::of_values(rows.into_iter().flatten()).or_first_error()
+        }
+        other => Ok(FilledCells::of_values([LiteralValue::Number(
+            coerce_num_for(arg, &other)?,
+        )])),
+    }
 }
 
 #[derive(Debug)]
@@ -3126,14 +3133,11 @@ impl Function for SumX2MY2Fn {
                 ExcelError::new_value(),
             )));
         }
-        let xs = collect_nums_from_arg(&args[0])?;
-        let ys = collect_nums_from_arg(&args[1])?;
-        if xs.len() != ys.len() {
+        let Some(total) = sum_of_pairs(args, |x, y| x * x - y * y)? else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_na(),
             )));
-        }
-        let total: f64 = xs.iter().zip(ys.iter()).map(|(x, y)| x * x - y * y).sum();
+        };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             total,
         )))
@@ -3196,14 +3200,11 @@ impl Function for SumX2PY2Fn {
                 ExcelError::new_value(),
             )));
         }
-        let xs = collect_nums_from_arg(&args[0])?;
-        let ys = collect_nums_from_arg(&args[1])?;
-        if xs.len() != ys.len() {
+        let Some(total) = sum_of_pairs(args, |x, y| x * x + y * y)? else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_na(),
             )));
-        }
-        let total: f64 = xs.iter().zip(ys.iter()).map(|(x, y)| x * x + y * y).sum();
+        };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             total,
         )))
@@ -3266,14 +3267,11 @@ impl Function for SumXMY2Fn {
                 ExcelError::new_value(),
             )));
         }
-        let xs = collect_nums_from_arg(&args[0])?;
-        let ys = collect_nums_from_arg(&args[1])?;
-        if xs.len() != ys.len() {
+        let Some(total) = sum_of_pairs(args, |x, y| (x - y).powi(2))? else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_na(),
             )));
-        }
-        let total: f64 = xs.iter().zip(ys.iter()).map(|(x, y)| (x - y).powi(2)).sum();
+        };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             total,
         )))

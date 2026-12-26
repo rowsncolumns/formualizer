@@ -7,6 +7,7 @@
 //! [`FnCaps::ELEMENTWISE`]; reductions, lookups and anything that legitimately consumes a
 //! whole range keep their range arguments untouched.
 
+use crate::array_size::check_held;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
@@ -41,12 +42,7 @@ pub(crate) fn materialize_value(value: CalcValue<'_>) -> Result<Lifted, ExcelErr
             if rows == 1 && cols == 1 {
                 Lifted::Scalar(rv.get_cell(0, 0))
             } else {
-                let mut data = Vec::with_capacity(rows);
-                rv.for_each_row(&mut |row| {
-                    data.push(row.to_vec());
-                    Ok(())
-                })?;
-                Lifted::Array(data, (rows, cols))
+                Lifted::Array(rv.owned_rows()?, (rows, cols))
             }
         }
         CalcValue::Callable(_) => Lifted::Scalar(LiteralValue::Error(
@@ -102,6 +98,7 @@ pub(crate) fn lift_array_arguments<'a, 'b>(
     }
     let shapes: Vec<Shape> = arrays.iter().map(|(_, _, s)| *s).collect();
     let (rows, cols) = target_shape(&shapes);
+    check_held(&shapes, (rows, cols))?;
     let interp = args[0].interp();
 
     let mut out = Vec::with_capacity(rows);
@@ -166,6 +163,7 @@ pub(crate) fn lift_elementwise<'a, 'b, 'c, F: Function + ?Sized>(
         return Ok(None);
     }
     let (rows, cols) = target_shape(&shapes);
+    check_held(&shapes, (rows, cols))?;
     let interp = args[0].interp();
 
     let mut out = Vec::with_capacity(rows);

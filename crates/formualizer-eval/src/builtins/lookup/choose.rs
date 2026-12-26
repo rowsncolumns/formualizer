@@ -250,14 +250,8 @@ fn materialize_rows_2d<'b>(
     ctx: &dyn FunctionContext<'b>,
 ) -> Result<Vec<Vec<formualizer_common::LiteralValue>>, ExcelError> {
     if let Ok(r) = arg.as_reference_or_eval() {
-        let mut rows: Vec<Vec<LiteralValue>> = Vec::new();
-        let sheet = ctx.current_sheet();
-        let rv = ctx.resolve_range_view(&r, sheet)?;
-        rv.for_each_row(&mut |row| {
-            rows.push(row.to_vec());
-            Ok(())
-        })?;
-        Ok(rows)
+        ctx.resolve_range_view(&r, ctx.current_sheet())?
+            .owned_rows()
     } else {
         let v = arg.value()?.into_literal();
         match v {
@@ -414,6 +408,7 @@ impl Function for ChooseColsFn {
             }
             indices.push(adj as usize);
         }
+        crate::array_size::check_array_size(rows, indices.len())?;
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
         for r in 0..rows {
             let mut new_row = Vec::with_capacity(indices.len());
@@ -570,6 +565,7 @@ impl Function for ChooseRowsFn {
             }
             indices.push(adj as usize);
         }
+        crate::array_size::check_array_size(indices.len(), cols)?;
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(indices.len());
         for &r in &indices {
             let mut row_vals = Vec::with_capacity(cols);

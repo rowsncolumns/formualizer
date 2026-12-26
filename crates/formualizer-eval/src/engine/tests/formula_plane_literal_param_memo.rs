@@ -507,13 +507,13 @@ fn formula_plane_parameter_key_error_includes_message_and_context() {
     let err_a = ExcelError {
         kind: ExcelErrorKind::Value,
         message: Some("a".into()),
-        context: Some(ErrorContext {
+        context: Some(Box::new(ErrorContext {
             row: Some(1),
             col: Some(2),
             origin_row: Some(3),
             origin_col: Some(4),
             origin_sheet: Some("S".into()),
-        }),
+        })),
         extra: ExcelErrorExtra::Spill {
             expected_rows: 2,
             expected_cols: 3,

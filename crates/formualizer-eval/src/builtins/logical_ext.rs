@@ -183,7 +183,7 @@ impl Function for XorFn {
         for a in args {
             if let Ok(view) = a.range_view() {
                 let mut err: Option<LiteralValue> = None;
-                view.for_each_stored_cell(&mut |val| {
+                view.for_each_filled_cell(&mut |val| {
                     match val {
                         LiteralValue::Boolean(b) => {
                             saw_logical = true;
@@ -203,7 +203,6 @@ impl Function for XorFn {
                                 true_count += 1;
                             }
                         }
-                        LiteralValue::Empty => {}
                         // Text inside a reference is ignored, as in Excel.
                         LiteralValue::Text(_) => {}
                         LiteralValue::Error(_) => {
@@ -397,6 +396,7 @@ fn lift_error_fallback<'a, 'b>(
         Lifted::Array(r, s) => (r, s),
     };
     let (out_rows, out_cols) = target_shape(&[shape, fb_shape]);
+    crate::array_size::check_held(&[shape, fb_shape], (out_rows, out_cols))?;
     let mut out = Vec::with_capacity(out_rows);
     for i in 0..out_rows {
         let mut row = Vec::with_capacity(out_cols);

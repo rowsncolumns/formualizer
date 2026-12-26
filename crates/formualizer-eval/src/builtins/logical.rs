@@ -598,8 +598,17 @@ fn if_elementwise<'a, 'b, 'c>(
             None => LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
         }
     };
+    let shape_of = |rows: &[Vec<LiteralValue>]| (rows.len(), rows.first().map_or(0, Vec::len));
+    crate::array_size::check_held(
+        &[
+            shape_of(&when_true),
+            when_false.as_deref().map_or((0, 0), shape_of),
+        ],
+        shape,
+    )?;
     let mut out = Vec::with_capacity(shape.0);
-    for (i, row) in conds.iter().enumerate() {
+    // A row of the condition is gone once its row of the result is there.
+    for (i, row) in conds.into_iter().enumerate() {
         let mut out_row = Vec::with_capacity(shape.1);
         for (j, cond) in row.iter().enumerate() {
             out_row.push(match if_truthy(cond, true) {

@@ -315,7 +315,7 @@ impl<'a> RangeView<'a> {
             .iter()
             .enumerate()
             .take_while(|&(_, &s)| s < end)
-            .all(|(i, _)| column.chunk(first + i).is_none())
+            .all(|(i, _)| column.chunk(first + i).is_none_or(|ch| ch.holds_nothing()))
     }
 
     /// How many of this view's rows and columns, from its first on, the sheet reaches: every cell
@@ -556,6 +556,56 @@ impl<'a> RangeView<'a> {
         Ok(())
     }
 
+    /// The columns of this view that may hold something in rows `rel_start..rel_start + len`, in
+    /// order; every cell of the other columns is blank there.
+    pub(crate) fn filled_columns(&self, rel_start: usize, len: usize) -> Vec<usize> {
+        (0..self.stored_dims().1)
+            .filter(|&c| !self.is_blank_segment(c, rel_start, len))
+            .collect()
+    }
+
+    /// [`Self::for_each_cell`] without the blank cells, in the same order. A column that holds
+    /// nothing costs nothing for a whole chunk of rows, so a range over every column of a sheet
+    /// is read in the time its values take.
+    pub fn for_each_filled_cell(
+        &self,
+        f: &mut dyn FnMut(&LiteralValue) -> Result<(), ExcelError>,
+    ) -> Result<(), ExcelError> {
+        self.for_each_filled_cell_at(&mut |_, _, v| f(v))
+    }
+
+    /// [`Self::for_each_filled_cell`] with each cell's row and column in the view.
+    pub fn for_each_filled_cell_at(
+        &self,
+        f: &mut dyn FnMut(usize, usize, &LiteralValue) -> Result<(), ExcelError>,
+    ) -> Result<(), ExcelError> {
+        let (rows, _) = self.stored_dims();
+        let starts = &self.sheet().chunk_starts;
+        let mut start = 0;
+        while start < rows {
+            if let Some(token) = &self.cancel_token
+                && token.load(Ordering::Relaxed)
+            {
+                return Err(ExcelError::new(
+                    formualizer_common::ExcelErrorKind::Cancelled,
+                ));
+            }
+            let next = starts.partition_point(|&s| s <= self.sr + start);
+            let end = starts.get(next).map_or(rows, |&s| rows.min(s - self.sr));
+            let columns = self.filled_columns(start, end - start);
+            for r in start..end {
+                for &c in &columns {
+                    match self.get_cell(r, c) {
+                        LiteralValue::Empty => {}
+                        value => f(r, c, &value)?,
+                    }
+                }
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     /// Visit each row as a borrowed slice (buffered).
     pub fn for_each_row(
         &self,
@@ -570,6 +620,15 @@ impl<'a> RangeView<'a> {
             f(&buf[..])?;
         }
         Ok(())
+    }
+
+    /// The cells as rows of their own, or the error an array of that size is
+    /// ([`crate::array_size`]).
+    pub fn owned_rows(&self) -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
+        crate::array_size::check_array_size(self.rows, self.cols)?;
+        Ok((0..self.rows)
+            .map(|r| (0..self.cols).map(|c| self.get_cell(r, c)).collect())
+            .collect())
     }
 
     /// Visit each column as a contiguous slice (buffered).
