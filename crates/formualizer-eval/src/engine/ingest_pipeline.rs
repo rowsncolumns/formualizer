@@ -589,8 +589,10 @@ impl<'a> IngestPipeline<'a> {
 
                 let height = er.saturating_sub(sr) + 1;
                 let width = ec.saturating_sub(sc) + 1;
-                let size = (width * height) as usize;
-                if self.policy.expand_small_ranges && size <= self.policy.range_expansion_limit {
+                let size = u64::from(width) * u64::from(height);
+                if self.policy.expand_small_ranges
+                    && size <= self.policy.range_expansion_limit as u64
+                {
                     let sheet_id =
                         self.resolve_reference_sheet(sheet.as_deref(), current_sheet_id)?;
                     for row in sr..=er {
@@ -698,8 +700,10 @@ impl<'a> IngestPipeline<'a> {
                 if sr > er || sc > ec {
                     return Err(ExcelError::new(ExcelErrorKind::Ref));
                 }
-                let size = ((ec - sc + 1) * (er - sr + 1)) as usize;
-                if self.policy.expand_small_ranges && size <= self.policy.range_expansion_limit {
+                let size = u64::from(ec - sc + 1) * u64::from(er - sr + 1);
+                if self.policy.expand_small_ranges
+                    && size <= self.policy.range_expansion_limit as u64
+                {
                     for row in sr..=er {
                         for col in sc..=ec {
                             plan.direct_cell_deps.push(CellRef::new(

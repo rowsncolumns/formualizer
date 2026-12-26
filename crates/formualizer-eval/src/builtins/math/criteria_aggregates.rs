@@ -303,24 +303,48 @@ fn eval_if_family<'a, 'b>(
                 continue;
             }
 
-            // Get slices for all criteria and sum range
-            let mut crit_num_slices = Vec::with_capacity(crit_specs.len());
-            let mut crit_text_slices = Vec::with_capacity(crit_specs.len());
-            for (rv, _, _) in &crit_specs {
-                if let Some(v) = rv {
-                    crit_num_slices.push(Some(v.slice_numbers(row_start, row_len)));
-                    crit_text_slices.push(Some(v.slice_lowered_text(row_start, row_len)));
-                } else {
-                    crit_num_slices.push(None);
-                    crit_text_slices.push(None);
+            // Columns blank in these rows, in each range that reaches them, are alike: the first
+            // of them is worked out and counts for all. `reached` tells them apart, the number of
+            // ranges that reach the column.
+            let blank_kind = |c: usize| -> Option<usize> {
+                let mut reached = 0;
+                for view in crit_specs
+                    .iter()
+                    .filter_map(|(rv, _, _)| rv.as_ref())
+                    .chain(sum_view.as_ref())
+                {
+                    if c < view.dims().1 {
+                        if !view.is_blank_segment(c, row_start, row_len) {
+                            return None;
+                        }
+                        reached += 1;
+                    }
+                }
+                Some(reached)
+            };
+            let mut blank_cols = vec![0usize; crit_specs.len() + 2];
+            for c in 0..dims.1 {
+                if let Some(reached) = blank_kind(c) {
+                    blank_cols[reached] += 1;
                 }
             }
-
-            let sum_slices = sum_view
-                .as_ref()
-                .map(|v| v.slice_numbers(row_start, row_len));
+            // The numbers of one column, `None` where it has none.
+            let numbers_of = |view: &crate::engine::range_view::RangeView<'_>, c: usize| {
+                if c >= view.dims().1 {
+                    return None;
+                }
+                view.column(c).slice_numbers(row_start, row_len).pop()?
+            };
 
             for c in 0..dims.1 {
+                let times = match blank_kind(c) {
+                    // Taken: a column like this one has counted for it.
+                    Some(reached) => match std::mem::take(&mut blank_cols[reached]) {
+                        0 => continue,
+                        n => n,
+                    },
+                    None => 1,
+                };
                 let mut mask_opt: Option<BooleanArray> = None;
                 let mut impossible = false;
 
@@ -394,27 +418,22 @@ fn eval_if_family<'a, 'b>(
                     }
 
                     // Compute mask for this chunk
-                    let num_col = crit_num_slices[j]
-                        .as_ref()
-                        .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
-                    let text_col = crit_text_slices[j]
-                        .as_ref()
-                        .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
+                    let num_col = crit_specs[j].0.as_ref().and_then(|v| numbers_of(v, c));
 
-                    let m = match (pred, num_col, text_col) {
-                        (crate::args::CriteriaPredicate::Gt(n), Some(nc), _) => {
+                    let m = match (pred, num_col.as_ref()) {
+                        (crate::args::CriteriaPredicate::Gt(n), Some(nc)) => {
                             cmp::gt(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
                         }
-                        (crate::args::CriteriaPredicate::Ge(n), Some(nc), _) => {
+                        (crate::args::CriteriaPredicate::Ge(n), Some(nc)) => {
                             cmp::gt_eq(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
                         }
-                        (crate::args::CriteriaPredicate::Lt(n), Some(nc), _) => {
+                        (crate::args::CriteriaPredicate::Lt(n), Some(nc)) => {
                             cmp::lt(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
                         }
-                        (crate::args::CriteriaPredicate::Le(n), Some(nc), _) => {
+                        (crate::args::CriteriaPredicate::Le(n), Some(nc)) => {
                             cmp::lt_eq(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
                         }
-                        (crate::args::CriteriaPredicate::Eq(v), nc, tc) => {
+                        (crate::args::CriteriaPredicate::Eq(v), nc) => {
                             match v {
                                 LiteralValue::Number(x) => {
                                     let nx = *x;
@@ -520,7 +539,7 @@ fn eval_if_family<'a, 'b>(
                                 }
                             }
                         }
-                        (crate::args::CriteriaPredicate::Ne(v), nc, tc) => match v {
+                        (crate::args::CriteriaPredicate::Ne(v), nc) => match v {
                             LiteralValue::Number(x) => {
                                 let nx = *x;
                                 if let Some(nc) = nc {
@@ -614,7 +633,7 @@ fn eval_if_family<'a, 'b>(
                                 bb.finish()
                             }
                         },
-                        (crate::args::CriteriaPredicate::TextLike { .. }, _, _) => {
+                        (crate::args::CriteriaPredicate::TextLike { .. }, _) => {
                             let mut bb =
                                 arrow_array::builder::BooleanBuilder::with_capacity(row_len);
                             let view = crit_specs[j].0.as_ref().unwrap();
@@ -661,13 +680,9 @@ fn eval_if_family<'a, 'b>(
                 match mask_opt {
                     Some(mask) => {
                         if agg_type == AggregationType::Count {
-                            total_count += (0..mask.len())
-                                .filter(|&i| mask.is_valid(i) && mask.value(i))
-                                .count() as i64;
+                            total_count += (mask.true_count() * times) as i64;
                         } else {
-                            let target_col = sum_slices
-                                .as_ref()
-                                .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
+                            let target_col = sum_view.as_ref().and_then(|v| numbers_of(v, c));
                             if let Some(tc) = target_col {
                                 let filtered = filter_array(tc.as_ref(), &mask).unwrap();
                                 let f64_arr =
@@ -679,22 +694,20 @@ fn eval_if_family<'a, 'b>(
                             } else if let Some(ref s) = sum_scalar
                                 && let Ok(n) = coerce_num(s)
                             {
-                                let count = (0..mask.len())
-                                    .filter(|&i| mask.is_valid(i) && mask.value(i))
-                                    .count() as i64;
-                                total_sum += n * count as f64;
-                                total_count += count;
+                                let count = mask.true_count();
+                                for _ in 0..times {
+                                    total_sum += n * count as f64;
+                                }
+                                total_count += (count * times) as i64;
                             }
                         }
                     }
                     None => {
                         // No masks: everything matches
                         if agg_type == AggregationType::Count {
-                            total_count += row_len as i64;
+                            total_count += (row_len * times) as i64;
                         } else {
-                            let target_col = sum_slices
-                                .as_ref()
-                                .and_then(|cols| cols.get(c).and_then(|a| a.as_ref()));
+                            let target_col = sum_view.as_ref().and_then(|v| numbers_of(v, c));
                             if let Some(tc) = target_col {
                                 if let Some(s) = sum_array::<Float64Type, _>(tc.as_ref()) {
                                     total_sum += s;
@@ -703,8 +716,10 @@ fn eval_if_family<'a, 'b>(
                             } else if let Some(ref s) = sum_scalar
                                 && let Ok(n) = coerce_num(s)
                             {
-                                total_sum += n * row_len as f64;
-                                total_count += row_len as i64;
+                                for _ in 0..times {
+                                    total_sum += n * row_len as f64;
+                                }
+                                total_count += (row_len * times) as i64;
                             }
                         }
                     }
