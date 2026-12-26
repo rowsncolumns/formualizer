@@ -307,7 +307,7 @@ impl DataStore {
 
     /// Retrieve an AST node from its ID
     pub fn retrieve_ast(&self, id: AstNodeId, sheet_registry: &SheetRegistry) -> Option<ASTNode> {
-        self.reconstruct_ast_node(id, sheet_registry)
+        self.reconstruct_ast_node(id, sheet_registry, &|_| None)
     }
 
     pub fn resolve_ast_string(&self, id: StringId) -> &str {
@@ -597,11 +597,24 @@ impl DataStore {
         }
     }
 
-    /// Reconstruct an ASTNode from arena representation
+    /// Is the node a range without a last row or column (`A:A`, `A5:A`)?
+    pub(crate) fn reference_is_open(&self, id: AstNodeId) -> bool {
+        matches!(
+            self.get_node(id),
+            Some(super::ast::AstNodeData::Reference {
+                ref_type: CompactRefType::Range { end_row, end_col, .. },
+                ..
+            }) if *end_row == u32::MAX || *end_col == u32::MAX
+        )
+    }
+
+    /// Reconstruct an ASTNode from arena representation. `literal`: the constant of a node, where
+    /// it is not the one stored.
     pub(crate) fn reconstruct_ast_node(
         &self,
         id: AstNodeId,
         sheet_registry: &SheetRegistry,
+        literal: &dyn Fn(AstNodeId) -> Option<LiteralValue>,
     ) -> Option<ASTNode> {
         use super::ast::AstNodeData;
 
@@ -609,7 +622,7 @@ impl DataStore {
 
         let node_type = match node_data {
             AstNodeData::Literal(value_ref) => {
-                let lit = self.retrieve_value(*value_ref);
+                let lit = literal(id).unwrap_or_else(|| self.retrieve_value(*value_ref));
                 ASTNodeType::Literal(lit)
             }
 
@@ -627,17 +640,19 @@ impl DataStore {
 
             AstNodeData::UnaryOp { op_id, expr_id } => {
                 let op = self.asts.resolve_string(*op_id).to_string();
-                let expr = Box::new(self.reconstruct_ast_node(*expr_id, sheet_registry)?);
+                let expr =
+                    Box::new(self.reconstruct_ast_node(*expr_id, sheet_registry, literal)?);
                 ASTNodeType::UnaryOp { op, expr }
             }
 
             AstNodeData::BinaryOp { .. } => {
                 // A chain is as deep as it is long: walk its left spine with a loop (FX-02).
                 let (bottom, spine) = self.asts.binary_chain(id);
-                let mut acc = self.reconstruct_ast_node(bottom, sheet_registry)?;
+                let mut acc = self.reconstruct_ast_node(bottom, sheet_registry, literal)?;
                 for (_, op_id, right_id) in spine {
                     let op = self.asts.resolve_string(op_id).to_string();
-                    let right = Box::new(self.reconstruct_ast_node(right_id, sheet_registry)?);
+                    let right =
+                        Box::new(self.reconstruct_ast_node(right_id, sheet_registry, literal)?);
                     acc = ASTNode {
                         node_type: ASTNodeType::BinaryOp {
                             op,
@@ -656,7 +671,9 @@ impl DataStore {
                 let arg_ids = self.asts.get_function_args(id)?;
                 let args: Vec<ASTNode> = arg_ids
                     .iter()
-                    .filter_map(|&arg_id| self.reconstruct_ast_node(arg_id, sheet_registry))
+                    .filter_map(|&arg_id| {
+                        self.reconstruct_ast_node(arg_id, sheet_registry, literal)
+                    })
                     .collect();
                 if name == crate::builtins::lambda::IMMEDIATE_CALL_FUNCTION && !args.is_empty() {
                     let mut args = args.into_iter();
@@ -679,7 +696,8 @@ impl DataStore {
                     for c in 0..*cols {
                         let idx = (r * *cols + c) as usize;
                         if let Some(&elem_id) = elements.get(idx)
-                            && let Some(node) = self.reconstruct_ast_node(elem_id, sheet_registry)
+                            && let Some(node) =
+                                self.reconstruct_ast_node(elem_id, sheet_registry, literal)
                         {
                             row.push(node);
                         }

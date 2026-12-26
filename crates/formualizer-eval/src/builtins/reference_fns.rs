@@ -317,8 +317,8 @@ impl Function for IndexFn {
             None
         };
 
-        // Range/Cell/structured references; unbounded ranges (e.g. B:B, 2:2)
-        // are clamped to the used region instead of erroring.
+        // Range/Cell/structured references. The entire row or column of an unbounded range
+        // (`INDEX(A:C,0,2)`) is the used part of it.
         let (sheet, sr, sc, er, ec) = match resolve_reference_bounds(ctx, &base) {
             Ok(bounds) => bounds,
             // A table without a grid address indexes by value in eval(), and so does a range in
@@ -329,9 +329,20 @@ impl Function for IndexFn {
             Err(e) => return Some(Err(e)),
         };
 
+        // A cell below the data of `B:B` is still one of its cells.
+        let (last_row, last_col) = match &base {
+            ReferenceType::Range {
+                end_row, end_col, ..
+            } => (
+                end_row.map_or(1_048_576, |_| er),
+                end_col.map_or(16_384, |_| ec),
+            ),
+            _ => (er, ec),
+        };
+
         let (row, col) = match explicit_col {
             Some(col) => (position, col),
-            None if sr == er => {
+            None if sr == last_row => {
                 // Excel treats INDEX(single_row_range, n) as horizontal indexing.
                 (1, position)
             }
@@ -367,7 +378,7 @@ impl Function for IndexFn {
             // INDEX(range, r, 0) -> the entire row r (degenerates to a cell for a
             // single-column range).
             let r = sr + (row as u32) - 1;
-            if r > er {
+            if r > last_row {
                 return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
             }
             return Some(Ok(if sc == ec {
@@ -380,7 +391,7 @@ impl Function for IndexFn {
             // INDEX(range, 0, c) -> the entire column c (degenerates to a cell for a
             // single-row range).
             let c = sc + (col as u32) - 1;
-            if c > ec {
+            if c > last_col {
                 return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
             }
             return Some(Ok(if sr == er {
@@ -391,7 +402,7 @@ impl Function for IndexFn {
         }
         let r = sr + (row as u32) - 1;
         let c = sc + (col as u32) - 1;
-        if r > er || c > ec {
+        if r > last_row || c > last_col {
             return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
         }
 

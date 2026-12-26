@@ -105,6 +105,8 @@ pub struct Interpreter<'a> {
     reference_col_delta: i64,
     disable_ast_planner: bool,
     parameter_bindings: Option<InterpreterParameterBindings<'a>>,
+    /// The formula's whole columns have been looked at, see [`crate::side_by_side`].
+    one_end: bool,
 }
 
 impl<'a> Interpreter<'a> {
@@ -118,6 +120,7 @@ impl<'a> Interpreter<'a> {
             reference_col_delta: 0,
             disable_ast_planner: false,
             parameter_bindings: None,
+            one_end: false,
         }
     }
 
@@ -135,6 +138,7 @@ impl<'a> Interpreter<'a> {
             reference_col_delta: 0,
             disable_ast_planner: false,
             parameter_bindings: None,
+            one_end: false,
         }
     }
 
@@ -156,6 +160,7 @@ impl<'a> Interpreter<'a> {
             reference_col_delta: self.reference_col_delta,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
+            one_end: self.one_end,
         }
     }
 
@@ -169,6 +174,7 @@ impl<'a> Interpreter<'a> {
             reference_col_delta: self.reference_col_delta,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: self.parameter_bindings,
+            one_end: self.one_end,
         }
     }
 
@@ -185,6 +191,7 @@ impl<'a> Interpreter<'a> {
             reference_col_delta: self.reference_col_delta,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: Some(bindings),
+            one_end: self.one_end,
         }
     }
 
@@ -279,6 +286,7 @@ impl<'a> Interpreter<'a> {
             reference_col_delta: 0,
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: None,
+            one_end: false,
         };
         match clean.evaluate_ast(&ast) {
             Ok(crate::traits::CalcValue::Callable(c)) => Some(c),
@@ -756,7 +764,22 @@ impl<'a> Interpreter<'a> {
 
     /* ===================  public  =================== */
     pub fn evaluate_ast(&self, node: &ASTNode) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
-        self.evaluate_ast_uncached(node)
+        if self.one_end {
+            return self.evaluate_ast_uncached(node);
+        }
+        let formula = self.with_one_end();
+        match crate::side_by_side::with_one_end(&formula, node) {
+            Some(node) => formula.evaluate_ast_uncached(&node),
+            None => formula.evaluate_ast_uncached(node),
+        }
+    }
+
+    /// The same place, inside a formula whose whole columns have been looked at.
+    fn with_one_end(&self) -> Self {
+        Self {
+            one_end: true,
+            ..self.with_local_env(self.local_env.clone())
+        }
     }
 
     pub(crate) fn evaluate_ast_with_offset(
@@ -774,8 +797,9 @@ impl<'a> Interpreter<'a> {
             reference_col_delta: col_delta,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
+            one_end: self.one_end,
         };
-        offset.evaluate_ast_uncached(node)
+        offset.evaluate_ast(node)
     }
 
     /// The reference an AST reference node stands for in this scope: a `LET` /
@@ -833,8 +857,17 @@ impl<'a> Interpreter<'a> {
             reference_col_delta: col_delta,
             disable_ast_planner: true,
             parameter_bindings: self.parameter_bindings,
+            one_end: self.one_end,
         };
         offset.evaluate_arena_ast(node_id, data_store, sheet_registry)
+    }
+
+    /// The constant that stands at this place in the formula being evaluated, where it is one of
+    /// several that differ in their constants only.
+    fn bound_literal(&self, node_id: AstNodeId) -> Option<LiteralValue> {
+        let bindings = self.parameter_bindings?;
+        let slot = bindings.literal_slots_by_node.get(&node_id)?;
+        bindings.literal_values.get(slot.0 as usize).cloned()
     }
 
     pub(crate) fn evaluate_arena_ast(
@@ -843,17 +876,27 @@ impl<'a> Interpreter<'a> {
         data_store: &DataStore,
         sheet_registry: &SheetRegistry,
     ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        if !self.one_end {
+            let formula = self.with_one_end();
+            if crate::side_by_side::may_need_one_end(&formula, node_id, data_store)
+                && let Some(node) =
+                    data_store.reconstruct_ast_node(node_id, sheet_registry, &|literal| {
+                        self.bound_literal(literal)
+                    })
+                && let Some(node) = crate::side_by_side::with_one_end(&formula, &node)
+            {
+                return formula.evaluate_ast_uncached(&node);
+            }
+            return formula.evaluate_arena_ast(node_id, data_store, sheet_registry);
+        }
         let node = data_store.get_node(node_id).ok_or_else(|| {
             ExcelError::new(ExcelErrorKind::Value).with_message("Missing AST node")
         })?;
 
         match node {
             AstNodeData::Literal(vref) => {
-                if let Some(bindings) = self.parameter_bindings
-                    && let Some(slot_id) = bindings.literal_slots_by_node.get(&node_id)
-                    && let Some(value) = bindings.literal_values.get(slot_id.0 as usize)
-                {
-                    return Ok(crate::traits::CalcValue::Scalar(value.clone()));
+                if let Some(value) = self.bound_literal(node_id) {
+                    return Ok(crate::traits::CalcValue::Scalar(value));
                 }
                 Ok(crate::traits::CalcValue::Scalar(
                     data_store.retrieve_value(*vref),
