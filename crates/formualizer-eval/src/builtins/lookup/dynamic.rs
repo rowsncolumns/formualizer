@@ -3,7 +3,7 @@
 //! Notes / Simplifications (documented for future refinement):
 //! - XLOOKUP supports: lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode]
 //!   * match_mode: 0 exact (default), -1 exact-or-next-smaller, 1 exact-or-next-larger, 2 wildcard (basic * ?), 3 regex
-//!   * search_mode: 1 forward (default), -1 reverse; (2 / -2 binary not yet implemented -> treated as 1 / -1)
+//!   * search_mode: 1 forward (default), -1 reverse; 2 and -2 halve ascending and descending cells for the next smaller or larger item and are treated as 1 / -1 otherwise
 //!   * Wildcard mode (2) is case-insensitive and supports Excel-style escapes (~).
 //! - FILTER supports: array, include, [if_empty]; Shapes must be broadcast-compatible by rows (include is 1-D).
 //!   * include may be vertical column vector OR same sized 2D; we reduce any non-zero truthy cell to include row.
@@ -14,9 +14,8 @@
 //! - All functions return Array literal values (spills) – engine handles spill placement later.
 //!
 //! TODO(backlog):
-//! - Binary search for XLOOKUP approximate modes; currently linear scan.
 //! - Better type coercion parity with Excel (booleans/text vs numbers nuances).
-//! - Match unsorted detection for approximate modes (#N/A) and wildcard escaping.
+//! - Wildcard escaping.
 //! - PERFORMANCE: streaming FILTER without full materialization; UNIQUE using smallvec for tiny sets.
 
 use super::super::utils::collapse_if_scalar;
@@ -27,12 +26,11 @@ use super::lookup_utils::{
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::engine::lookup_index_cache::LookupAxis;
 use crate::engine::range_view::RangeView;
-use crate::engine::searched_line::SearchedLine;
+use crate::engine::searched_line::{Candidates, Line, SearchedLine};
 use crate::function::Function; // FnCaps imported via macro
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
-use std::sync::Arc;
 
 /* ─────────────────── generated-array allocation guard ───────────────────
  *
@@ -466,44 +464,14 @@ impl Function for XLookupFn {
                 }
             }
         } else if match_mode == -1 || match_mode == 1 {
-            // Excel's approximate-match order (numbers < text < logicals, no cross-type
-            // coercion) decides "next smaller" / "next larger" — spreadsheet#939 Z-08.
-            let mut best: Option<(usize, LiteralValue)> = None;
-
-            let mut prev: Option<LiteralValue> = None;
-            let searched = searched_for(&needle, &lookup_view, _ctx)?;
-            for i in searched_positions(&needle, searched.as_deref(), lookup_len) {
-                let cand = if vertical {
-                    lookup_view.get_cell(i, 0)
-                } else {
-                    lookup_view.get_cell(0, i)
-                };
-
-                if let Some(p) = prev.as_ref()
-                    && cmp_for_approx_lookup(p, &cand) == std::cmp::Ordering::Greater
-                {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::new(ExcelErrorKind::Na),
-                    )));
-                }
-                prev = Some(cand.clone());
-
-                match cmp_for_approx_lookup(&cand, &needle) {
-                    std::cmp::Ordering::Equal => {
-                        found = Some(i);
-                        break;
-                    }
-                    side => {
-                        if approx_candidate_improves(match_mode, side, &cand, best.as_ref()) {
-                            best = Some((i, cand));
-                        }
-                    }
-                }
-            }
-
-            if found.is_none() {
-                found = best.map(|(i, _)| i);
-            }
+            found = nearest_item(
+                &lookup_view,
+                lookup_len,
+                &needle,
+                match_mode == 1,
+                search_mode,
+                _ctx,
+            )?;
         } else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
@@ -600,8 +568,8 @@ pub struct XMatchFn;
 /// faq:
 ///   - q: "How do search_mode values affect duplicate matches?"
 ///     a: "search_mode=1 returns the first qualifying match, while search_mode=-1 scans from the end and returns the last qualifying match."
-///   - q: "When do binary-intent search modes (2 or -2) return #N/A?"
-///     a: "For approximate modes they require sorted data in the expected direction; unsorted arrays are treated as no valid match and return #N/A."
+///   - q: "What do the binary search modes (2 or -2) return on unsorted data?"
+///     a: "With match_mode -1 or 1 the item at which a binary search ends, as in Excel, which can be the wrong one. Search modes 1 and -1 need no order."
 /// ```
 /// [formualizer-docgen:schema:start]
 /// Name: XMATCH
@@ -800,72 +768,14 @@ impl Function for XMatchFn {
                 }
             }
         } else if match_mode == -1 || match_mode == 1 {
-            // Approximate match: -1 = exact or next smaller, 1 = exact or next larger, in
-            // Excel's approximate-match order (numbers < text < logicals, no cross-type
-            // coercion) — spreadsheet#939 Z-08.
-            let mut best: Option<(usize, LiteralValue)> = None;
-
-            // Determine iteration direction based on search_mode
-            let use_reverse = search_mode == -1 || search_mode == -2;
-            let searched = searched_for(&needle, &lookup_view, _ctx)?;
-            let positions = || searched_positions(&needle, searched.as_deref(), lookup_len);
-            let indices: Box<dyn Iterator<Item = usize>> = if use_reverse {
-                Box::new(positions().rev())
-            } else {
-                positions()
-            };
-
-            // For binary search modes (2, -2), data should be sorted
-            // We verify sorting for approximate modes
-            if (search_mode == 2 || search_mode == -2) && match_mode != 0 {
-                let ascending = search_mode == 2;
-                let mut prev: Option<LiteralValue> = None;
-                for i in positions() {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if let Some(p) = prev.as_ref() {
-                        let order = cmp_for_approx_lookup(p, &cand);
-                        let sorted_ok = if ascending {
-                            order != std::cmp::Ordering::Greater
-                        } else {
-                            order != std::cmp::Ordering::Less
-                        };
-                        if !sorted_ok {
-                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                ExcelError::new(ExcelErrorKind::Na),
-                            )));
-                        }
-                    }
-                    prev = Some(cand);
-                }
-            }
-
-            for i in indices {
-                let cand = if vertical {
-                    lookup_view.get_cell(i, 0)
-                } else {
-                    lookup_view.get_cell(0, i)
-                };
-
-                match cmp_for_approx_lookup(&cand, &needle) {
-                    std::cmp::Ordering::Equal => {
-                        found = Some(i);
-                        break;
-                    }
-                    side => {
-                        if approx_candidate_improves(match_mode, side, &cand, best.as_ref()) {
-                            best = Some((i, cand));
-                        }
-                    }
-                }
-            }
-
-            if found.is_none() {
-                found = best.map(|(i, _)| i);
-            }
+            found = nearest_item(
+                &lookup_view,
+                lookup_len,
+                &needle,
+                match_mode == 1,
+                search_mode,
+                _ctx,
+            )?;
         } else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
@@ -883,49 +793,66 @@ impl Function for XMatchFn {
     }
 }
 
-/// The cells `XLOOKUP` / `XMATCH` look at for the next smaller or the next larger item (see
-/// [`crate::engine::searched_line`]). `None` for a blank lookup value, which can mean a blank
-/// cell here: every cell is looked at.
-fn searched_for<'b>(
-    needle: &LiteralValue,
-    line: &RangeView<'_>,
-    ctx: &dyn FunctionContext<'b>,
-) -> Result<Option<Arc<SearchedLine>>, ExcelError> {
-    match needle {
-        LiteralValue::Empty => Ok(None),
-        _ => SearchedLine::in_view(line, ctx).map(Some),
-    }
-}
-
-/// The positions of the cells [`searched_for`] names, of `len` cells.
-fn searched_positions<'s>(
-    needle: &LiteralValue,
-    searched: Option<&'s SearchedLine>,
+/// `XLOOKUP` / `XMATCH` with match mode -1 or 1 over the `len` cells of `row_or_column`: the
+/// position of the first cell that equals `needle`, or else of the next smaller or the next
+/// `larger` item, and the last such cell with search mode -1. These two search modes need no
+/// order. Search modes 2 and -2 halve the cells, which ascend or descend; in no order they end
+/// where the halving ends, as in Excel.
+///
+/// Blank cells and errors are passed over (see [`crate::engine::searched_line`]), and so are
+/// values of another type where every cell is read; a halving has them in the order numbers,
+/// text, logicals. A blank lookup value can mean a blank cell here: every cell is looked at.
+fn nearest_item<'b>(
+    row_or_column: &RangeView<'_>,
     len: usize,
-) -> Box<dyn DoubleEndedIterator<Item = usize> + 's> {
-    match searched {
-        Some(searched) => Box::new(searched.candidates(needle).into_positions()),
-        None => Box::new(0..len),
-    }
-}
-
-/// `XLOOKUP` / `XMATCH` approximate selection: for match_mode -1 (next smaller) a candidate
-/// BELOW the needle beats the current best when it is larger; for match_mode 1 (next larger) a
-/// candidate ABOVE the needle beats it when it is smaller. `side` is the candidate's order
-/// relative to the needle (never `Equal` here).
-fn approx_candidate_improves(
-    match_mode: i64,
-    side: std::cmp::Ordering,
-    cand: &LiteralValue,
-    best: Option<&(usize, LiteralValue)>,
-) -> bool {
+    needle: &LiteralValue,
+    larger: bool,
+    search_mode: i64,
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<Option<usize>, ExcelError> {
     use std::cmp::Ordering;
-    let (wanted_side, better) = if match_mode == -1 {
-        (Ordering::Less, Ordering::Greater)
-    } else {
-        (Ordering::Greater, Ordering::Less)
+    let searched = match needle {
+        LiteralValue::Empty => None,
+        _ => Some(SearchedLine::in_view(row_or_column, ctx)?),
     };
-    side == wanted_side && best.is_none_or(|(_, b)| cmp_for_approx_lookup(cand, b) == better)
+    let line = Line::View(row_or_column);
+    if search_mode.abs() == 2 {
+        let cells = match &searched {
+            Some(searched) => searched.filled(),
+            None => Candidates::every_cell(len),
+        };
+        return Ok(cells.nearest(&line, needle, larger, search_mode < 0));
+    }
+    let cells = match &searched {
+        Some(searched) => searched.candidates(needle),
+        None => Candidates::every_cell(len),
+    };
+    let positions: Box<dyn Iterator<Item = usize>> = if search_mode == -1 {
+        Box::new(cells.into_positions().rev())
+    } else {
+        Box::new(cells.into_positions())
+    };
+    let (wanted, nearer) = if larger {
+        (Ordering::Greater, Ordering::Less)
+    } else {
+        (Ordering::Less, Ordering::Greater)
+    };
+    let mut best: Option<(usize, LiteralValue)> = None;
+    for at in positions {
+        let value = line.get(at);
+        match cmp_for_approx_lookup(&value, needle) {
+            Ordering::Equal => return Ok(Some(at)),
+            side if side == wanted
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, b)| cmp_for_approx_lookup(&value, b) == nearer) =>
+            {
+                best = Some((at, value.into_owned()));
+            }
+            _ => {}
+        }
+    }
+    Ok(best.map(|(at, _)| at))
 }
 
 /// A numeric argument that may be a scalar or an array/range of numbers (`SORT`'s

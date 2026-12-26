@@ -2,8 +2,7 @@
 //!
 //! Implementation notes:
 //! - MATCH supports match_type: 0 exact, 1 approximate (largest <= lookup), -1 approximate (smallest >= lookup)
-//! - Approximate modes assume data sorted ascending (1) or descending (-1); unsorted leads to #N/A like Excel (we don't yet detect unsorted reliably, TODO)
-//! - The approximate modes search by halving, over the cells `engine::searched_line` names: blank cells and errors are passed over.
+//! - The approximate modes search by halving, over the cells `engine::searched_line` names: blank cells, errors and values of another type are passed over. They assume data sorted ascending (1) or descending (-1) and do not check it: in no order the answer is the one Excel's halving ends at.
 //! - VLOOKUP/HLOOKUP wrap MATCH logic; VLOOKUP: vertical first column; HLOOKUP: horizontal first row.
 //! - Error propagation: if lookup_value is error -> propagate. If table/range contains errors in non-deciding positions, they don't matter unless selected.
 //! - Type coercion: current simple: numbers vs numeric text coerced; text comparison case-insensitive? Excel is case-insensitive for MATCH (without wildcards). We implement case-insensitive for now.
@@ -20,53 +19,29 @@ use formualizer_common::ArgKind;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
-/// The position of `needle` in a row or a column searched in order: with `mode` 1 the last value
-/// that is not above it, with -1 the smallest that is not below it.
+/// The position of `needle` in a row or a column searched in order: the last value that is not
+/// above it in ascending ones, or with `descending` the last that is not below it.
 fn search_in_order(
     line: &Line<'_>,
     needle: &LiteralValue,
-    mode: i32,
+    descending: bool,
 ) -> Result<Option<usize>, ExcelError> {
-    let searched = SearchedLine::of(line)?;
-    let cells = searched.candidates(needle);
-    Ok(if mode == 1 {
-        cells.last_at_most(line, needle)
-    } else {
-        cells.first_smallest_at_least(line, needle)
-    })
+    Ok(SearchedLine::of(line)?
+        .candidates(needle)
+        .last_up_to(line, needle, descending))
 }
 
-/// `MATCH` with 1 or -1 over a range: a range that is not in that order has no answer.
-fn match_in_range(
-    line: &Line<'_>,
-    searched: &SearchedLine,
-    needle: &LiteralValue,
-    mode: i32,
-) -> Option<usize> {
-    let cells = searched.candidates(needle);
-    if mode == 1 {
-        cells
-            .ascend(line)
-            .then(|| cells.last_at_most(line, needle))
-            .flatten()
-    } else {
-        cells
-            .descend(line)
-            .then(|| cells.match_descending(line, needle))
-            .flatten()
-    }
-}
-
-/// [`search_in_order`] with 1 over a view of one row or one column.
+/// [`search_in_order`] over a view of one row or one column.
 fn search_view_in_order<'b>(
     view: &RangeView<'_>,
     needle: &LiteralValue,
+    descending: bool,
     ctx: &dyn FunctionContext<'b>,
 ) -> Result<Option<usize>, ExcelError> {
     let line = Line::View(view);
     Ok(SearchedLine::in_view(view, ctx)?
         .candidates(needle)
-        .last_at_most(&line, needle))
+        .last_up_to(&line, needle, descending))
 }
 
 #[derive(Debug)]
@@ -80,7 +55,8 @@ pub struct MatchFn;
 /// - `match_type=0` performs exact matching and supports `*`, `?`, and `~` wildcards for text.
 /// - `match_type=1` looks for the largest value less than or equal to the lookup value.
 /// - `match_type=-1` looks for the smallest value greater than or equal to the lookup value.
-/// - Approximate modes require sorted data; unsorted data returns `#N/A`.
+/// - Approximate modes assume sorted data and do not check it: in no order the position is where
+///   the search ends, as in Excel.
 /// - If no match is found, returns `#N/A`.
 ///
 /// # Examples
@@ -111,8 +87,8 @@ pub struct MatchFn;
 ///   - XLOOKUP
 ///   - VLOOKUP
 /// faq:
-///   - q: "Why does MATCH with match_type 1 or -1 return #N/A on unsorted data?"
-///     a: "Approximate modes assume ordered lookup data; this implementation treats detected unsorted inputs as no valid match and returns #N/A."
+///   - q: "What does MATCH with match_type 1 or -1 return on unsorted data?"
+///     a: "The position at which a binary search ends, the same one Excel returns. It can be the wrong one, or #N/A; use match_type 0 for an exact match."
 ///   - q: "When are wildcards interpreted in MATCH?"
 ///     a: "Wildcard patterns (*, ?, ~ escapes) are only applied in exact mode (match_type=0) for text lookup values."
 /// ```
@@ -258,10 +234,8 @@ impl Function for MatchFn {
 
                     let (rows, cols) = rv.dims();
                     let idx = if rows == 1 || cols == 1 {
-                        match SearchedLine::in_view(&rv, ctx) {
-                            Ok(searched) => {
-                                match_in_range(&Line::View(&rv), &searched, &lookup_value, mt)
-                            }
+                        match search_view_in_order(&rv, &lookup_value, mt < 0, ctx) {
+                            Ok(found) => found,
                             Err(e) => {
                                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                                     e,
@@ -280,8 +254,15 @@ impl Function for MatchFn {
                         if rv.stored_rows() < rows {
                             values.push(LiteralValue::Empty);
                         }
+                        // Excel searches one row or one column. A block is searched where it is
+                        // in order, and else has no answer.
                         let line = Line::Values(&values);
-                        match_in_range(&line, &SearchedLine::of(&line)?, &lookup_value, mt)
+                        let searched = SearchedLine::of(&line)?;
+                        let cells = searched.candidates(&lookup_value);
+                        cells
+                            .in_order(&line, mt < 0)
+                            .then(|| cells.last_up_to(&line, &lookup_value, mt < 0))
+                            .flatten()
                     };
                     match idx {
                         Some(i) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
@@ -319,7 +300,7 @@ impl Function for MatchFn {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 find_exact_index(&values, &lookup_value, wildcard_mode)
             } else {
-                search_in_order(&Line::Values(&values), &lookup_value, mt)?
+                search_in_order(&Line::Values(&values), &lookup_value, mt < 0)?
             };
             match idx {
                 Some(i) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
@@ -485,6 +466,9 @@ impl Function for VLookupFn {
             )));
         }
         let lookup_value = blank_needle_as_zero(args[0].value()?.into_literal());
+        if let LiteralValue::Error(_) = lookup_value {
+            return Ok(crate::traits::CalcValue::Scalar(lookup_value));
+        }
 
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
@@ -529,7 +513,7 @@ impl Function for VLookupFn {
                     )?
                 }
             } else {
-                search_view_in_order(&first_col_view, &lookup_value, ctx)?
+                search_view_in_order(&first_col_view, &lookup_value, false, ctx)?
             };
 
             match row_idx_opt {
@@ -573,7 +557,7 @@ impl Function for VLookupFn {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 find_exact_index(&first_col, &lookup_value, wildcard_mode)
             } else {
-                search_in_order(&Line::Values(&first_col), &lookup_value, 1)?
+                search_in_order(&Line::Values(&first_col), &lookup_value, false)?
             };
 
             match row_idx_opt {
@@ -727,6 +711,9 @@ impl Function for HLookupFn {
             )));
         }
         let lookup_value = blank_needle_as_zero(args[0].value()?.into_literal());
+        if let LiteralValue::Error(_) = lookup_value {
+            return Ok(crate::traits::CalcValue::Scalar(lookup_value));
+        }
 
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
@@ -757,7 +744,7 @@ impl Function for HLookupFn {
             }
             let first_row_view = rv.sub_view(0, 0, 1, cols);
             let col_idx_opt = if approximate {
-                search_view_in_order(&first_row_view, &lookup_value, ctx)?
+                search_view_in_order(&first_row_view, &lookup_value, false, ctx)?
             } else {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 if !wildcard_mode
@@ -807,7 +794,7 @@ impl Function for HLookupFn {
             // First row values for lookup
             let first_row: Vec<LiteralValue> = table.first().cloned().unwrap_or_default();
             let col_idx_opt = if approximate {
-                search_in_order(&Line::Values(&first_row), &lookup_value, 1)?
+                search_in_order(&Line::Values(&first_row), &lookup_value, false)?
             } else {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 find_exact_index(&first_row, &lookup_value, wildcard_mode)
@@ -947,7 +934,7 @@ mod tests {
             .into_literal();
         assert!(matches!(v_desc2, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Na));
 
-        // Unsorted detection: 10, 30, 20, 40, 50 (not sorted ascending)
+        // In no order, 10, 30, 20, 40, 50: the search goes right at 20 and left at 40.
         let wb3 = TestWorkbook::new()
             .with_function(Arc::new(MatchFn))
             .with_cell_a1("Sheet1", "A1", LiteralValue::Int(10))
@@ -971,8 +958,8 @@ mod tests {
             .dispatch(&args_unsorted, &ctx3.function_context(None))
             .unwrap()
             .into_literal();
-        assert!(matches!(v_unsorted, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Na));
-        // Unsorted detection descending: 50, 30, 40, 20, 10
+        assert_eq!(v_unsorted, LiteralValue::Int(3));
+        // In no order, descending, 50, 30, 40, 20, 10: right at 40 and left at 20.
         let wb4 = TestWorkbook::new()
             .with_function(Arc::new(MatchFn))
             .with_cell_a1("Sheet1", "A1", LiteralValue::Int(50))
@@ -997,7 +984,7 @@ mod tests {
             .dispatch(&args_unsorted_desc, &ctx4.function_context(None))
             .unwrap()
             .into_literal();
-        assert!(matches!(v_unsorted_desc, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Na));
+        assert_eq!(v_unsorted_desc, LiteralValue::Int(3));
     }
 
     #[test]
