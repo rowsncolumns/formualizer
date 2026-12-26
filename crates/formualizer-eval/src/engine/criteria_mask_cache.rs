@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use arrow_array::Array as _;
 use arrow_array::BooleanArray;
-use formualizer_common::SheetId;
+use formualizer_common::{LiteralValue, SheetId};
 use rustc_hash::FxHashMap;
 
 use crate::args::CriteriaPredicate;
@@ -60,8 +60,8 @@ pub(crate) enum PredicateKey {
 impl PredicateKey {
     pub(crate) fn from_predicate(pred: &CriteriaPredicate) -> Option<Self> {
         Some(match pred {
-            CriteriaPredicate::Eq(v) => Self::Eq(LookupHashKey::from_literal(v)?),
-            CriteriaPredicate::Ne(v) => Self::Ne(LookupHashKey::from_literal(v)?),
+            CriteriaPredicate::Eq(v) => Self::Eq(compared_value_key(v)?),
+            CriteriaPredicate::Ne(v) => Self::Ne(compared_value_key(v)?),
             CriteriaPredicate::Gt(n) => Self::Gt(n.to_bits()),
             CriteriaPredicate::Ge(n) => Self::Ge(n.to_bits()),
             CriteriaPredicate::Lt(n) => Self::Lt(n.to_bits()),
@@ -87,6 +87,17 @@ impl PredicateKey {
             CriteriaPredicate::IsText => Self::IsText,
             CriteriaPredicate::IsLogical => Self::IsLogical,
         })
+    }
+}
+
+/// The key of the value an `=` or `<>` criterion compares with. A criterion takes a number for
+/// itself alone, so 3 and 3.0000000000000004 (`0.1*3*10`) have a mask each: under the lookup
+/// key, which puts them together, the later of the two was answered with the cells of the first.
+fn compared_value_key(value: &LiteralValue) -> Option<LookupHashKey> {
+    match value {
+        LiteralValue::Number(n) => Some(LookupHashKey::Number(n.to_bits())),
+        LiteralValue::Int(i) => Some(LookupHashKey::Number((*i as f64).to_bits())),
+        other => LookupHashKey::from_literal(other),
     }
 }
 
