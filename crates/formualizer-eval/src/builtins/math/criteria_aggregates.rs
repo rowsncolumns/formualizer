@@ -107,6 +107,9 @@ fn criteria_positions(arg_count: usize, agg_type: AggregationType, multi: bool) 
     (first..arg_count).step_by(2).collect()
 }
 
+/// How many rows below the driver's stored ones are read at once.
+const ROWS_AT_ONCE: usize = 32 * 1024;
+
 fn eval_if_family<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
     ctx: &dyn FunctionContext<'b>,
@@ -295,10 +298,50 @@ fn eval_if_family<'a, 'b>(
             drv
         };
 
-        for res in driver.iter_row_chunks() {
-            let cs = res?;
-            let row_start = cs.row_start;
-            let row_len = cs.row_len;
+        // The walk gives the rows the driver's sheet stores (`RangeView::stored_rows`). Below
+        // them the driver is blank, and a row still counts where every criterion holds: down to
+        // `reach` no argument rules it out, and past `stored` every argument is blank.
+        let blank = LiteralValue::Empty;
+        let walked = driver.stored_rows();
+        let mut reach = driver.dims().0;
+        let mut stored = walked;
+        if let Some(sum) = &sum_view {
+            // A blank cell adds nothing to a sum or an average.
+            reach = reach.min(sum.stored_rows());
+            stored = stored.max(sum.stored_rows());
+        }
+        for (view, pred, _) in &crit_specs {
+            if let Some(view) = view {
+                stored = stored.max(view.stored_rows());
+                if !criteria_match(pred, &blank) {
+                    reach = reach.min(view.stored_rows());
+                }
+            }
+        }
+        if reach > stored
+            && crit_specs.iter().all(|(view, pred, value)| match view {
+                Some(_) => criteria_match(pred, &blank),
+                None => criteria_match(pred, value.as_ref().unwrap_or(&blank)),
+            })
+        {
+            let cells = (reach - stored) as i64 * dims.1 as i64;
+            if agg_type == AggregationType::Count {
+                total_count += cells;
+            } else if let Some(Ok(n)) = sum_scalar.as_ref().map(coerce_num) {
+                total_sum += n * cells as f64;
+                total_count += cells;
+            }
+        }
+        let below = (walked..reach.min(stored))
+            .step_by(ROWS_AT_ONCE)
+            .map(|start| Ok((start, ROWS_AT_ONCE.min(reach.min(stored) - start))));
+
+        for res in driver
+            .iter_row_chunks()
+            .map(|res| res.map(|cs| (cs.row_start, cs.row_len)))
+            .chain(below)
+        {
+            let (row_start, row_len) = res?;
             if row_len == 0 {
                 continue;
             }
@@ -1576,6 +1619,8 @@ impl Function for CountBlankFn {
         let mut cnt = 0i64;
         for a in args {
             if let Ok(view) = a.range_view() {
+                let (rows, cols) = view.dims();
+                cnt += (rows - view.stored_rows()) as i64 * cols as i64;
                 let mut tag_it = view.type_tags_slices();
                 let mut text_it = view.text_slices();
 

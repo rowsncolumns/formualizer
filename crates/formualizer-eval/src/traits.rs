@@ -859,7 +859,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     }
 
     /// Lazily iterate values for this argument in row-major expansion order.
-    /// - Reference: stream via RangeView (row-major)
+    /// - Reference: stream via RangeView (row-major), without the blank rows below the stored ones
     /// - Array literal: evaluate each element lazily per cell
     /// - Scalar/other expressions: a single value
     pub fn lazy_values_owned(
@@ -870,7 +870,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 ASTNodeType::Reference { .. } => {
                     let view = self.range_view()?;
                     let mut values: Vec<LiteralValue> = Vec::new();
-                    view.for_each_cell(&mut |v| {
+                    view.for_each_stored_cell(&mut |v| {
                         values.push(v.clone());
                         Ok(())
                     })?;
@@ -937,7 +937,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     crate::engine::arena::AstNodeData::Reference { .. } => {
                         let view = self.range_view()?;
                         let mut values: Vec<LiteralValue> = Vec::new();
-                        view.for_each_cell(&mut |v| {
+                        view.for_each_stored_cell(&mut |v| {
                             values.push(v.clone());
                             Ok(())
                         })?;

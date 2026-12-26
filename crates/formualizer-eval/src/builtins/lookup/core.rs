@@ -250,11 +250,15 @@ impl Function for MatchFn {
 
                     // Fallback for approximate match modes (handled via materialization for now)
                     let mut values: Vec<LiteralValue> = Vec::new();
-                    if let Err(e) = rv.for_each_cell(&mut |v| {
+                    if let Err(e) = rv.for_each_stored_cell(&mut |v| {
                         values.push(v.clone());
                         Ok(())
                     }) {
                         return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                    }
+                    // The blanks after the last value are no part of the order, stored or not.
+                    while matches!(values.last(), Some(LiteralValue::Empty)) {
+                        values.pop();
                     }
 
                     // Lightweight unsorted detection for approximate modes

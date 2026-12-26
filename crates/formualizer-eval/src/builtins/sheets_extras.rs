@@ -109,14 +109,15 @@ fn arg_int(args: &[ArgumentHandle<'_, '_>], idx: usize, default: i64) -> Result<
     }
 }
 
-/// Every value an argument contributes, flattening ranges and arrays in row-major order.
+/// Every value an argument contributes, flattening ranges and arrays in row-major order; the
+/// blank rows below a range's stored ones are left out, `JOIN` passes over blanks.
 fn flattened_values(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<LiteralValue>, ExcelError> {
     Ok(match arg.value()? {
         CalcValue::Scalar(LiteralValue::Array(rows)) => rows.into_iter().flatten().collect(),
         CalcValue::Scalar(v) => vec![v],
         CalcValue::Range(rv) => {
             let mut out = Vec::new();
-            rv.for_each_cell(&mut |v| {
+            rv.for_each_stored_cell(&mut |v| {
                 out.push(v.clone());
                 Ok(())
             })?;
