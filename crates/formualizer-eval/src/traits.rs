@@ -1744,6 +1744,15 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         None
     }
 
+    /// Optional: which cells of `line`, a view of one row or one column, a search in order looks
+    /// at, found out once for every formula that searches it. `None` where it is not kept.
+    fn build_searched_line(
+        &self,
+        _line: &RangeView<'_>,
+    ) -> Option<std::sync::Arc<crate::engine::searched_line::SearchedLine>> {
+        None
+    }
+
     /// Optional: Build or fetch a cached boolean mask for a criterion over an Arrow-backed view.
     /// Implementations should return None if not supported.
     fn build_criteria_mask(
@@ -1910,6 +1919,15 @@ pub trait FunctionContext<'ctx> {
         None
     }
 
+    /// Which cells of `line`, a view of one row or one column, a search in order looks at, where
+    /// the context keeps it.
+    fn get_searched_line(
+        &self,
+        _line: &RangeView<'_>,
+    ) -> Option<std::sync::Arc<crate::engine::searched_line::SearchedLine>> {
+        None
+    }
+
     /// Optional: Build or fetch a cached boolean mask for a criterion over an Arrow-backed view.
     /// Returns None if not supported by the underlying context.
     fn get_criteria_mask(
@@ -2071,6 +2089,13 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
         axis: LookupAxis,
     ) -> Option<std::sync::Arc<LookupIndex>> {
         self.base.build_lookup_index(view, axis)
+    }
+
+    fn get_searched_line(
+        &self,
+        line: &RangeView<'_>,
+    ) -> Option<std::sync::Arc<crate::engine::searched_line::SearchedLine>> {
+        self.base.build_searched_line(line)
     }
 
     fn get_criteria_mask(
