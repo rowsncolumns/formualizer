@@ -12419,11 +12419,11 @@ where
                     return (provider_changed || global_changed && !changes.complete)
                         .then_some(span.domain.sheet_id());
                 };
-                let Some(ast) = self
-                    .graph
-                    .data_store()
-                    .reconstruct_ast_node(template.ast_id, self.graph.sheet_reg(), &|_| None)
-                else {
+                let Some(ast) = self.graph.data_store().reconstruct_ast_node(
+                    template.ast_id,
+                    self.graph.sheet_reg(),
+                    &|_| None,
+                ) else {
                     return (provider_changed || global_changed && !changes.complete)
                         .then_some(span.domain.sheet_id());
                 };
