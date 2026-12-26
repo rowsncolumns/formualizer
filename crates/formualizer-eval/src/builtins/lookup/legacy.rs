@@ -280,7 +280,7 @@ impl<'b> Cells<'b> {
                 let searched = SearchedLine::in_view(&line, ctx)?;
                 Ok(searched
                     .candidates(needle)
-                    .last_at_most(&Line::View(&line), needle))
+                    .last_up_to(&Line::View(&line), needle, false))
             }
             Self::Rows(values) if across => search(&Line::Values(&values[0]), needle),
             Self::Rows(_) => {
@@ -295,7 +295,7 @@ impl<'b> Cells<'b> {
 fn search(line: &Line<'_>, needle: &LiteralValue) -> Result<Option<usize>, ExcelError> {
     Ok(SearchedLine::of(line)?
         .candidates(needle)
-        .last_at_most(line, needle))
+        .last_up_to(line, needle, false))
 }
 
 // ---------------------------------------------------------------------------

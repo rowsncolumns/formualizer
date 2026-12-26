@@ -1,6 +1,8 @@
 //! `LOOKUP`, `VLOOKUP` and `HLOOKUP` with TRUE, `MATCH` with 1 and -1, and `XLOOKUP` and `XMATCH`
 //! for the next smaller or the next larger item pass over the blank cells and the errors of the
-//! range they search, and the position they find is a position in the whole range.
+//! range they search, and the position they find is a position in the whole range. They pass over
+//! the values of another type than the one looked up as well, and in a range in no order they end
+//! where Excel's halving ends.
 
 use formualizer_common::{ExcelErrorKind, LiteralValue};
 use formualizer_eval::engine::named_range::{NameScope, NamedDefinition};
@@ -172,7 +174,9 @@ fn a_name_a_table_column_and_an_array_are_searched_the_same_way() {
             ("=XMATCH(5,TABLE[key],-1)", "#N/A"),
             ("=VLOOKUP(35,HSTACK(C1:C20,D1:D20),2)", "v3"),
             ("=MATCH(35,TAKE(C1:C20,15))", "3"),
-            ("=MATCH(35,TAKE(C1:C20,15),-1)", "4"),
+            // Ascending values searched as descending ones.
+            ("=MATCH(35,TAKE(C1:C20,15),-1)", "6"),
+            ("=MATCH(35,C1:C20,-1)", "6"),
             ("=LOOKUP(35,TAKE(C1:C20,15),D1:D15)", "v3"),
             ("=XMATCH(5,TAKE(C1:C20,15),-1)", "#N/A"),
         ],
@@ -255,26 +259,89 @@ fn an_empty_text_is_text_and_a_type_is_searched_for_among_its_own() {
 }
 
 #[test]
-fn a_range_without_a_blank_or_an_error_is_searched_as_it_stands() {
+fn a_range_in_no_order_ends_where_the_halving_ends() {
     let mut book = book();
     for (row, n) in [(1, 30.0), (2, 10.0), (3, 20.0), (4, 50.0), (5, 40.0)] {
         put(&mut book, row, 18, number(n));
         put(&mut book, row, 19, number(f64::from(row)));
     }
+    // 60, 50 … 10 with d1 … d6 beside them.
+    for i in 1..=6u32 {
+        put(&mut book, i, 24, number(f64::from(70 - i * 10)));
+        put(&mut book, i, 25, text(&format!("d{i}")));
+    }
     check(
         &mut book,
         &[
-            // In no order: where the halving ends.
             ("=VLOOKUP(25,R1:S5,2)", "3"),
             ("=LOOKUP(9E99,R1:R5)", "40"),
-            ("=MATCH(25,R1:R5)", "#N/A"),
-            // Text stands above every number.
-            ("=LOOKUP(\"a\",C1:C6,D1:D6)", "v6"),
-            ("=MATCH(\"a\",C1:C6)", "6"),
-            // A blank lookup value is 0.
-            ("=LOOKUP(Z99,C1:C6,D1:D6)", "#N/A"),
+            ("=MATCH(25,R1:R5)", "3"),
+            ("=MATCH(25,R1:R50)", "3"),
+            ("=MATCH(25,{30;10;20;50;40})", "3"),
+            ("=MATCH(25,R1:R5,-1)", "1"),
+            ("=MATCH(15,R1:R5,-1)", "5"),
+            ("=MATCH(0,{3,2,2},-1)", "3"),
+            // A block of rows and columns is searched in order or not at all.
+            ("=MATCH(25,R1:S5)", "#N/A"),
+            // The nearest value needs no order.
+            ("=XLOOKUP(25,R1:R5,S1:S5,,1)", "1"),
+            ("=XLOOKUP(25,R1:R5,S1:S5,,-1)", "3"),
+            ("=XLOOKUP(35,X1:X6,Y1:Y6,,-1)", "d4"),
+            ("=XLOOKUP(35,X1:X6,Y1:Y6,,1)", "d3"),
+            ("=XLOOKUP(35,X1:X90,Y1:Y90,\"none\",1)", "d3"),
+            ("=XLOOKUP(65,X1:X6,Y1:Y6,\"none\",1)", "none"),
+            ("=XMATCH(35,X1:X6,1)", "3"),
+            // The last of two equal ones when the search starts at the end.
+            ("=XLOOKUP(2,{1,2,2,3},{1,2,3,4},,-1,-1)", "3"),
+            ("=XLOOKUP(2,{1,2,2,3},{1,2,3,4},,-1)", "2"),
+            // Search modes 2 and -2 halve too.
+            ("=XLOOKUP(35,X1:X6,Y1:Y6,,1,-2)", "d3"),
+            ("=XLOOKUP(35,X1:X6,Y1:Y6,,-1,-2)", "d4"),
+            (
+                "=XLOOKUP(46523,{9700;\"xyz\";\"xyz\";160726;204100;510300},{10;22;24;32;35;37},0,1,2)",
+                "22",
+            ),
         ],
     );
+}
+
+#[test]
+fn a_value_of_another_type_is_not_found() {
+    let mut book = book();
+    check(
+        &mut book,
+        &[
+            ("=VLOOKUP(\"x\",C1:D6,2)", "#N/A"),
+            ("=VLOOKUP(\"x\",C1:D100,2)", "#N/A"),
+            ("=VLOOKUP(5,D1:D6,1)", "#N/A"),
+            ("=HLOOKUP(\"x\",X300:AC301,2)", "#N/A"),
+            ("=LOOKUP(\"a\",C1:C6,D1:D6)", "#N/A"),
+            ("=MATCH(\"a\",C1:C6)", "#N/A"),
+            ("=MATCH(TRUE,C1:C6)", "#N/A"),
+            ("=XLOOKUP(\"a\",C1:C6,D1:D6,\"none\",-1)", "none"),
+            // A blank lookup value is 0.
+            ("=LOOKUP(Z99,C1:C6,D1:D6)", "#N/A"),
+            ("=MATCH(Z99,{-1;1})", "1"),
+        ],
+    );
+}
+
+#[test]
+fn a_lookup_value_that_is_an_error_is_the_answer() {
+    let mut book = book();
+    let formulas = [
+        "=VLOOKUP(1/0,C1:D6,2)",
+        "=VLOOKUP(1/0,C1:D6,2,FALSE)",
+        "=VLOOKUP(1/0,{1,2;3,4},2)",
+        "=HLOOKUP(1/0,X300:AC301,2)",
+        "=HLOOKUP(1/0,X300:AC301,2,FALSE)",
+        "=LOOKUP(1/0,C1:C6)",
+        "=MATCH(1/0,C1:C6)",
+        "=XLOOKUP(1/0,C1:C6,D1:D6,\"none\",-1)",
+        "=XMATCH(1/0,C1:C6,1)",
+    ];
+    check(&mut book, &formulas.map(|f| (f, "#DIV/0!")));
+    check(&mut book, &[("=VLOOKUP(NA(),C1:D6,2)", "#N/A")]);
 }
 
 /// Many formulas share what is known about a range; an edit in it is seen by all of them.
