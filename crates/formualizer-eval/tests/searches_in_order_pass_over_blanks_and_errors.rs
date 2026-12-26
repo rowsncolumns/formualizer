@@ -29,16 +29,16 @@ fn rows(book: &Book, first: u32, last: u32, cols: (u32, u32)) -> RangeRef {
     RangeRef::new(cell(first, cols.0), cell(last, cols.1))
 }
 
-/// 10, 20 … 60 in C1:C6 with v1 … v6 beside them, and the same in rows 300 and 301 from column C.
+/// 10, 20 … 60 in C1:C6 with v1 … v6 beside them, and the same in rows 300 and 301 from column X.
 /// F1:F8 holds 10, a blank, 20, an error, 30, a blank, 40, 50 with w1 … w8 beside them.
-/// NAMED is C1:D50, and TABLE holds C1:D50 under its headings in row 101.
+/// NAMED is C1:D50, and TABLE holds the same in T101:U150, headings in its first row.
 fn book() -> Book {
     let mut book = Engine::new(TestWorkbook::new(), EvalConfig::default());
     for i in 1..=6u32 {
-        for (row, col) in [(i, 3), (300, 2 + i), (101 + i, 3)] {
+        for (row, col) in [(i, 3), (300, 23 + i), (101 + i, 20)] {
             put(&mut book, row, col, number(f64::from(i) * 10.0));
         }
-        for (row, col) in [(i, 4), (301, 2 + i), (101 + i, 4)] {
+        for (row, col) in [(i, 4), (301, 23 + i), (101 + i, 21)] {
             put(&mut book, row, col, text(&format!("v{i}")));
         }
     }
@@ -53,7 +53,7 @@ fn book() -> Book {
     let named = rows(&book, 1, 50, (3, 4));
     book.define_name("NAMED", NamedDefinition::Range(named), NameScope::Workbook)
         .unwrap();
-    let table = rows(&book, 101, 150, (3, 4));
+    let table = rows(&book, 101, 150, (20, 21));
     book.define_table(
         "TABLE",
         table,
@@ -109,13 +109,13 @@ fn a_range_longer_than_its_values_answers_like_the_values_alone() {
             ("=VLOOKUP(5,C1:D6,2)", "#N/A"),
             ("=VLOOKUP(5,C1:D100,2)", "#N/A"),
             ("=VLOOKUP(99,C1:D100,2)", "v6"),
-            ("=HLOOKUP(35,C300:Z301,2)", "v3"),
-            ("=HLOOKUP(5,C300:Z301,2)", "#N/A"),
+            ("=HLOOKUP(35,X300:AZ301,2)", "v3"),
+            ("=HLOOKUP(5,X300:AZ301,2)", "#N/A"),
             ("=LOOKUP(35,C1:C100,D1:D100)", "v3"),
             ("=LOOKUP(35,C1:D100)", "v3"),
             ("=LOOKUP(9E99,C1:C100)", "60"),
             ("=LOOKUP(5,C1:C100,D1:D100)", "#N/A"),
-            ("=LOOKUP(35,C300:Z300,C301:Z301)", "v3"),
+            ("=LOOKUP(35,X300:AZ300,X301:AZ301)", "v3"),
             ("=MATCH(35,C1:C100)", "3"),
             ("=MATCH(5,C1:C100)", "#N/A"),
             ("=XLOOKUP(35,C1:C100,D1:D100,,-1)", "v3"),
