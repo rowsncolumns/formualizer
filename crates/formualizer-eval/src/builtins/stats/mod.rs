@@ -23,6 +23,7 @@ mod forecast_ets;
 
 use super::super::builtins::utils::{ARG_RANGE_NUM_LENIENT_ONE, coerce_num, coerce_num_for};
 use crate::args::ArgSchema;
+use crate::filled_cells::FilledCells;
 use crate::function::Function;
 use crate::function_contract::FunctionDependencyContract;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -79,7 +80,7 @@ fn collect_numeric_stats_with(
         }
 
         if let Ok(view) = a.range_view() {
-            view.for_each_stored_cell(&mut |v| {
+            view.for_each_filled_cell(&mut |v| {
                 match v {
                     LiteralValue::Error(e) => return Err(e.clone()),
                     LiteralValue::Number(n) => out.push(*n),
@@ -2538,39 +2539,16 @@ impl Function for TrimmeanFn {
 
 /* ─────────────────────────── CORREL ──────────────────────────── */
 
-/// Helper to collect two paired arrays for regression/correlation functions
-/// Every cell of a paired-statistics input in row-major order, blanks included, so the two
+/// The cells of a paired-statistics input with their places in row-major order, so the two
 /// inputs can be paired by position. An error cell is the result.
-fn paired_input_cells(arg: &ArgumentHandle) -> Result<Vec<LiteralValue>, ExcelError> {
-    let mut out = Vec::new();
-    if let Some(arr) = arg.inline_array_literal()? {
-        for row in arr {
-            for cell in row {
-                if let LiteralValue::Error(e) = cell {
-                    return Err(e);
-                }
-                out.push(cell);
-            }
-        }
-        return Ok(out);
+fn paired_input_cells(arg: &ArgumentHandle) -> Result<FilledCells, ExcelError> {
+    if let Some(rows) = arg.inline_array_literal()? {
+        return FilledCells::of_values(rows.into_iter().flatten()).or_first_error();
     }
     if let Ok(view) = arg.range_view() {
-        view.for_each_cell(&mut |v| {
-            if let LiteralValue::Error(e) = v {
-                return Err(e.clone());
-            }
-            out.push(v.clone());
-            Ok(())
-        })?;
-        return Ok(out);
+        return FilledCells::of_view(&view)?.or_first_error();
     }
-    match scalar_like_value(arg)? {
-        LiteralValue::Error(e) => Err(e),
-        v => {
-            out.push(v);
-            Ok(out)
-        }
-    }
+    FilledCells::of_values([scalar_like_value(arg)?]).or_first_error()
 }
 
 /// The (y, x) pairs of two same-sized inputs (`args[0]` = known_y's, `args[1]` = known_x's),
@@ -2583,7 +2561,7 @@ fn collect_paired_arrays(args: &[ArgumentHandle]) -> Result<(Vec<f64>, Vec<f64>)
     let y_cells = paired_input_cells(&args[0])?;
     let x_cells = paired_input_cells(&args[1])?;
 
-    if y_cells.len() != x_cells.len() {
+    if y_cells.len != x_cells.len {
         return Err(ExcelError::new_na());
     }
 
@@ -2592,14 +2570,15 @@ fn collect_paired_arrays(args: &[ArgumentHandle]) -> Result<(Vec<f64>, Vec<f64>)
         LiteralValue::Int(i) => Some(*i as f64),
         _ => None,
     };
-    let mut y_nums = Vec::with_capacity(y_cells.len());
-    let mut x_nums = Vec::with_capacity(x_cells.len());
-    for (y, x) in y_cells.iter().zip(x_cells.iter()) {
+    let mut y_nums = Vec::new();
+    let mut x_nums = Vec::new();
+    y_cells.for_each_pair(&x_cells, |y, x| {
         if let (Some(y), Some(x)) = (as_number(y), as_number(x)) {
             y_nums.push(y);
             x_nums.push(x);
         }
-    }
+        Ok::<_, ExcelError>(())
+    })?;
 
     if y_nums.is_empty() {
         return Err(ExcelError::new_div());
@@ -8762,14 +8741,13 @@ fn collect_numeric_a(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError> {
         }
 
         if let Ok(view) = a.range_view() {
-            view.for_each_stored_cell(&mut |v| {
+            view.for_each_filled_cell(&mut |v| {
                 match v {
                     LiteralValue::Error(e) => return Err(e.clone()),
                     LiteralValue::Number(n) => out.push(*n),
                     LiteralValue::Int(i) => out.push(*i as f64),
                     LiteralValue::Boolean(b) => out.push(if *b { 1.0 } else { 0.0 }),
                     LiteralValue::Text(_) => out.push(0.0),
-                    LiteralValue::Empty => {} // skip blanks
                     _ => {}
                 }
                 Ok(())

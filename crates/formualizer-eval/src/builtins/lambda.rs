@@ -87,12 +87,7 @@ fn binding_from_calc_value(cv: CalcValue<'_>) -> LocalBinding {
             if rows == 1 && cols == 1 {
                 LocalBinding::Value(rv.get_cell(0, 0))
             } else {
-                let mut data = Vec::with_capacity(rows);
-                let _ = rv.for_each_row(&mut |row| {
-                    data.push(row.to_vec());
-                    Ok(())
-                });
-                LocalBinding::Value(LiteralValue::Array(data))
+                LocalBinding::Value(CalcValue::Range(rv).into_literal())
             }
         }
         CalcValue::Callable(c) => LocalBinding::Callable(c),
@@ -709,15 +704,7 @@ fn callable_arg(arg: &ArgumentHandle<'_, '_>) -> Result<Arc<dyn CustomCallable>,
 /// Materialise an array argument as rows (a scalar is a 1×1 array).
 fn rows_of(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
     Ok(match arg.value()? {
-        CalcValue::Range(rv) => {
-            let (rows, _) = rv.dims();
-            let mut data = Vec::with_capacity(rows);
-            rv.for_each_row(&mut |row| {
-                data.push(row.to_vec());
-                Ok(())
-            })?;
-            data
-        }
+        CalcValue::Range(rv) => rv.owned_rows()?,
         CalcValue::Scalar(LiteralValue::Array(rows)) => rows,
         CalcValue::Scalar(v) => vec![vec![v]],
         CalcValue::Callable(_) => {

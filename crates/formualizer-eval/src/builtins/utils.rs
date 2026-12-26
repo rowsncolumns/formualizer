@@ -123,6 +123,7 @@ where
     };
 
     if shape != (1, 1) {
+        crate::array_size::check_array_size(shape.0, shape.1)?;
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(shape.0);
         if let Ok(view) = args[0].range_view() {
             view.for_each_row(&mut |row| {
@@ -350,12 +351,7 @@ where
     let mut shapes: Vec<(usize, usize)> = Vec::with_capacity(args.len());
     for ah in args {
         let input = if let Ok(rv) = ah.range_view() {
-            let mut rows: Vec<Vec<LiteralValue>> = Vec::new();
-            rv.for_each_row(&mut |row| {
-                rows.push(row.to_vec());
-                Ok(())
-            })?;
-            Input::Grid(rows)
+            Input::Grid(rv.owned_rows()?)
         } else {
             match ah.value()?.into_literal() {
                 LiteralValue::Array(arr) => Input::Grid(arr),

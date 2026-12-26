@@ -101,6 +101,21 @@ impl ColumnChunk {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Whether every cell of this chunk is blank: a chunk is laid out for the columns a sheet
+    /// grows by, before anything is stored in them.
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.numbers.is_none()
+            && self.booleans.is_none()
+            && self.text.is_none()
+            && self.errors.is_none()
+            && self.overlay.is_empty()
+            && self.computed_overlay.is_empty()
+            && self
+                .type_tag
+                .values()
+                .iter()
+                .all(|&t| t == TypeTag::Empty as u8)
+    }
     #[inline]
     pub fn numbers_or_null(&self) -> Arc<Float64Array> {
         if let Some(a) = &self.numbers {

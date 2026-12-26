@@ -666,13 +666,13 @@ pub(crate) fn py_to_literal(value: &Bound<'_, PyAny>) -> PyResult<LiteralValue> 
                         || origin_col.is_some()
                         || origin_sheet.is_some()
                     {
-                        error.context = Some(ErrorContext {
+                        error.context = Some(Box::new(ErrorContext {
                             row,
                             col,
                             origin_row,
                             origin_col,
                             origin_sheet,
-                        });
+                        }));
                     }
                     return Ok(LiteralValue::Error(error));
                 }

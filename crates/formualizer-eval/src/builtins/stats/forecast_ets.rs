@@ -19,6 +19,7 @@
 
 use super::{coerce_num, scalar_like_value};
 use crate::args::{ArgSchema, ShapeKind};
+use crate::filled_cells::FilledCells;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
@@ -100,21 +101,16 @@ fn na_error() -> ExcelError {
     ExcelError::new(ExcelErrorKind::Na)
 }
 
-/// Every cell of a range / array argument in row-major order — blanks included, so the two series
-/// can be length-checked the way Excel does — or the single value of a scalar argument.
-fn collect_cells(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<LiteralValue>, ExcelError> {
-    if let Some(arr) = arg.inline_array_literal()? {
-        return Ok(arr.into_iter().flatten().collect());
+/// The cells of a range / array argument in row-major order, the blank ones counted, so the two
+/// series can be length-checked the way Excel does — or the single value of a scalar argument.
+fn collect_cells(arg: &ArgumentHandle<'_, '_>) -> Result<FilledCells, ExcelError> {
+    if let Some(rows) = arg.inline_array_literal()? {
+        return Ok(FilledCells::of_values(rows.into_iter().flatten()));
     }
     if let Ok(view) = arg.range_view() {
-        let mut out = Vec::new();
-        view.for_each_cell(&mut |v| {
-            out.push(v.clone());
-            Ok(())
-        })?;
-        return Ok(out);
+        return FilledCells::of_view(&view);
     }
-    Ok(vec![scalar_like_value(arg)?])
+    Ok(FilledCells::of_values([scalar_like_value(arg)?]))
 }
 
 /// A series cell as a number: numbers count, blanks / text / logicals are skipped (with their pair),
@@ -202,20 +198,20 @@ struct Series {
 /// Pair the values with the timeline, sort by timeline, infer the constant step and resolve the
 /// seasonality argument.
 fn prepare(
-    values: &[LiteralValue],
-    timeline: &[LiteralValue],
+    values: &FilledCells,
+    timeline: &FilledCells,
     seasonality: i64,
 ) -> Result<Series, ExcelError> {
-    if values.len() != timeline.len() {
+    if values.len != timeline.len {
         return Err(na_error());
     }
-    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(values.len());
-    for (x, y) in timeline.iter().zip(values) {
-        let (Some(x), Some(y)) = (series_number(x)?, series_number(y)?) else {
-            continue;
-        };
-        pairs.push((x, y));
-    }
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    timeline.for_each_pair(values, |x, y| {
+        if let (Some(x), Some(y)) = (series_number(x)?, series_number(y)?) {
+            pairs.push((x, y));
+        }
+        Ok::<_, ExcelError>(())
+    })?;
     // Excel fits from two pairs (there is no four-pair floor); fewer is #N/A, and two pairs at the
     // same timeline point have no step (#NUM! below).
     if pairs.len() < 2 {
@@ -868,8 +864,8 @@ impl Function for ForecastEtsStatFn {
             _ => {
                 // Detected step: the median gap between consecutive sorted timeline points
                 // (every numeric point, paired or not).
-                let mut xs: Vec<f64> = Vec::with_capacity(timeline.len());
-                for x in &timeline {
+                let mut xs: Vec<f64> = Vec::new();
+                for (_, x) in &timeline.cells {
                     if let Some(x) = series_number(x)? {
                         xs.push(x);
                     }

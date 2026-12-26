@@ -30,7 +30,6 @@ use crate::function::Function; // FnCaps imported via macro
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
-use std::collections::HashMap;
 
 /* ─────────────────── generated-array allocation guard ───────────────────
  *
@@ -922,14 +921,7 @@ fn int_list_arg<'b>(arg: &ArgumentHandle<'_, 'b>) -> Result<Option<Vec<i64>>, Ex
     match arg.value()? {
         crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)) => collect(rows),
         crate::traits::CalcValue::Scalar(v) => Ok(to_int(&v)?.map(|i| vec![i])),
-        crate::traits::CalcValue::Range(rv) => {
-            let mut rows = Vec::new();
-            rv.for_each_row(&mut |row| {
-                rows.push(row.to_vec());
-                Ok(())
-            })?;
-            collect(rows)
-        }
+        crate::traits::CalcValue::Range(rv) => collect(rv.owned_rows()?),
         crate::traits::CalcValue::Callable(_) => Err(ExcelError::new(ExcelErrorKind::Value)),
     }
 }
@@ -1142,6 +1134,7 @@ impl Function for SortFn {
             std::cmp::Ordering::Equal
         };
 
+        crate::array_size::check_array_size(rows, cols)?;
         if by_col {
             // Extract columns as vectors
             let mut columns: Vec<(usize, Vec<LiteralValue>)> = Vec::with_capacity(cols);
@@ -1395,6 +1388,7 @@ impl Function for SortByFn {
         }
 
         // Extract rows with their indices
+        crate::array_size::check_array_size(rows, cols)?;
         let mut indexed_rows: Vec<(usize, Vec<LiteralValue>)> = Vec::with_capacity(rows);
         for r in 0..rows {
             let mut row_vals: Vec<LiteralValue> = Vec::with_capacity(cols);
@@ -1943,60 +1937,14 @@ impl Function for UniqueFn {
             false
         };
 
-        if by_col {
-            #[derive(Hash, Eq, PartialEq, Clone)]
-            struct ColKey(Vec<LiteralValue>);
-
-            let mut order: Vec<ColKey> = Vec::new();
-            let mut counts: HashMap<ColKey, usize> = HashMap::new();
-
-            for c in 0..cols {
-                let mut col_vals: Vec<LiteralValue> = Vec::with_capacity(rows);
-                for r in 0..rows {
-                    col_vals.push(view.get_cell(r, c));
-                }
-                let key = ColKey(col_vals);
-                if !counts.contains_key(&key) {
-                    order.push(key.clone());
-                }
-                *counts.entry(key).or_insert(0) += 1;
-            }
-
-            let kept: Vec<Vec<LiteralValue>> = order
-                .into_iter()
-                .filter(|k| !exactly_once || counts.get(k) == Some(&1))
-                .map(|k| k.0)
-                .collect();
-            // Unique columns stay columns: transpose the kept column vectors back into rows.
-            let out: Vec<Vec<LiteralValue>> = (0..rows)
-                .map(|r| kept.iter().map(|col| col[r].clone()).collect())
-                .collect();
-            return Ok(collapse_if_scalar(out, _ctx.date_system()));
-        }
-
-        #[derive(Hash, Eq, PartialEq, Clone)]
-        struct RowKey(Vec<LiteralValue>);
-
-        let mut order: Vec<RowKey> = Vec::new();
-        let mut counts: HashMap<RowKey, usize> = HashMap::new();
-        for r in 0..rows {
-            let mut row_vals: Vec<LiteralValue> = Vec::with_capacity(cols);
-            for c in 0..cols {
-                row_vals.push(view.get_cell(r, c));
-            }
-            let key = RowKey(row_vals);
-            if !counts.contains_key(&key) {
-                order.push(key.clone());
-            }
-            *counts.entry(key).or_insert(0) += 1;
-        }
-
-        let mut out: Vec<Vec<LiteralValue>> = Vec::new();
-        for k in order {
-            if !exactly_once || counts.get(&k) == Some(&1) {
-                out.push(k.0);
-            }
-        }
+        let lines = crate::filled_cells::FilledLines::of_view(&view, by_col)?;
+        let kept: Vec<usize> = lines
+            .distinct(LiteralValue::clone)
+            .into_iter()
+            .filter(|(_, met)| !exactly_once || *met == 1)
+            .map(|(line, _)| line)
+            .collect();
+        let out = lines.rows_of(&kept)?;
         Ok(collapse_if_scalar(out, _ctx.date_system()))
     }
 }
@@ -2269,6 +2217,7 @@ impl Function for TransposeFn {
             ));
         }
 
+        crate::array_size::check_array_size(cols, rows)?;
         let mut out: Vec<Vec<LiteralValue>> = vec![Vec::with_capacity(rows); cols];
         for (c, col) in out.iter_mut().enumerate().take(cols) {
             for r in 0..rows {
@@ -2463,6 +2412,7 @@ impl Function for TakeFn {
             return Ok(empty_array_calc_error());
         }
 
+        crate::array_size::check_array_size(row_end - row_start, col_end - col_start)?;
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
         for r in row_start..row_end {
             let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
@@ -2638,6 +2588,7 @@ impl Function for DropFn {
             return Ok(empty_array_calc_error());
         }
 
+        crate::array_size::check_array_size(row_end - row_start, col_end - col_start)?;
         let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
         for r in row_start..row_end {
             let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
@@ -2823,6 +2774,8 @@ fn trim_view<'b>(
             }
         }
         if trim_rows & 2 != 0 {
+            // Past the rows the sheet stores, every cell is blank.
+            row_end = row_end.min(view.stored_dims().0).max(row_start);
             while row_end > row_start && blank_row(row_end - 1) {
                 row_end -= 1;
             }
@@ -2834,6 +2787,7 @@ fn trim_view<'b>(
             }
         }
         if trim_cols & 2 != 0 {
+            col_end = col_end.min(view.stored_dims().1).max(col_start);
             while col_end > col_start && blank_col(col_end - 1) {
                 col_end -= 1;
             }
@@ -2842,9 +2796,13 @@ fn trim_view<'b>(
             return scalar_err(ExcelError::new_ref());
         }
 
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
+        let size = (row_end - row_start, col_end - col_start);
+        if let Err(e) = crate::array_size::check_array_size(size.0, size.1) {
+            return scalar_err(e);
+        }
+        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(size.0);
         for r in row_start..row_end {
-            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
+            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(size.1);
             for c in col_start..col_end {
                 row_out.push(view.get_cell(r, c));
             }

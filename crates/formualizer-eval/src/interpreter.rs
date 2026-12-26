@@ -1,6 +1,6 @@
 use crate::{
     CellRef,
-    broadcast::{broadcast_shape, project_index},
+    broadcast::project_index,
     coercion,
     traits::{ArgumentHandle, DefaultFunctionContext, EvaluationContext},
 };
@@ -675,19 +675,7 @@ impl<'a> Interpreter<'a> {
             match cv {
                 crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)) => Ok(rows),
                 crate::traits::CalcValue::Scalar(v) => Ok(vec![vec![v]]),
-                crate::traits::CalcValue::Range(view) => {
-                    let (rows, cols) = view.dims();
-                    let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
-                    view.for_each_row(&mut |row| {
-                        out.push(
-                            (0..cols)
-                                .map(|c| row.get(c).cloned().unwrap_or(LiteralValue::Empty))
-                                .collect(),
-                        );
-                        Ok(())
-                    })?;
-                    Ok(out)
-                }
+                crate::traits::CalcValue::Range(view) => view.owned_rows(),
                 crate::traits::CalcValue::Callable(_) => {
                     Err(ExcelError::new(ExcelErrorKind::Value)
                         .with_message("Union operands must be references"))
@@ -2040,25 +2028,19 @@ impl<'a> Interpreter<'a> {
 
     fn map_array<F>(&self, arr: Vec<Vec<LiteralValue>>, f: F) -> Result<LiteralValue, ExcelError>
     where
-        F: Fn(LiteralValue) -> Result<LiteralValue, ExcelError> + Copy,
+        F: Fn(LiteralValue) -> Result<LiteralValue, ExcelError>,
     {
-        let mut out = Vec::with_capacity(arr.len());
-        for row in arr {
-            let mut new_row = Vec::with_capacity(row.len());
-            for cell in row {
-                new_row.push(match f(cell) {
-                    Ok(v) => v,
-                    Err(e) => LiteralValue::Error(e),
-                });
-            }
-            out.push(new_row);
+        let mut arr = arr;
+        for cell in arr.iter_mut().flatten() {
+            let value = std::mem::replace(cell, LiteralValue::Empty);
+            *cell = f(value).unwrap_or_else(LiteralValue::Error);
         }
-        Ok(LiteralValue::Array(out))
+        Ok(LiteralValue::Array(arr))
     }
 
     fn combine_arrays<F>(
         &self,
-        l: Vec<Vec<LiteralValue>>,
+        mut l: Vec<Vec<LiteralValue>>,
         r: Vec<Vec<LiteralValue>>,
         f: F,
     ) -> Result<LiteralValue, ExcelError>
@@ -2080,6 +2062,18 @@ impl<'a> Interpreter<'a> {
             }
         };
         let target = (dim(l_shape.0, r_shape.0), dim(l_shape.1, r_shape.1));
+        let one = |v: LiteralValue, w: LiteralValue| f(v, w).unwrap_or_else(LiteralValue::Error);
+        let full = |a: &[Vec<LiteralValue>]| a.iter().all(|row| row.len() == target.1);
+        if l_shape == r_shape && full(&l) && full(&r) {
+            // The result takes the left operand's place.
+            for (l, r) in l.iter_mut().zip(r) {
+                for (v, w) in l.iter_mut().zip(r) {
+                    *v = one(std::mem::replace(v, LiteralValue::Empty), w);
+                }
+            }
+            return Ok(LiteralValue::Array(l));
+        }
+        crate::array_size::check_held(&[l_shape, r_shape], target)?;
 
         let mut out = Vec::with_capacity(target.0);
         for i in 0..target.0 {
@@ -2119,58 +2113,9 @@ impl<'a> Interpreter<'a> {
         use LiteralValue::*;
         match (left, right) {
             (Array(l), Array(r)) => self.combine_arrays(l, r, f),
-            (Array(arr), v) => {
-                let shape_l = (arr.len(), arr.first().map(|r| r.len()).unwrap_or(0));
-                let shape_r = (1usize, 1usize);
-                let target = match broadcast_shape(&[shape_l, shape_r]) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(LiteralValue::Error(e)),
-                };
-                let mut out = Vec::with_capacity(target.0);
-                for i in 0..target.0 {
-                    let mut row = Vec::with_capacity(target.1);
-                    for j in 0..target.1 {
-                        let (li, lj) = project_index((i, j), shape_l);
-                        let lv = arr
-                            .get(li)
-                            .and_then(|r| r.get(lj))
-                            .cloned()
-                            .unwrap_or(LiteralValue::Empty);
-                        row.push(match f(lv, v.clone()) {
-                            Ok(vv) => vv,
-                            Err(e) => LiteralValue::Error(e),
-                        });
-                    }
-                    out.push(row);
-                }
-                Ok(LiteralValue::Array(out))
-            }
-            (v, Array(arr)) => {
-                let shape_l = (1usize, 1usize);
-                let shape_r = (arr.len(), arr.first().map(|r| r.len()).unwrap_or(0));
-                let target = match broadcast_shape(&[shape_l, shape_r]) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(LiteralValue::Error(e)),
-                };
-                let mut out = Vec::with_capacity(target.0);
-                for i in 0..target.0 {
-                    let mut row = Vec::with_capacity(target.1);
-                    for j in 0..target.1 {
-                        let (ri, rj) = project_index((i, j), shape_r);
-                        let rv = arr
-                            .get(ri)
-                            .and_then(|r| r.get(rj))
-                            .cloned()
-                            .unwrap_or(LiteralValue::Empty);
-                        row.push(match f(v.clone(), rv) {
-                            Ok(vv) => vv,
-                            Err(e) => LiteralValue::Error(e),
-                        });
-                    }
-                    out.push(row);
-                }
-                Ok(LiteralValue::Array(out))
-            }
+            // One value against every value of the array, which the result takes the place of.
+            (Array(arr), v) => self.map_array(arr, |cell| f(cell, v.clone())),
+            (v, Array(arr)) => self.map_array(arr, |cell| f(v.clone(), cell)),
             (l, r) => f(l, r),
         }
     }

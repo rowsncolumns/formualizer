@@ -578,12 +578,7 @@ impl Function for SumProductFn {
         // Helper: materialize an argument to a 2D array of LiteralValue
         let to_array = |ah: &ArgumentHandle| -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
             if let Ok(rv) = ah.range_view() {
-                let mut rows: Vec<Vec<LiteralValue>> = Vec::new();
-                rv.for_each_row(&mut |row| {
-                    rows.push(row.to_vec());
-                    Ok(())
-                })?;
-                Ok(rows)
+                rv.owned_rows()
             } else {
                 let v = ah.value()?.into_literal();
                 Ok(match v {
@@ -1278,20 +1273,16 @@ impl AggregateCollector {
             NestedPolicy::Include => None,
         };
 
-        let (_, cols) = view.dims();
-        if cols == 0 {
-            return Ok(());
-        }
-
         for chunk in view.iter_row_chunks() {
             let chunk = chunk?;
+            let columns = view.filled_columns(chunk.row_start, chunk.row_len);
             for row_offset in 0..chunk.row_len {
                 let rel_row = chunk.row_start + row_offset;
                 if !row_is_visible(visibility_mask.as_deref(), rel_row) {
                     continue;
                 }
 
-                for col in 0..cols {
+                for &col in &columns {
                     let value = view.get_cell(rel_row, col);
                     if let Some(sheet_id) = nested_sheet
                         && matches!(

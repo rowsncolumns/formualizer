@@ -62,7 +62,7 @@ fn get_delimiters(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<String>, ExcelErro
         },
         CalcValue::Range(rv) => {
             let mut delims = Vec::new();
-            rv.for_each_stored_cell(&mut |cell| {
+            rv.for_each_filled_cell(&mut |cell| {
                 let s = coerce_text(cell);
                 if !s.is_empty() {
                     delims.push(s);

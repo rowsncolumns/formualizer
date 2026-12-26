@@ -29,14 +29,8 @@ fn materialize_arg<'b>(
 ) -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
     // Similar helper to dynamic.rs (avoid cyclic import). Minimal duplication; consider refactor later.
     if let Ok(r) = arg.as_reference_or_eval() {
-        let mut rows: Vec<Vec<LiteralValue>> = Vec::new();
-        let sheet = ctx.current_sheet();
-        let rv = ctx.resolve_range_view(&r, sheet)?;
-        rv.for_each_row(&mut |row| {
-            rows.push(row.to_vec());
-            Ok(())
-        })?;
-        Ok(rows)
+        ctx.resolve_range_view(&r, ctx.current_sheet())?
+            .owned_rows()
     } else {
         let cv = arg.value()?;
         match cv.into_literal() {
@@ -163,6 +157,7 @@ impl Function for HStackFn {
         }
 
         let row_count = target_rows.unwrap();
+        crate::array_size::check_array_size(row_count, total_cols)?;
         let mut result: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_count);
         for _ in 0..row_count {
             result.push(Vec::with_capacity(total_cols));
@@ -315,6 +310,7 @@ impl Function for VStackFn {
         }
 
         let width = target_width.unwrap_or(1);
+        crate::array_size::check_array_size(total_rows, width)?;
         let mut result: Vec<Vec<LiteralValue>> = Vec::with_capacity(total_rows);
         for entry in entries {
             match entry {

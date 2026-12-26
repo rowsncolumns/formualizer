@@ -221,14 +221,25 @@ impl SheetIndex {
         result
     }
 
+    /// [`Self::collect_axis_range`] as a list. A vertex has one row and one column, so an axis
+    /// names it once.
+    fn list_axis_range(
+        &self,
+        tree: &IntervalTree<VertexId>,
+        start: u32,
+        end: u32,
+    ) -> Vec<VertexId> {
+        let mut result = Vec::new();
+        self.visit_axis_range(tree, start, end, |vertex| result.push(vertex));
+        result
+    }
+
     /// Query all vertices in the given row range.
     ///
     /// ## Complexity
     /// O(log n + k) where k is the number of vertices in the range
     pub fn vertices_in_row_range(&self, start: u32, end: u32) -> Vec<VertexId> {
-        self.collect_axis_range(&self.row_tree, start, end)
-            .into_iter()
-            .collect()
+        self.list_axis_range(&self.row_tree, start, end)
     }
 
     /// Query all vertices in the given column range.
@@ -236,9 +247,7 @@ impl SheetIndex {
     /// ## Complexity
     /// O(log n + k) where k is the number of vertices in the range
     pub fn vertices_in_col_range(&self, start: u32, end: u32) -> Vec<VertexId> {
-        self.collect_axis_range(&self.col_tree, start, end)
-            .into_iter()
-            .collect()
+        self.list_axis_range(&self.col_tree, start, end)
     }
 
     /// Query all vertices in a rectangular range.

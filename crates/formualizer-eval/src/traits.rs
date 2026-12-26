@@ -140,14 +140,10 @@ impl<'a> CalcValue<'a> {
                 if rows == 1 && cols == 1 {
                     rv.get_cell(0, 0)
                 } else {
-                    let mut data = Vec::with_capacity(rows);
-                    // Use a simple materialization loop for now
-                    // In the future, this should be optimized.
-                    let _ = rv.for_each_row(&mut |row| {
-                        data.push(row.to_vec());
-                        Ok(())
-                    });
-                    LiteralValue::Array(data)
+                    match rv.owned_rows() {
+                        Ok(data) => LiteralValue::Array(data),
+                        Err(e) => LiteralValue::Error(e),
+                    }
                 }
             }
             CalcValue::Callable(_) => LiteralValue::Error(
@@ -512,16 +508,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                         .interp
                         .context
                         .resolve_range_view(&reference, self.interp.current_sheet())?;
-                    let (rows, cols) = view.dims();
-                    let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
-                    view.for_each_row(&mut |row| {
-                        let row_data: Vec<LiteralValue> = (0..cols)
-                            .map(|c| row.get(c).cloned().unwrap_or(LiteralValue::Empty))
-                            .collect();
-                        out.push(row_data);
-                        Ok(())
-                    })?;
-                    Ok(Box::new(InMemoryRange::new(out)))
+                    Ok(Box::new(InMemoryRange::new(view.owned_rows()?)))
                 }
                 ASTNodeType::Function { .. } | ASTNodeType::BinaryOp { .. } => {
                     let reference = self.reference_for_eval()?;
@@ -529,16 +516,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                         .interp
                         .context
                         .resolve_range_view(&reference, self.interp.current_sheet())?;
-                    let (rows, cols) = view.dims();
-                    let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
-                    view.for_each_row(&mut |row| {
-                        let row_data: Vec<LiteralValue> = (0..cols)
-                            .map(|c| row.get(c).cloned().unwrap_or(LiteralValue::Empty))
-                            .collect();
-                        out.push(row_data);
-                        Ok(())
-                    })?;
-                    Ok(Box::new(InMemoryRange::new(out)))
+                    Ok(Box::new(InMemoryRange::new(view.owned_rows()?)))
                 }
                 ASTNodeType::Array(rows) => {
                     let mut materialized = Vec::new();
@@ -568,16 +546,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                             .interp
                             .context
                             .resolve_range_view(&reference, self.interp.current_sheet())?;
-                        let (rows, cols) = view.dims();
-                        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(rows);
-                        view.for_each_row(&mut |row| {
-                            let row_data: Vec<LiteralValue> = (0..cols)
-                                .map(|c| row.get(c).cloned().unwrap_or(LiteralValue::Empty))
-                                .collect();
-                            out.push(row_data);
-                            Ok(())
-                        })?;
-                        Ok(Box::new(InMemoryRange::new(out)))
+                        Ok(Box::new(InMemoryRange::new(view.owned_rows()?)))
                     }
                     crate::engine::arena::AstNodeData::Array { .. } => {
                         let (rows, cols, elements) =
@@ -859,7 +828,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     }
 
     /// Lazily iterate values for this argument in row-major expansion order.
-    /// - Reference: stream via RangeView (row-major), without the blank rows below the stored ones
+    /// - Reference: its cells but the blank ones, which every caller passes over (row-major)
     /// - Array literal: evaluate each element lazily per cell
     /// - Scalar/other expressions: a single value
     pub fn lazy_values_owned(
@@ -870,7 +839,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 ASTNodeType::Reference { .. } => {
                     let view = self.range_view()?;
                     let mut values: Vec<LiteralValue> = Vec::new();
-                    view.for_each_stored_cell(&mut |v| {
+                    view.for_each_filled_cell(&mut |v| {
                         values.push(v.clone());
                         Ok(())
                     })?;
@@ -937,7 +906,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                     crate::engine::arena::AstNodeData::Reference { .. } => {
                         let view = self.range_view()?;
                         let mut values: Vec<LiteralValue> = Vec::new();
-                        view.for_each_stored_cell(&mut |v| {
+                        view.for_each_filled_cell(&mut |v| {
                             values.push(v.clone());
                             Ok(())
                         })?;

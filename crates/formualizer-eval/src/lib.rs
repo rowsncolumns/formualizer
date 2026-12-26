@@ -1,9 +1,11 @@
 #![cfg_attr(target_os = "emscripten", feature(let_chains, unsigned_is_multiple_of))]
 
 pub mod args;
+pub mod array_size;
 pub mod broadcast;
 pub mod coercion;
 pub mod error_policy;
+pub mod filled_cells;
 pub mod formula_plane;
 pub mod function;
 pub mod function_contract;

@@ -168,13 +168,13 @@ impl PyExcelError {
         };
 
         let context = if row.is_some() || col.is_some() {
-            Some(ErrorContext {
+            Some(Box::new(ErrorContext {
                 row,
                 col,
                 origin_row: None,
                 origin_col: None,
                 origin_sheet: None,
-            })
+            }))
         } else {
             None
         };

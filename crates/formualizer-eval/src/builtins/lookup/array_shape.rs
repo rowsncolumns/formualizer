@@ -2,6 +2,7 @@
 
 use super::super::utils::collapse_if_scalar;
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::array_size::check_array_size;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
@@ -114,12 +115,7 @@ fn schema() -> &'static [ArgSchema] {
 
 fn materialize_arg<'b>(arg: &ArgumentHandle<'_, 'b>) -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
     if let Ok(view) = arg.range_view() {
-        let mut rows = Vec::new();
-        view.for_each_row(&mut |row| {
-            rows.push(row.to_vec());
-            Ok(())
-        })?;
-        return Ok(rows);
+        return view.owned_rows();
     }
 
     Ok(match arg.value()?.into_literal() {
@@ -175,6 +171,8 @@ fn flatten_array<'b>(args: &[ArgumentHandle<'_, 'b>]) -> Result<Vec<LiteralValue
 
     let rows = data.len();
     let cols = data.iter().map(Vec::len).max().unwrap_or(0);
+    // Two lists beside the array: its values, and then the row or column they become.
+    crate::array_size::check_held(&[(rows, cols); 2], (rows, cols))?;
     let mut flat = Vec::with_capacity(rows.saturating_mul(cols));
 
     if scan_by_col {
@@ -481,6 +479,7 @@ impl Function for WrapRowsFn {
             let flat = wrap_vector(&args[0])?;
             let width = wrap_count(&args[1])?;
             let pad = pad_value(args, 2)?;
+            check_array_size(flat.len().div_ceil(width), width)?;
             let mut out: Vec<Vec<LiteralValue>> = Vec::new();
             for chunk in flat.chunks(width) {
                 let mut row = chunk.to_vec();
@@ -544,6 +543,7 @@ impl Function for WrapColsFn {
                 return Ok(vec![vec![pad]]);
             }
             let cols = flat.len().div_ceil(height);
+            check_array_size(height, cols)?;
             let mut out = vec![vec![pad; cols]; height];
             for (i, v) in flat.into_iter().enumerate() {
                 out[i % height][i / height] = v;
@@ -606,6 +606,7 @@ impl Function for ExpandFn {
                     .with_message("EXPAND cannot shrink an array"));
             }
             let pad = pad_value(args, 3)?;
+            check_array_size(rows, cols)?;
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
                 let mut row: Vec<LiteralValue> = data.get(r).cloned().unwrap_or_default();

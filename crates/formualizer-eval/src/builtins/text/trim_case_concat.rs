@@ -1,5 +1,6 @@
 use super::super::utils::ARG_ANY_ONE;
 use crate::args::ArgSchema;
+use crate::filled_cells::{FilledCells, JoinedTexts};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
@@ -15,34 +16,19 @@ fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, Excel
     })
 }
 
-/// Every value an argument contributes, flattening ranges and arrays in row-major order so
-/// `TEXTJOIN(",",TRUE,A1:A3)` joins all three cells rather than `A1` alone. `blanks` is whether
-/// the caller has a use for the blank rows below a range's stored ones.
-fn flattened_values(
-    arg: &ArgumentHandle<'_, '_>,
-    blanks: bool,
-) -> Result<Vec<LiteralValue>, ExcelError> {
+/// What an argument contributes, ranges and arrays flattened in row-major order so
+/// `TEXTJOIN(",",TRUE,A1:A3)` joins all three cells rather than `A1` alone. The blank cells are
+/// counted, for a `TEXTJOIN` that keeps them.
+fn flattened_values(arg: &ArgumentHandle<'_, '_>) -> Result<FilledCells, ExcelError> {
     Ok(match arg.value()? {
         crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)) => {
-            rows.into_iter().flatten().collect()
+            FilledCells::of_values(rows.into_iter().flatten())
         }
-        crate::traits::CalcValue::Scalar(v) => vec![v],
-        crate::traits::CalcValue::Range(rv) => {
-            let mut out = Vec::new();
-            let mut keep = |v: &LiteralValue| {
-                out.push(v.clone());
-                Ok(())
-            };
-            if blanks {
-                rv.for_each_cell(&mut keep)?;
-            } else {
-                rv.for_each_stored_cell(&mut keep)?;
-            }
-            out
-        }
-        crate::traits::CalcValue::Callable(_) => vec![LiteralValue::Error(
+        crate::traits::CalcValue::Scalar(v) => FilledCells::of_values([v]),
+        crate::traits::CalcValue::Range(rv) => FilledCells::of_view(&rv)?,
+        crate::traits::CalcValue::Callable(_) => FilledCells::of_values([LiteralValue::Error(
             ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked"),
-        )],
+        )]),
     })
 }
 
@@ -423,7 +409,7 @@ impl Function for ConcatFn {
         // CONCATENATE, which reads a scalar per argument.
         let mut out = String::new();
         for a in args {
-            for v in flattened_values(a, false)? {
+            for (_, v) in flattened_values(a)?.cells {
                 out.push_str(&literal_text(v)?);
             }
         }
@@ -588,43 +574,25 @@ impl Function for TextJoinFn {
             _ => false,
         };
 
-        // Collect text values — ranges/arrays contribute every cell, not just their top-left.
-        let mut parts = Vec::new();
+        // Ranges and arrays contribute every cell, not just their top-left.
+        let delimiters = [delimiter];
+        let mut texts = JoinedTexts::new(&delimiters, ignore_empty);
         for arg in args.iter().skip(2) {
-            for v in flattened_values(arg, !ignore_empty)? {
-                match v {
-                    LiteralValue::Error(e) => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                    }
-                    LiteralValue::Empty => {
-                        if !ignore_empty {
-                            parts.push(String::new());
-                        }
-                    }
-                    v => {
-                        let s = match v {
-                            LiteralValue::Text(t) => t,
-                            LiteralValue::Boolean(b) => {
-                                if b {
-                                    "TRUE".to_string()
-                                } else {
-                                    "FALSE".to_string()
-                                }
-                            }
-                            LiteralValue::Int(i) => i.to_string(),
-                            LiteralValue::Number(f) => formualizer_common::number_to_excel_text(f),
-                            _ => v.to_string(),
-                        };
-                        if !ignore_empty || !s.is_empty() {
-                            parts.push(s);
-                        }
-                    }
-                }
-            }
+            texts.push_cells(flattened_values(arg)?, |v| {
+                Ok(match v {
+                    LiteralValue::Error(e) => return Err(e),
+                    LiteralValue::Text(t) => t,
+                    LiteralValue::Boolean(true) => "TRUE".to_string(),
+                    LiteralValue::Boolean(false) => "FALSE".to_string(),
+                    LiteralValue::Int(i) => i.to_string(),
+                    LiteralValue::Number(f) => formualizer_common::number_to_excel_text(f),
+                    v => v.to_string(),
+                })
+            })?;
         }
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-            parts.join(&delimiter),
+            texts.finish()?,
         )))
     }
 }
