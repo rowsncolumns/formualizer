@@ -680,7 +680,7 @@ fn eval_if_family<'a, 'b>(
                 match mask_opt {
                     Some(mask) => {
                         if agg_type == AggregationType::Count {
-                            total_count += (mask.true_count() * times) as i64;
+                            total_count += mask.true_count() as i64 * times as i64;
                         } else {
                             let target_col = sum_view.as_ref().and_then(|v| numbers_of(v, c));
                             if let Some(tc) = target_col {
@@ -698,14 +698,14 @@ fn eval_if_family<'a, 'b>(
                                 for _ in 0..times {
                                     total_sum += n * count as f64;
                                 }
-                                total_count += (count * times) as i64;
+                                total_count += count as i64 * times as i64;
                             }
                         }
                     }
                     None => {
                         // No masks: everything matches
                         if agg_type == AggregationType::Count {
-                            total_count += (row_len * times) as i64;
+                            total_count += row_len as i64 * times as i64;
                         } else {
                             let target_col = sum_view.as_ref().and_then(|v| numbers_of(v, c));
                             if let Some(tc) = target_col {
@@ -719,7 +719,7 @@ fn eval_if_family<'a, 'b>(
                                 for _ in 0..times {
                                     total_sum += n * row_len as f64;
                                 }
-                                total_count += (row_len * times) as i64;
+                                total_count += row_len as i64 * times as i64;
                             }
                         }
                     }
@@ -737,13 +737,14 @@ fn eval_if_family<'a, 'b>(
             }
         }
         if all_match {
+            let cells = dims.0 as i64 * dims.1 as i64;
             if agg_type == AggregationType::Count {
-                total_count = (dims.0 * dims.1) as i64;
+                total_count = cells;
             } else if let Some(ref s) = sum_scalar
                 && let Ok(n) = coerce_num(s)
             {
-                total_sum = n * (dims.0 * dims.1) as f64;
-                total_count = (dims.0 * dims.1) as i64;
+                total_sum = n * cells as f64;
+                total_count = cells;
             }
         }
     }
