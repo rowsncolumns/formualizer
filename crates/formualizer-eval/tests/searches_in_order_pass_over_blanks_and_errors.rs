@@ -1,0 +1,316 @@
+//! `LOOKUP`, `VLOOKUP` and `HLOOKUP` with TRUE, `MATCH` with 1 and -1, and `XLOOKUP` and `XMATCH`
+//! for the next smaller or the next larger item pass over the blank cells and the errors of the
+//! range they search, and the position they find is a position in the whole range.
+
+use formualizer_common::{ExcelErrorKind, LiteralValue};
+use formualizer_eval::engine::named_range::{NameScope, NamedDefinition};
+use formualizer_eval::engine::{Engine, EvalConfig};
+use formualizer_eval::reference::{CellRef, Coord, RangeRef};
+use formualizer_eval::test_workbook::TestWorkbook;
+use formualizer_parse::parser::parse;
+
+type Book = Engine<TestWorkbook>;
+
+fn number(n: f64) -> LiteralValue {
+    LiteralValue::Number(n)
+}
+
+fn text(s: &str) -> LiteralValue {
+    LiteralValue::Text(s.into())
+}
+
+fn put(book: &mut Book, row: u32, col: u32, value: LiteralValue) {
+    book.set_cell_value("Sheet1", row, col, value).unwrap();
+}
+
+fn rows(book: &Book, first: u32, last: u32, cols: (u32, u32)) -> RangeRef {
+    let sheet = book.sheet_id("Sheet1").unwrap();
+    let cell = |row: u32, col: u32| CellRef::new(sheet, Coord::from_excel(row, col, true, true));
+    RangeRef::new(cell(first, cols.0), cell(last, cols.1))
+}
+
+/// 10, 20 … 60 in C1:C6 with v1 … v6 beside them, and the same in rows 300 and 301 from column C.
+/// F1:F8 holds 10, a blank, 20, an error, 30, a blank, 40, 50 with w1 … w8 beside them.
+/// NAMED is C1:D50, and TABLE holds C1:D50 under its headings in row 101.
+fn book() -> Book {
+    let mut book = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    for i in 1..=6u32 {
+        for (row, col) in [(i, 3), (300, 2 + i), (101 + i, 3)] {
+            put(&mut book, row, col, number(f64::from(i) * 10.0));
+        }
+        for (row, col) in [(i, 4), (301, 2 + i), (101 + i, 4)] {
+            put(&mut book, row, col, text(&format!("v{i}")));
+        }
+    }
+    for (row, n) in [(1, 10.0), (3, 20.0), (5, 30.0), (7, 40.0), (8, 50.0)] {
+        put(&mut book, row, 6, number(n));
+    }
+    book.set_cell_formula("Sheet1", 4, 6, parse("=1/0").unwrap())
+        .unwrap();
+    for row in 1..=8u32 {
+        put(&mut book, row, 7, text(&format!("w{row}")));
+    }
+    let named = rows(&book, 1, 50, (3, 4));
+    book.define_name("NAMED", NamedDefinition::Range(named), NameScope::Workbook)
+        .unwrap();
+    let table = rows(&book, 101, 150, (3, 4));
+    book.define_table(
+        "TABLE",
+        table,
+        true,
+        vec!["key".into(), "val".into()],
+        false,
+    )
+    .unwrap();
+    book
+}
+
+fn answers(book: &mut Book, formulas: &[&str]) -> Vec<String> {
+    for (i, formula) in formulas.iter().enumerate() {
+        book.set_cell_formula("Sheet1", 200 + i as u32, 30, parse(formula).unwrap())
+            .unwrap();
+    }
+    book.evaluate_all().unwrap();
+    (0..formulas.len())
+        .map(
+            |i| match book.get_cell_value("Sheet1", 200 + i as u32, 30) {
+                Some(LiteralValue::Text(s)) => s,
+                Some(LiteralValue::Number(n)) => n.to_string(),
+                Some(LiteralValue::Int(n)) => n.to_string(),
+                Some(LiteralValue::Error(e)) => e.kind.to_string(),
+                other => format!("{other:?}"),
+            },
+        )
+        .collect()
+}
+
+fn check(book: &mut Book, expected: &[(&str, &str)]) {
+    let formulas: Vec<&str> = expected.iter().map(|(f, _)| *f).collect();
+    let got = answers(book, &formulas);
+    let wrong: Vec<String> = expected
+        .iter()
+        .zip(&got)
+        .filter(|((_, want), got)| want != got)
+        .map(|((f, want), got)| format!("{f} is {got}, not {want}"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_range_longer_than_its_values_answers_like_the_values_alone() {
+    let mut book = book();
+    check(
+        &mut book,
+        &[
+            ("=VLOOKUP(35,C1:D6,2)", "v3"),
+            ("=VLOOKUP(35,C1:D100,2)", "v3"),
+            ("=VLOOKUP(35,C1:D100,2,TRUE)", "v3"),
+            ("=VLOOKUP(35,C:D,2,TRUE)", "v3"),
+            ("=VLOOKUP(5,C1:D6,2)", "#N/A"),
+            ("=VLOOKUP(5,C1:D100,2)", "#N/A"),
+            ("=VLOOKUP(99,C1:D100,2)", "v6"),
+            ("=HLOOKUP(35,C300:Z301,2)", "v3"),
+            ("=HLOOKUP(5,C300:Z301,2)", "#N/A"),
+            ("=LOOKUP(35,C1:C100,D1:D100)", "v3"),
+            ("=LOOKUP(35,C1:D100)", "v3"),
+            ("=LOOKUP(9E99,C1:C100)", "60"),
+            ("=LOOKUP(5,C1:C100,D1:D100)", "#N/A"),
+            ("=LOOKUP(35,C300:Z300,C301:Z301)", "v3"),
+            ("=MATCH(35,C1:C100)", "3"),
+            ("=MATCH(5,C1:C100)", "#N/A"),
+            ("=XLOOKUP(35,C1:C100,D1:D100,,-1)", "v3"),
+            ("=XLOOKUP(35,C1:C100,D1:D100,,1)", "v4"),
+            ("=XLOOKUP(5,C1:C100,D1:D100,\"none\",-1)", "none"),
+            ("=XMATCH(35,C1:C100,-1)", "3"),
+            ("=XMATCH(35,C1:C100,1,-1)", "4"),
+            ("=XMATCH(35,C1:C100,-1,2)", "3"),
+            ("=XMATCH(5,C1:C100,-1)", "#N/A"),
+            ("=XMATCH(-5,C1:C100,1)", "1"),
+        ],
+    );
+}
+
+#[test]
+fn a_blank_and_an_error_among_the_values_are_passed_over() {
+    let mut book = book();
+    check(
+        &mut book,
+        &[
+            ("=VLOOKUP(25,F1:G8,2)", "w3"),
+            ("=VLOOKUP(15,F1:G8,2)", "w1"),
+            ("=VLOOKUP(35,F1:G8,2)", "w5"),
+            ("=VLOOKUP(99,F1:G20,2)", "w8"),
+            ("=LOOKUP(45,F1:F8,G1:G8)", "w7"),
+            ("=MATCH(25,F1:F8)", "3"),
+            ("=MATCH(9,F1:F8)", "#N/A"),
+            ("=XLOOKUP(25,F1:F8,G1:G8,,1)", "w5"),
+            ("=XMATCH(25,F1:F8,-1)", "3"),
+            ("=XMATCH(25,F1:F8,-1,2)", "3"),
+            // The last value for which something holds: an error stands where it does not.
+            ("=LOOKUP(2,1/(F1:F3<>\"\"),G1:G3)", "w3"),
+            ("=LOOKUP(2,1/(C1:C100<>\"\"),D1:D100)", "v6"),
+            ("=LOOKUP(2,1/((C1:C100>15)*(C1:C100<45)),D1:D100)", "v4"),
+            ("=MATCH(2,1/(C1:C100=20))", "2"),
+            ("=MATCH(2,1/(C1:C100=21))", "#N/A"),
+            ("=LOOKUP(2,1/(C1:C100=21),D1:D100)", "#N/A"),
+        ],
+    );
+}
+
+#[test]
+fn a_name_a_table_column_and_an_array_are_searched_the_same_way() {
+    let mut book = book();
+    check(
+        &mut book,
+        &[
+            ("=VLOOKUP(35,NAMED,2)", "v3"),
+            ("=LOOKUP(35,NAMED)", "v3"),
+            ("=VLOOKUP(35,TABLE,2)", "v3"),
+            ("=LOOKUP(35,TABLE[key],TABLE[val])", "v3"),
+            ("=MATCH(35,TABLE[key])", "3"),
+            ("=XLOOKUP(35,TABLE[key],TABLE[val],,1)", "v4"),
+            ("=XMATCH(5,TABLE[key],-1)", "#N/A"),
+            ("=VLOOKUP(35,HSTACK(C1:C20,D1:D20),2)", "v3"),
+            ("=MATCH(35,TAKE(C1:C20,15))", "3"),
+            ("=MATCH(35,TAKE(C1:C20,15),-1)", "4"),
+            ("=LOOKUP(35,TAKE(C1:C20,15),D1:D15)", "v3"),
+            ("=XMATCH(5,TAKE(C1:C20,15),-1)", "#N/A"),
+        ],
+    );
+}
+
+#[test]
+fn a_descending_range_may_be_longer_than_its_values() {
+    let mut book = book();
+    for i in 0..10u32 {
+        put(&mut book, 1 + i, 9, number(f64::from(100 - i * 10)));
+        if i != 4 {
+            put(&mut book, 1 + i, 10, number(f64::from(100 - i * 10)));
+        }
+    }
+    check(
+        &mut book,
+        &[
+            ("=MATCH(35,I1:I10,-1)", "7"),
+            ("=MATCH(35,I1:I90,-1)", "7"),
+            ("=MATCH(-5,I1:I90,-1)", "10"),
+            ("=MATCH(101,I1:I90,-1)", "#N/A"),
+            ("=MATCH(35,J1:J90,-1)", "7"),
+            ("=MATCH(55,J1:J10,-1)", "4"),
+            ("=XMATCH(35,J1:J90,1,-2)", "7"),
+            ("=XMATCH(35,J1:J90,-1,-2)", "8"),
+        ],
+    );
+}
+
+#[test]
+fn nothing_but_blanks_or_errors_is_not_found() {
+    let mut book = book();
+    for row in 1..=3 {
+        book.set_cell_formula("Sheet1", row, 12, parse("=1/0").unwrap())
+            .unwrap();
+    }
+    check(
+        &mut book,
+        &[
+            ("=LOOKUP(5,M1:M9)", "#N/A"),
+            ("=VLOOKUP(5,M1:N90,2)", "#N/A"),
+            ("=MATCH(0,M1:M9)", "#N/A"),
+            ("=XMATCH(0,M1:M9,1)", "#N/A"),
+            ("=XLOOKUP(5,M:M,D:D,\"none\",-1)", "none"),
+            ("=LOOKUP(5,L1:L3)", "#N/A"),
+            ("=MATCH(5,L1:L3)", "#N/A"),
+            ("=XMATCH(5,L1:L3,-1)", "#N/A"),
+        ],
+    );
+}
+
+#[test]
+fn an_empty_text_is_text_and_a_type_is_searched_for_among_its_own() {
+    let mut book = book();
+    // A heading, two numbers and what a formula shows as nothing, down to row 40.
+    put(&mut book, 1, 15, text("Limit"));
+    for (row, n) in [(2, 10.0), (3, 20.0)] {
+        put(&mut book, row, 15, number(n));
+    }
+    for row in 4..=39 {
+        book.set_cell_formula("Sheet1", row, 15, parse("=\"\"").unwrap())
+            .unwrap();
+    }
+    for row in 1..=40 {
+        put(&mut book, row, 16, number(f64::from(row)));
+    }
+    check(
+        &mut book,
+        &[
+            ("=VLOOKUP(99,O1:P40,2)", "3"),
+            ("=VLOOKUP(15,O1:P40,2)", "2"),
+            ("=VLOOKUP(5,O1:P40,2)", "#N/A"),
+            ("=MATCH(99,O1:O40)", "3"),
+            ("=LOOKUP(TRUE,O1:O40,P1:P40)", "#N/A"),
+            ("=LOOKUP(\"\",O4:O40,P4:P40)", "39"),
+            ("=LOOKUP(\"a\",C1:C100,D1:D100)", "#N/A"),
+        ],
+    );
+}
+
+#[test]
+fn a_range_without_a_blank_or_an_error_is_searched_as_it_stands() {
+    let mut book = book();
+    for (row, n) in [(1, 30.0), (2, 10.0), (3, 20.0), (4, 50.0), (5, 40.0)] {
+        put(&mut book, row, 18, number(n));
+        put(&mut book, row, 19, number(f64::from(row)));
+    }
+    check(
+        &mut book,
+        &[
+            // In no order: where the halving ends.
+            ("=VLOOKUP(25,R1:S5,2)", "3"),
+            ("=LOOKUP(9E99,R1:R5)", "40"),
+            ("=MATCH(25,R1:R5)", "#N/A"),
+            // Text stands above every number.
+            ("=LOOKUP(\"a\",C1:C6,D1:D6)", "v6"),
+            ("=MATCH(\"a\",C1:C6)", "6"),
+            // A blank lookup value is 0.
+            ("=LOOKUP(Z99,C1:C6,D1:D6)", "#N/A"),
+        ],
+    );
+}
+
+/// Many formulas share what is known about a range; an edit in it is seen by all of them.
+#[test]
+fn an_edit_in_a_range_many_formulas_search_is_seen() {
+    let mut book = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    book.add_sheet("Out").unwrap();
+    for row in 1..=100u32 {
+        put(&mut book, row, 1, number(f64::from(row)));
+        put(&mut book, row, 2, number(f64::from(row * 2)));
+    }
+    for row in 1..=20u32 {
+        let formula = format!("=VLOOKUP({row}.5,Sheet1!$A$1:$B$300,2)");
+        book.set_cell_formula("Out", row, 1, parse(&formula).unwrap())
+            .unwrap();
+    }
+    let at = |book: &Book, row| book.get_cell_value("Out", row, 1);
+    book.evaluate_all().unwrap();
+    assert_eq!(at(&book, 10), Some(number(20.0)));
+
+    put(&mut book, 10, 1, LiteralValue::Empty);
+    book.evaluate_all().unwrap();
+    assert_eq!(at(&book, 10), Some(number(18.0)));
+    assert_eq!(at(&book, 11), Some(number(22.0)));
+
+    book.set_cell_formula("Sheet1", 1, 1, parse("=1/0").unwrap())
+        .unwrap();
+    book.evaluate_all().unwrap();
+    match at(&book, 1) {
+        Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Na),
+        other => panic!("{other:?}"),
+    }
+
+    put(&mut book, 10, 1, number(10.0));
+    put(&mut book, 1, 1, number(1.0));
+    book.evaluate_all().unwrap();
+    assert_eq!(at(&book, 10), Some(number(20.0)));
+    assert_eq!(at(&book, 1), Some(number(2.0)));
+}

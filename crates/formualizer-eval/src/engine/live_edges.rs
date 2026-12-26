@@ -543,6 +543,12 @@ impl<'a, R: EvaluationContext> EvaluationContext for RecordingContext<'a, R> {
     ) -> Option<std::sync::Arc<crate::engine::lookup_index_cache::LookupIndex>> {
         self.engine.build_lookup_index(view, axis)
     }
+    fn build_searched_line(
+        &self,
+        line: &RangeView<'_>,
+    ) -> Option<std::sync::Arc<crate::engine::searched_line::SearchedLine>> {
+        self.engine.build_searched_line(line)
+    }
     fn build_criteria_mask(
         &self,
         view: &RangeView<'_>,

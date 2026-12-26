@@ -3,62 +3,70 @@
 //! Implementation notes:
 //! - MATCH supports match_type: 0 exact, 1 approximate (largest <= lookup), -1 approximate (smallest >= lookup)
 //! - Approximate modes assume data sorted ascending (1) or descending (-1); unsorted leads to #N/A like Excel (we don't yet detect unsorted reliably, TODO)
-//! - Binary search used for approximate modes for efficiency; linear scan for exact or when data small (<8 elements) to avoid overhead.
+//! - The approximate modes search by halving, over the cells `engine::searched_line` names: blank cells and errors are passed over.
 //! - VLOOKUP/HLOOKUP wrap MATCH logic; VLOOKUP: vertical first column; HLOOKUP: horizontal first row.
 //! - Error propagation: if lookup_value is error -> propagate. If table/range contains errors in non-deciding positions, they don't matter unless selected.
 //! - Type coercion: current simple: numbers vs numeric text coerced; text comparison case-insensitive? Excel is case-insensitive for MATCH (without wildcards). We implement case-insensitive for now.
 //!   TODO(excel-nuance): refine boolean/text/number coercion differences.
 
-use super::lookup_utils::{
-    blank_needle_as_zero, cmp_for_approx_lookup, find_exact_index, is_sorted_ascending,
-    is_sorted_descending,
-};
+use super::lookup_utils::{blank_needle_as_zero, find_exact_index};
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::engine::lookup_index_cache::LookupAxis;
+use crate::engine::range_view::RangeView;
+use crate::engine::searched_line::{Line, SearchedLine};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::ArgKind;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
-use std::cmp::Ordering;
 
-fn binary_search_match(slice: &[LiteralValue], needle: &LiteralValue, mode: i32) -> Option<usize> {
-    if mode == 0 || slice.is_empty() {
-        return None;
-    }
-    // Only ascending binary search currently (mode 1); descending path kept linear for now.
-    // Both walk Excel's approximate-match order (numbers < text < logicals, no coercion).
-    if mode == 1 {
-        // largest <= needle
-        let mut lo = 0usize;
-        let mut hi = slice.len();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if cmp_for_approx_lookup(&slice[mid], needle) == Ordering::Greater {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        if lo == 0 { None } else { Some(lo - 1) }
+/// The position of `needle` in a row or a column searched in order: with `mode` 1 the last value
+/// that is not above it, with -1 the smallest that is not below it.
+fn search_in_order(
+    line: &Line<'_>,
+    needle: &LiteralValue,
+    mode: i32,
+) -> Result<Option<usize>, ExcelError> {
+    let searched = SearchedLine::of(line)?;
+    let cells = searched.candidates(needle);
+    Ok(if mode == 1 {
+        cells.last_at_most(line, needle)
     } else {
-        // -1 mode handled via linear fallback since semantics differ: Excel returns the
-        // SMALLEST value that is >= needle (descending data), so compare candidates by value.
-        let mut best: Option<usize> = None;
-        for (i, v) in slice.iter().enumerate() {
-            match cmp_for_approx_lookup(v, needle) {
-                Ordering::Equal => return Some(i),
-                Ordering::Greater
-                    if best
-                        .is_none_or(|b| cmp_for_approx_lookup(v, &slice[b]) == Ordering::Less) =>
-                {
-                    best = Some(i);
-                }
-                _ => {}
-            }
-        }
-        best
+        cells.first_smallest_at_least(line, needle)
+    })
+}
+
+/// `MATCH` with 1 or -1 over a range: a range that is not in that order has no answer.
+fn match_in_range(
+    line: &Line<'_>,
+    searched: &SearchedLine,
+    needle: &LiteralValue,
+    mode: i32,
+) -> Option<usize> {
+    let cells = searched.candidates(needle);
+    if mode == 1 {
+        cells
+            .ascend(line)
+            .then(|| cells.last_at_most(line, needle))
+            .flatten()
+    } else {
+        cells
+            .descend(line)
+            .then(|| cells.match_descending(line, needle))
+            .flatten()
     }
+}
+
+/// [`search_in_order`] with 1 over a view of one row or one column.
+fn search_view_in_order<'b>(
+    view: &RangeView<'_>,
+    needle: &LiteralValue,
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<Option<usize>, ExcelError> {
+    let line = Line::View(view);
+    Ok(SearchedLine::in_view(view, ctx)?
+        .candidates(needle)
+        .last_at_most(&line, needle))
 }
 
 #[derive(Debug)]
@@ -248,54 +256,32 @@ impl Function for MatchFn {
                         )));
                     }
 
-                    // Fallback for approximate match modes (handled via materialization for now)
-                    let mut values: Vec<LiteralValue> = Vec::new();
-                    if let Err(e) = rv.for_each_stored_cell(&mut |v| {
-                        values.push(v.clone());
-                        Ok(())
-                    }) {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                    }
-                    // The blanks after the last value are no part of the order, stored or not.
-                    while matches!(values.last(), Some(LiteralValue::Empty)) {
-                        values.pop();
-                    }
-
-                    // Lightweight unsorted detection for approximate modes
-                    let is_sorted = if mt == 1 {
-                        is_sorted_ascending(&values)
-                    } else if mt == -1 {
-                        is_sorted_descending(&values)
-                    } else {
-                        true
-                    };
-                    if !is_sorted {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new(ExcelErrorKind::Na),
-                        )));
-                    }
-                    let idx = if values.len() < 8 {
-                        // linear small
-                        let mut best: Option<(usize, &LiteralValue)> = None;
-                        for (i, v) in values.iter().enumerate() {
-                            let c = cmp_for_approx_lookup(v, &lookup_value);
-                            // compare candidate to needle
-                            if mt == 1 {
-                                // v <= needle
-                                if c != Ordering::Greater && (best.is_none() || i > best.unwrap().0)
-                                {
-                                    best = Some((i, v));
-                                }
-                            } else {
-                                // -1, v >= needle
-                                if c != Ordering::Less && (best.is_none() || i > best.unwrap().0) {
-                                    best = Some((i, v));
-                                }
+                    let (rows, cols) = rv.dims();
+                    let idx = if rows == 1 || cols == 1 {
+                        match SearchedLine::in_view(&rv, ctx) {
+                            Ok(searched) => {
+                                match_in_range(&Line::View(&rv), &searched, &lookup_value, mt)
+                            }
+                            Err(e) => {
+                                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                                    e,
+                                )));
                             }
                         }
-                        best.map(|(i, _)| i)
                     } else {
-                        binary_search_match(&values, &lookup_value, mt)
+                        let mut values: Vec<LiteralValue> = Vec::new();
+                        if let Err(e) = rv.for_each_stored_cell(&mut |v| {
+                            values.push(v.clone());
+                            Ok(())
+                        }) {
+                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                        }
+                        // One blank cell for all the blank rows below.
+                        if rv.stored_rows() < rows {
+                            values.push(LiteralValue::Empty);
+                        }
+                        let line = Line::Values(&values);
+                        match_in_range(&line, &SearchedLine::of(&line)?, &lookup_value, mt)
                     };
                     match idx {
                         Some(i) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
@@ -333,7 +319,7 @@ impl Function for MatchFn {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 find_exact_index(&values, &lookup_value, wildcard_mode)
             } else {
-                binary_search_match(&values, &lookup_value, mt)
+                search_in_order(&Line::Values(&values), &lookup_value, mt)?
             };
             match idx {
                 Some(i) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
@@ -543,17 +529,7 @@ impl Function for VLookupFn {
                     )?
                 }
             } else {
-                // Fallback for approximate mode (requires materializing first column for now)
-                let mut first_col: Vec<LiteralValue> = Vec::new();
-                first_col_view.for_each_row(&mut |row| {
-                    first_col.push(row[0].clone());
-                    Ok(())
-                })?;
-                if first_col.is_empty() {
-                    None
-                } else {
-                    binary_search_match(&first_col, &lookup_value, 1)
-                }
+                search_view_in_order(&first_col_view, &lookup_value, ctx)?
             };
 
             match row_idx_opt {
@@ -597,7 +573,7 @@ impl Function for VLookupFn {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 find_exact_index(&first_col, &lookup_value, wildcard_mode)
             } else {
-                binary_search_match(&first_col, &lookup_value, 1)
+                search_in_order(&Line::Values(&first_col), &lookup_value, 1)?
             };
 
             match row_idx_opt {
@@ -781,14 +757,7 @@ impl Function for HLookupFn {
             }
             let first_row_view = rv.sub_view(0, 0, 1, cols);
             let col_idx_opt = if approximate {
-                let mut first_row: Vec<LiteralValue> = Vec::with_capacity(cols);
-                first_row_view.for_each_row(&mut |row| {
-                    if first_row.is_empty() {
-                        first_row.extend_from_slice(row);
-                    }
-                    Ok(())
-                })?;
-                binary_search_match(&first_row, &lookup_value, 1)
+                search_view_in_order(&first_row_view, &lookup_value, ctx)?
             } else {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 if !wildcard_mode
@@ -838,7 +807,7 @@ impl Function for HLookupFn {
             // First row values for lookup
             let first_row: Vec<LiteralValue> = table.first().cloned().unwrap_or_default();
             let col_idx_opt = if approximate {
-                binary_search_match(&first_row, &lookup_value, 1)
+                search_in_order(&Line::Values(&first_row), &lookup_value, 1)?
             } else {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 find_exact_index(&first_row, &lookup_value, wildcard_mode)

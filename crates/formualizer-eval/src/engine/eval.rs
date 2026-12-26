@@ -22,6 +22,7 @@ use crate::engine::lookup_index_cache::{
 use crate::engine::named_range::{NameScope, NamedDefinition};
 use crate::engine::range_view::RangeView;
 use crate::engine::row_visibility::RowVisibilityState;
+use crate::engine::searched_line::{Line, SearchedLine, SearchedLineCache};
 use crate::engine::spill::{RegionLockManager, SpillMeta, SpillShape};
 use crate::engine::target_preparation::{
     StagedFormulaIndex, StagedFormulaLease, StagedPackageLease,
@@ -957,6 +958,7 @@ pub struct Engine<R> {
     // Snapshot-scoped final used-axis bounds for open-ended references.
     used_axis_bounds_cache: std::sync::RwLock<Option<UsedAxisBoundsCache>>,
     lookup_index_cache: LookupIndexCache,
+    searched_line_cache: SearchedLineCache,
     /// Snapshot-scoped `*IF(S)` criteria masks shared by every formula reading the same column.
     criteria_mask_cache: CriteriaMaskCache,
     source_cache: Arc<std::sync::RwLock<SourceCache>>,
@@ -2595,6 +2597,7 @@ where
             row_bounds_cache: std::sync::RwLock::new(None),
             used_axis_bounds_cache: std::sync::RwLock::new(None),
             lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
+            searched_line_cache: SearchedLineCache::default(),
             criteria_mask_cache: CriteriaMaskCache::new(DEFAULT_CRITERIA_MASK_CACHE_MAX_BYTES),
             source_cache: Arc::new(std::sync::RwLock::new(SourceCache::default())),
             source_formula_token: Arc::new(()),
@@ -2732,6 +2735,7 @@ where
             row_bounds_cache: std::sync::RwLock::new(None),
             used_axis_bounds_cache: std::sync::RwLock::new(None),
             lookup_index_cache: LookupIndexCache::new(lookup_cache_max_bytes),
+            searched_line_cache: SearchedLineCache::default(),
             criteria_mask_cache: CriteriaMaskCache::new(DEFAULT_CRITERIA_MASK_CACHE_MAX_BYTES),
             source_cache: Arc::new(std::sync::RwLock::new(SourceCache::default())),
             source_formula_token: Arc::new(()),
@@ -23848,6 +23852,29 @@ where
         axis: LookupAxis,
     ) -> Option<Arc<LookupIndex>> {
         self.build_lookup_index_impl(view, axis)
+    }
+
+    fn build_searched_line(&self, line: &RangeView<'_>) -> Option<Arc<SearchedLine>> {
+        let (rows, cols) = line.stored_dims();
+        // Reading a few cells again costs less than keeping what was read.
+        if rows * cols < 64 {
+            return None;
+        }
+        let sheet_id = self.graph.sheet_id(line.sheet_name())?;
+        let key = LookupIndexKey {
+            sheet_id,
+            start_row: u32::try_from(line.start_row()).ok()?,
+            start_col: u32::try_from(line.start_col()).ok()?,
+            end_row: u32::try_from(line.end_row()).ok()?,
+            end_col: u32::try_from(line.end_col()).ok()?,
+            axis: LookupAxis::ColumnInView(0),
+            snapshot_id: self.sheet_data_snapshot_id(sheet_id),
+        };
+        self.searched_line_cache.get_or_build(key, || {
+            (!self.lookup_view_contains_volatile(line, sheet_id))
+                .then(|| SearchedLine::of(&Line::View(line)).ok())
+                .flatten()
+        })
     }
 
     // Flats removed

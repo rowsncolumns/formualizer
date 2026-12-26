@@ -14,33 +14,13 @@
 //!   * If width > height  → search the first *row*, return from the last *row*.
 //!   * Otherwise          → search the first *column*, return from the last *column*.
 
-use super::lookup_utils::cmp_for_approx_lookup;
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::engine::range_view::RangeView;
+use crate::engine::searched_line::{Line, SearchedLine};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
-
-/// Binary-search style approximate match (largest value <= needle) for
-/// ascending-sorted data.  Mirrors the helper in `core.rs` but is kept local
-/// to avoid coupling the legacy path to core internals.
-fn approx_match_ascending(slice: &[LiteralValue], needle: &LiteralValue) -> Option<usize> {
-    if slice.is_empty() {
-        return None;
-    }
-    let mut lo: usize = 0;
-    let mut hi: usize = slice.len();
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        // Excel's approximate-match order: numbers < text < logicals, no cross-type coercion.
-        if cmp_for_approx_lookup(&slice[mid], needle) == std::cmp::Ordering::Greater {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    if lo == 0 { None } else { Some(lo - 1) }
-}
 
 /// Searches for a value and returns a corresponding value from another range.
 ///
@@ -55,6 +35,8 @@ fn approx_match_ascending(slice: &[LiteralValue], needle: &LiteralValue) -> Opti
 /// - Data must be sorted ascending; unsorted data may return incorrect results
 ///   (Excel does not guarantee #N/A for unsorted LOOKUP, but results are
 ///   undefined).
+/// - Blank cells and errors in the search range are passed over, so the range may
+///   be longer than the values in it.
 /// - Returns `#N/A` when the lookup value is smaller than every value in the
 ///   search range.
 ///
@@ -189,70 +171,39 @@ impl Function for LookupFn {
 
         let has_result_vector = args.len() >= 3;
 
-        // --- Materialise lookup vector / array ---
-        let lookup_data = materialise_range(&args[1], ctx)?;
-        let (l_rows, l_cols) = dims(&lookup_data);
-
-        // Determine search orientation and build the search slice.
-        let (search_vec, is_row_search) = if has_result_vector {
-            // Vector form: lookup_data must be 1-D
-            flatten_1d(&lookup_data, l_rows, l_cols)
-        } else if l_rows == 1 && l_cols == 1 {
-            // Single cell – trivially a column search
-            (vec![lookup_data[0][0].clone()], false)
-        } else if l_cols > l_rows {
-            // Array form: wider than tall → search first row
-            (lookup_data[0].clone(), true)
+        let lookup = Cells::of(&args[1], ctx)?;
+        let (rows, cols) = lookup.dims();
+        // The vector form searches the one row or column it is given (a block row by row), the
+        // array form the first row of a block wider than tall and else its first column.
+        let across = if has_result_vector {
+            rows == 1
         } else {
-            // Array form: tall or square → search first column
-            (
-                lookup_data.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
-                false,
-            )
+            cols > rows
+        };
+        let found = if has_result_vector && rows != 1 && cols != 1 {
+            search(&Line::Values(&lookup.flat()), &lookup_value)?
+        } else {
+            lookup.search_first_line(across, &lookup_value, ctx)?
+        };
+        let Some(at) = found else {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+                ExcelErrorKind::Na,
+            ))));
         };
 
-        // Approximate match – largest <= needle
-        let match_idx = approx_match_ascending(&search_vec, &lookup_value);
-        let match_idx = match match_idx {
-            Some(i) => i,
-            None => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
-                    ExcelErrorKind::Na,
-                ))));
+        Ok(CalcValue::Scalar(if has_result_vector {
+            let result = Cells::of(&args[2], ctx)?;
+            match result.dims() {
+                (1, _) => result.get(0, at),
+                (_, 1) => result.get(at, 0),
+                (_, 0) => LiteralValue::Empty,
+                (_, cols) => result.get(at / cols, at % cols),
             }
-        };
-
-        // --- Retrieve result ---
-        if has_result_vector {
-            let result_data = materialise_range(&args[2], ctx)?;
-            let (r_rows, r_cols) = dims(&result_data);
-            let result_vec = flatten_1d_vec(&result_data, r_rows, r_cols);
-            let val = result_vec
-                .get(match_idx)
-                .cloned()
-                .unwrap_or(LiteralValue::Empty);
-            Ok(CalcValue::Scalar(val))
-        } else if l_rows == 1 && l_cols == 1 {
-            Ok(CalcValue::Scalar(lookup_data[0][0].clone()))
-        } else if is_row_search {
-            // Return from last row at matched column
-            let last_row = l_rows - 1;
-            let val = lookup_data
-                .get(last_row)
-                .and_then(|r| r.get(match_idx))
-                .cloned()
-                .unwrap_or(LiteralValue::Empty);
-            Ok(CalcValue::Scalar(val))
+        } else if across {
+            lookup.get(rows - 1, at)
         } else {
-            // Return from last column at matched row
-            let last_col = l_cols - 1;
-            let val = lookup_data
-                .get(match_idx)
-                .and_then(|r| r.get(last_col))
-                .cloned()
-                .unwrap_or(LiteralValue::Empty);
-            Ok(CalcValue::Scalar(val))
-        }
+            lookup.get(at, cols - 1)
+        }))
     }
 }
 
@@ -260,47 +211,91 @@ impl Function for LookupFn {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Materialise a range argument into a 2-D Vec grid.
-fn materialise_range<'a, 'b>(
-    arg: &ArgumentHandle<'a, 'b>,
-    ctx: &dyn FunctionContext<'b>,
-) -> Result<Vec<Vec<LiteralValue>>, ExcelError> {
-    if let Ok(r) = arg.as_reference_or_eval() {
-        let current_sheet = ctx.current_sheet();
-        let rv = ctx.resolve_range_view(&r, current_sheet)?;
-        rv.owned_rows()
-    } else {
-        let v = arg.value()?.into_literal();
-        match v {
-            LiteralValue::Array(rows) => Ok(rows),
-            other => Ok(vec![vec![other]]),
+/// The cells of a range, read where they lie, or an array's values.
+enum Cells<'b> {
+    View(RangeView<'b>),
+    Rows(Vec<Vec<LiteralValue>>),
+}
+
+impl<'b> Cells<'b> {
+    fn of(arg: &ArgumentHandle<'_, 'b>, ctx: &dyn FunctionContext<'b>) -> Result<Self, ExcelError> {
+        if let Ok(r) = arg.as_reference_or_eval() {
+            let view = ctx.resolve_range_view(&r, ctx.current_sheet())?;
+            let (rows, cols) = view.dims();
+            crate::array_size::check_array_size(rows, cols)?;
+            return Ok(Self::View(view));
+        }
+        Ok(Self::Rows(match arg.value()?.into_literal() {
+            LiteralValue::Array(rows) => rows,
+            other => vec![vec![other]],
+        }))
+    }
+
+    fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::View(view) => view.dims(),
+            Self::Rows(rows) => (rows.len(), rows.first().map_or(0, Vec::len)),
+        }
+    }
+
+    /// The value of a cell; a blank one past the last.
+    fn get(&self, row: usize, col: usize) -> LiteralValue {
+        match self {
+            Self::View(view) => view.get_cell(row, col),
+            Self::Rows(rows) => rows
+                .get(row)
+                .and_then(|r| r.get(col))
+                .cloned()
+                .unwrap_or(LiteralValue::Empty),
+        }
+    }
+
+    /// Every cell, row by row.
+    fn flat(&self) -> Vec<LiteralValue> {
+        let (rows, cols) = self.dims();
+        (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| (r, c)))
+            .map(|(r, c)| self.get(r, c))
+            .collect()
+    }
+
+    /// The position of `needle` in the first row, or in the first column.
+    fn search_first_line(
+        &self,
+        across: bool,
+        needle: &LiteralValue,
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<Option<usize>, ExcelError> {
+        let (rows, cols) = self.dims();
+        if rows == 0 || cols == 0 {
+            return Ok(None);
+        }
+        match self {
+            Self::View(view) => {
+                let line = if across {
+                    view.sub_view(0, 0, 1, cols)
+                } else {
+                    view.sub_view(0, 0, rows, 1)
+                };
+                let searched = SearchedLine::in_view(&line, ctx)?;
+                Ok(searched
+                    .candidates(needle)
+                    .last_at_most(&Line::View(&line), needle))
+            }
+            Self::Rows(values) if across => search(&Line::Values(&values[0]), needle),
+            Self::Rows(_) => {
+                let first: Vec<LiteralValue> = (0..rows).map(|r| self.get(r, 0)).collect();
+                search(&Line::Values(&first), needle)
+            }
         }
     }
 }
 
-fn dims(data: &[Vec<LiteralValue>]) -> (usize, usize) {
-    let rows = data.len();
-    let cols = data.first().map(|r| r.len()).unwrap_or(0);
-    (rows, cols)
-}
-
-/// Flatten a 2-D grid into a 1-D vector.  If only one row → use it; if only
-/// one column → extract first element of each row; otherwise flatten row-major.
-fn flatten_1d(data: &[Vec<LiteralValue>], rows: usize, cols: usize) -> (Vec<LiteralValue>, bool) {
-    if rows == 1 {
-        (data[0].clone(), true)
-    } else if cols == 1 {
-        (data.iter().map(|r| r[0].clone()).collect(), false)
-    } else {
-        // Multi-dimensional – flatten row-major (uncommon for LOOKUP but
-        // required for robustness).
-        (data.iter().flat_map(|r| r.iter().cloned()).collect(), false)
-    }
-}
-
-/// Like `flatten_1d` but returns just the vec (for result vector).
-fn flatten_1d_vec(data: &[Vec<LiteralValue>], rows: usize, cols: usize) -> Vec<LiteralValue> {
-    flatten_1d(data, rows, cols).0
+/// The last value of `line` that is not above `needle`.
+fn search(line: &Line<'_>, needle: &LiteralValue) -> Result<Option<usize>, ExcelError> {
+    Ok(SearchedLine::of(line)?
+        .candidates(needle)
+        .last_at_most(line, needle))
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +310,10 @@ mod tests {
     use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType};
     use std::sync::Arc;
 
+    fn at_most(values: &[LiteralValue], needle: &LiteralValue) -> Option<usize> {
+        search(&Line::Values(values), needle).unwrap()
+    }
+
     fn lit(v: LiteralValue) -> ASTNode {
         ASTNode::new(ASTNodeType::Literal(v), None)
     }
@@ -323,7 +322,7 @@ mod tests {
 
     #[test]
     fn approx_empty_slice() {
-        assert_eq!(approx_match_ascending(&[], &LiteralValue::Int(1)), None);
+        assert_eq!(at_most(&[], &LiteralValue::Int(1)), None);
     }
 
     #[test]
@@ -333,7 +332,7 @@ mod tests {
             LiteralValue::Int(20),
             LiteralValue::Int(30),
         ];
-        assert_eq!(approx_match_ascending(&vals, &LiteralValue::Int(5)), None);
+        assert_eq!(at_most(&vals, &LiteralValue::Int(5)), None);
     }
 
     #[test]
@@ -343,10 +342,7 @@ mod tests {
             LiteralValue::Int(20),
             LiteralValue::Int(30),
         ];
-        assert_eq!(
-            approx_match_ascending(&vals, &LiteralValue::Int(20)),
-            Some(1)
-        );
+        assert_eq!(at_most(&vals, &LiteralValue::Int(20)), Some(1));
     }
 
     #[test]
@@ -356,10 +352,7 @@ mod tests {
             LiteralValue::Int(20),
             LiteralValue::Int(30),
         ];
-        assert_eq!(
-            approx_match_ascending(&vals, &LiteralValue::Int(25)),
-            Some(1)
-        );
+        assert_eq!(at_most(&vals, &LiteralValue::Int(25)), Some(1));
     }
 
     #[test]
@@ -369,10 +362,7 @@ mod tests {
             LiteralValue::Int(20),
             LiteralValue::Int(30),
         ];
-        assert_eq!(
-            approx_match_ascending(&vals, &LiteralValue::Int(100)),
-            Some(2)
-        );
+        assert_eq!(at_most(&vals, &LiteralValue::Int(100)), Some(2));
     }
 
     // -- LOOKUP vector form (cell references) -----------------------------

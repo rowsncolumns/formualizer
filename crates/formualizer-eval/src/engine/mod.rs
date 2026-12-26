@@ -26,6 +26,7 @@ pub mod resource_ledger;
 pub mod resource_observability;
 pub mod row_visibility;
 pub mod scheduler;
+pub mod searched_line;
 pub mod spill;
 mod target_preparation;
 pub mod vertex;

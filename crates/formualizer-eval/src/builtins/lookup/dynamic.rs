@@ -26,10 +26,13 @@ use super::lookup_utils::{
 };
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::engine::lookup_index_cache::LookupAxis;
+use crate::engine::range_view::RangeView;
+use crate::engine::searched_line::SearchedLine;
 use crate::function::Function; // FnCaps imported via macro
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
+use std::sync::Arc;
 
 /* ─────────────────── generated-array allocation guard ───────────────────
  *
@@ -468,7 +471,8 @@ impl Function for XLookupFn {
             let mut best: Option<(usize, LiteralValue)> = None;
 
             let mut prev: Option<LiteralValue> = None;
-            for i in 0..lookup_len {
+            let searched = searched_for(&needle, &lookup_view, _ctx)?;
+            for i in searched_positions(&needle, searched.as_deref(), lookup_len) {
                 let cand = if vertical {
                     lookup_view.get_cell(i, 0)
                 } else {
@@ -803,10 +807,12 @@ impl Function for XMatchFn {
 
             // Determine iteration direction based on search_mode
             let use_reverse = search_mode == -1 || search_mode == -2;
+            let searched = searched_for(&needle, &lookup_view, _ctx)?;
+            let positions = || searched_positions(&needle, searched.as_deref(), lookup_len);
             let indices: Box<dyn Iterator<Item = usize>> = if use_reverse {
-                Box::new((0..lookup_len).rev())
+                Box::new(positions().rev())
             } else {
-                Box::new(0..lookup_len)
+                positions()
             };
 
             // For binary search modes (2, -2), data should be sorted
@@ -814,7 +820,7 @@ impl Function for XMatchFn {
             if (search_mode == 2 || search_mode == -2) && match_mode != 0 {
                 let ascending = search_mode == 2;
                 let mut prev: Option<LiteralValue> = None;
-                for i in 0..lookup_len {
+                for i in positions() {
                     let cand = if vertical {
                         lookup_view.get_cell(i, 0)
                     } else {
@@ -874,6 +880,32 @@ impl Function for XMatchFn {
                 ExcelError::new(ExcelErrorKind::Na),
             ))),
         }
+    }
+}
+
+/// The cells `XLOOKUP` / `XMATCH` look at for the next smaller or the next larger item (see
+/// [`crate::engine::searched_line`]). `None` for a blank lookup value, which can mean a blank
+/// cell here: every cell is looked at.
+fn searched_for<'b>(
+    needle: &LiteralValue,
+    line: &RangeView<'_>,
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<Option<Arc<SearchedLine>>, ExcelError> {
+    match needle {
+        LiteralValue::Empty => Ok(None),
+        _ => SearchedLine::in_view(line, ctx).map(Some),
+    }
+}
+
+/// The positions of the cells [`searched_for`] names, of `len` cells.
+fn searched_positions<'s>(
+    needle: &LiteralValue,
+    searched: Option<&'s SearchedLine>,
+    len: usize,
+) -> Box<dyn DoubleEndedIterator<Item = usize> + 's> {
+    match searched {
+        Some(searched) => Box::new(searched.candidates(needle).into_positions()),
+        None => Box::new(0..len),
     }
 }
 
