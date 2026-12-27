@@ -256,3 +256,55 @@ fn a_matched_cell_is_computed_before_it_is_read() {
         assert_eq!(num(&engine, 2, 4), num(&fresh, 2, 4), "edited {formula}");
     }
 }
+
+/// A table in `A1:C9` with one total under its last column, and `E1:E2` asking for the row "n2".
+fn total_under_table(formula: &str, total_row_name: &str) -> (f64, bool) {
+    let mut cells: Vec<(u32, u32, String)> = vec![
+        (11, 2, total_row_name.into()),
+        (1, 1, "id".into()),
+        (1, 2, "name".into()),
+        (1, 3, "value".into()),
+        (1, 5, "name".into()),
+        (2, 5, "n2".into()),
+        (11, 3, formula.into()),
+    ];
+    for i in 1..=8u32 {
+        cells.push((i + 1, 1, i.to_string()));
+        cells.push((i + 1, 2, format!("n{i}")));
+        cells.push((i + 1, 3, (i * 10).to_string()));
+    }
+    let cells: Vec<(u32, u32, &str)> = cells
+        .iter()
+        .map(|(row, col, input)| (*row, *col, input.as_str()))
+        .collect();
+    let engine = evaluate(&cells);
+    (num(&engine, 11, 3), engine.last_cycle_cells().is_empty())
+}
+
+#[test]
+fn a_database_function_and_filter_do_not_read_the_rows_they_leave_out() {
+    let formulas = [
+        ("=DSUM(A:C,\"value\",E1:E2)", 20.0),
+        ("=DCOUNT(A:C,\"value\",E1:E2)", 1.0),
+        ("=DMAX(A:C,\"value\",E1:E2)", 20.0),
+        ("=DGET(A:C,\"value\",E1:E2)", 20.0),
+        ("=DAVERAGE(A:C,\"value\",E1:E2)", 20.0),
+        ("=DCOUNTA(A:C,\"value\",E1:E2)", 1.0),
+        ("=DVARP(A:C,\"value\",E1:E2)", 0.0),
+        ("=SUM(FILTER(C:C,B:B=\"n2\"))", 20.0),
+        ("=INDEX(FILTER(C:C,B:B=\"n2\"),1)", 20.0),
+    ];
+    let got: Vec<(&str, (f64, bool))> = formulas
+        .iter()
+        .map(|&(formula, _)| (formula, total_under_table(formula, "total")))
+        .collect();
+    let expected: Vec<(&str, (f64, bool))> = formulas
+        .iter()
+        .map(|&(formula, result)| (formula, (result, true)))
+        .collect();
+    assert_eq!(got, expected);
+    // A total on a row the function takes reads itself.
+    for (formula, _) in formulas {
+        assert_eq!(total_under_table(formula, "n2"), (0.0, false), "{formula}");
+    }
+}

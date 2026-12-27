@@ -1718,7 +1718,8 @@ impl Function for FilterFn {
                 ExcelError::new(ExcelErrorKind::Value),
             )));
         }
-        let array_view = args[0].range_view()?;
+        // Only the rows it keeps are read.
+        let array_view = args[0].range_view_unread()?;
         let include_view = args[1].range_view()?;
 
         let (array_rows, array_cols) = array_view.dims();
@@ -1747,6 +1748,9 @@ impl Function for FilterFn {
             }
 
             if include {
+                if _ctx.records_reads() {
+                    _ctx.record_read(&array_view.sub_view(r, 0, 1, array_cols));
+                }
                 let mut row_out: Vec<LiteralValue> = Vec::with_capacity(array_cols);
                 for c in 0..array_cols {
                     row_out.push(array_view.get_cell(r, c));
