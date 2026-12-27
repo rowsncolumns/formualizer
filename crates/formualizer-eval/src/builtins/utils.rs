@@ -454,6 +454,11 @@ pub fn criteria_match(pred: &crate::args::CriteriaPredicate, v: &LiteralValue) -
     use crate::args::CriteriaPredicate as P;
     match pred {
         P::Eq(t) => criteria_equal(t, v),
+        // `<>n` excludes the cells that hold that number and no others: Excel counts text that
+        // reads as it (`"1"` is not excluded by `"<>1"`), though `=1` matches the same text.
+        P::Ne(t @ (LiteralValue::Number(_) | LiteralValue::Int(_))) => {
+            numeric_cell(v).is_none() || !criteria_equal(t, v)
+        }
         P::Ne(t) => !criteria_equal(t, v),
         P::Gt(n) => numeric_cell(v).is_some_and(|x| x > *n),
         P::Ge(n) => numeric_cell(v).is_some_and(|x| x >= *n),
@@ -503,6 +508,18 @@ fn text_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
+/// The number a text cell reads as. A date written without its year is not read.
+fn text_number(text: &str) -> Option<f64> {
+    crate::locale::Locale::invariant()
+        .parse_number_invariant(text)
+        .or_else(|| {
+            text.bytes()
+                .any(|b| b.is_ascii_digit())
+                .then(|| crate::coercion::parse_date_time_text(text))
+                .flatten()
+        })
+}
+
 /// `=` semantics of a criterion value against a cell value.
 fn criteria_equal(criterion: &LiteralValue, cell: &LiteralValue) -> bool {
     match criterion {
@@ -513,10 +530,9 @@ fn criteria_equal(criterion: &LiteralValue, cell: &LiteralValue) -> bool {
                 _ => unreachable!(),
             };
             let y = match cell {
-                // Numeric text ("1") matches a numeric criterion in Excel.
-                LiteralValue::Text(t) => {
-                    crate::locale::Locale::invariant().parse_number_invariant(t)
-                }
+                // Text that reads as a number, a date or a time ("1", "2024-01-05", "12:00")
+                // matches a numeric criterion in Excel.
+                LiteralValue::Text(t) => text_number(t),
                 other => numeric_cell(other),
             };
             y.is_some_and(|y| (x - y).abs() < 1e-12)

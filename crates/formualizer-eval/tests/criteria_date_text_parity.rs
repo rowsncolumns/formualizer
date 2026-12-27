@@ -109,3 +109,42 @@ fn non_date_text_criteria_are_unchanged() {
     // A serial typed as text is a number criterion, not a date string.
     assert_num("=COUNTIF(D1:D5,\"45292\")", 1.0);
 }
+
+/// F1:F6 = the date, the same date as text three ways, a time as text, the number 1 as text.
+fn text_dates() -> Engine<TestWorkbook> {
+    let mut e = engine();
+    e.set_cell_value("Sheet1", 1, 6, num(45296.0)).unwrap();
+    for (i, s) in ["2024-01-05", "1/5/2024", "5-Jan-2024", "12:00", "1"]
+        .iter()
+        .enumerate()
+    {
+        e.set_cell_value("Sheet1", i as u32 + 2, 6, text(s))
+            .unwrap();
+    }
+    e
+}
+
+#[test]
+fn a_date_written_as_text_in_a_cell_matches_a_date_criterion() {
+    for (formula, want) in [
+        ("=COUNTIF(F1:F6,DATE(2024,1,5))", 4.0),
+        ("=COUNTIF(F1:F6,45296)", 4.0),
+        ("=COUNTIF(F1:F6,\"2024-01-05\")", 4.0),
+        ("=COUNTIFS(F1:F6,\"=1/5/2024\")", 4.0),
+        ("=COUNTIF(F1:F6,0.5)", 1.0),
+        // `<>` leaves out the cells holding the number, never text that reads as it.
+        ("=COUNTIF(F1:F6,\"<>2024-01-05\")", 5.0),
+        ("=COUNTIF(F1:F6,\"<>1\")", 6.0),
+        ("=COUNTIFS(F1:F6,\"<>45296\")", 5.0),
+    ] {
+        let mut e = text_dates();
+        e.set_cell_formula("Sheet1", 30, 30, parse(formula).unwrap())
+            .unwrap();
+        e.evaluate_all().unwrap();
+        match e.get_cell_value("Sheet1", 30, 30).unwrap() {
+            LiteralValue::Number(n) => assert_eq!(n, want, "{formula}"),
+            LiteralValue::Int(i) => assert_eq!(i as f64, want, "{formula}"),
+            other => panic!("{formula}: {other:?}"),
+        }
+    }
+}
