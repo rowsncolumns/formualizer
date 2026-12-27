@@ -177,9 +177,9 @@ fn multi_criteria_ne_with_blanks() {
 }
 
 #[test]
-fn whole_column_ne_does_not_explode() {
-    // Whole-column `A:A` reference: `<>Debt` must be bounded to the used region,
-    // NOT count the ~1M trailing empty cells. Uses bulk-ingest so the cached
+fn whole_column_ne_counts_the_blanks_below() {
+    // `<>Debt` over `A:A` counts every empty cell below the data, as it does over
+    // `A1:A1048576` and in Excel. Uses bulk-ingest so the cached
     // Arrow criteria-mask path (build_criteria_mask/compute_criteria_mask) runs.
     let mut cfg = arrow_eval_config();
     cfg.enable_parallel = false;
@@ -187,7 +187,7 @@ fn whole_column_ne_does_not_explode() {
     let mut engine = Engine::new(TestWorkbook::new(), cfg);
 
     // Populate 128 rows across two chunks: category col A, amount col B.
-    // Interior blanks in A at a few rows; last populated row sets the used region.
+    // Interior blanks in A at a few rows.
     let chunk_rows = 64usize;
     let total_rows = 128u32;
     {
@@ -206,16 +206,15 @@ fn whole_column_ne_does_not_explode() {
         ab.finish().unwrap();
     }
 
-    // i%4 == 0 => Debt (32 rows). Everything else is <>Debt: 128 - 32 = 96 rows
-    // (including the 32 interior blanks). It must NOT explode to ~1,048,544.
+    // i%4 == 0 => Debt (32 rows). Every other row of the column is <>Debt.
     let count = num(&mut engine, "=COUNTIFS(A:A, \"<>Debt\")");
     assert_eq!(
         count,
-        LiteralValue::Number(96.0),
-        "whole-column <>Debt must count only used-region rows (incl. interior blanks), not 1M blanks"
+        LiteralValue::Number(1_048_544.0),
+        "whole-column <>Debt counts the blanks below the data too"
     );
 
-    // And the interior blanks ARE included: compare against the same finite range.
+    // The interior blanks are included: compare against a finite range.
     let finite = num(&mut engine, "=COUNTIFS(A1:A128, \"<>Debt\")");
     assert_eq!(finite, LiteralValue::Number(96.0));
 }

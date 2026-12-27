@@ -82,6 +82,32 @@ fn is_bounded_range_arg(arg: &ArgumentHandle<'_, '_>) -> bool {
     }
 }
 
+/// The cells of an argument that are counted: every row of the sheet for `A:A`, as the blank ones
+/// count too. Not for a criterion that is a blank cell: to Excel that is a 0, which no blank is.
+fn counted_range<'b>(
+    arg: &ArgumentHandle<'_, 'b>,
+    ctx: &dyn FunctionContext<'b>,
+) -> Result<crate::engine::range_view::RangeView<'b>, ExcelError> {
+    if is_bounded_range_arg(arg) {
+        return arg.range_view();
+    }
+    let mut reference = arg.as_reference_or_eval()?;
+    if let formualizer_parse::parser::ReferenceType::Range {
+        start_row,
+        start_col,
+        end_row,
+        end_col,
+        ..
+    } = &mut reference
+    {
+        start_row.get_or_insert(1);
+        start_col.get_or_insert(1);
+        end_row.get_or_insert(1_048_576);
+        end_col.get_or_insert(16_384);
+    }
+    ctx.resolve_range_view(&reference, ctx.current_sheet())
+}
+
 /// A range parameter handed a non-reference (`=SUMIF(FOO,1)` with `FOO` undefined, `INDIRECT`
 /// of garbage) sees the error *value* that expression produced. Excel propagates it —
 /// `=SUMIF(FOO,1)` is `#NAME?` — rather than matching nothing and answering 0.
@@ -145,8 +171,13 @@ fn eval_if_family<'a, 'b>(
                 )),
             )));
         }
-        let pred = crate::args::parse_criteria_in(&args[1].value()?.into_literal(), ctx)?;
-        let crit_rv = args[0].range_view().ok();
+        let criterion = args[1].value()?.into_literal();
+        let pred = crate::args::parse_criteria_in(&criterion, ctx)?;
+        let crit_rv = if agg_type == AggregationType::Count && criterion != LiteralValue::Empty {
+            counted_range(&args[0], ctx).ok()
+        } else {
+            args[0].range_view().ok()
+        };
         let crit_val = if crit_rv.is_none() {
             Some(non_reference_range_arg(&args[0])?)
         } else {
@@ -182,8 +213,17 @@ fn eval_if_family<'a, 'b>(
                     )),
                 )));
             }
+            let mut criteria = Vec::with_capacity(args.len() / 2);
+            for i in (1..args.len()).step_by(2) {
+                criteria.push(args[i].value()?.into_literal());
+            }
+            let every_row = !criteria.contains(&LiteralValue::Empty);
             for i in (0..args.len()).step_by(2) {
-                let mut rv = args[i].range_view().ok();
+                let mut rv = if every_row {
+                    counted_range(&args[i], ctx).ok()
+                } else {
+                    args[i].range_view().ok()
+                };
                 let mut val: Option<LiteralValue> = None;
 
                 if let Some(ref view) = rv {
@@ -202,8 +242,7 @@ fn eval_if_family<'a, 'b>(
                     val = Some(non_reference_range_arg(&args[i])?);
                 }
 
-                let pred =
-                    crate::args::parse_criteria_in(&args[i + 1].value()?.into_literal(), ctx)?;
+                let pred = crate::args::parse_criteria_in(&criteria[i / 2], ctx)?;
                 crit_specs.push((rv, pred, val));
             }
         } else {
@@ -1614,11 +1653,11 @@ impl Function for CountBlankFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let mut cnt = 0i64;
         for a in args {
-            if let Ok(view) = a.range_view() {
+            if let Ok(view) = counted_range(a, ctx) {
                 let (rows, cols) = view.dims();
                 cnt += (rows - view.stored_rows()) as i64 * cols as i64;
                 let mut tag_it = view.type_tags_slices();

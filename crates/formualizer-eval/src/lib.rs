@@ -22,6 +22,7 @@ pub mod traits;
 
 pub mod builtins;
 pub mod reference;
+mod side_by_side;
 
 pub use reference::CellRef;
 pub use reference::Coord;
