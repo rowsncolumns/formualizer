@@ -115,6 +115,34 @@ fn if_over_array_spills_and_broadcasts_scalar_branches() {
 }
 
 #[test]
+fn array_if_takes_the_shape_of_all_its_arguments() {
+    // A column condition over a row of values is a grid: A1:A5 by the row {1,2,3}.
+    assert_eq!(n(&eval("=SUM(IF(A1:A5>25,{1,2,3},0))")), 18.0);
+    assert_eq!(n(&eval("=SUM(IF(A1:A5>25,{1,2,3}))")), 18.0);
+    assert_eq!(n(&eval("=COUNT(IF(A1:A5>25,{1,2,3},\"\"))")), 9.0);
+    assert_eq!(n(&eval("=SUM(IF(A1:A5>25,1,{100,200}))")), 606.0);
+    // A column test, a row test and a block of values: the two-way conditional sum.
+    assert_eq!(
+        n(&eval("=SUM(IF(A1:A3>15,IF({1,0}=1,{1,2;3,4;5,6},0),0))")),
+        8.0
+    );
+    let got = eval_grid("=IF(A1:A2>15,{1,2},0)", 2, 2);
+    let rows: Vec<Vec<f64>> = got.iter().map(|r| r.iter().map(n).collect()).collect();
+    assert_eq!(rows, vec![vec![0.0, 0.0], vec![1.0, 2.0]]);
+}
+
+#[test]
+fn array_if_leaves_what_a_shorter_argument_does_not_reach_as_na() {
+    let got = eval_col("=IF(A1:A2>15,{1;2;3},0)", 3);
+    assert_eq!(n(&got[0]), 0.0);
+    assert_eq!(n(&got[1]), 2.0);
+    match &got[2] {
+        LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Na),
+        other => panic!("expected #N/A, got {other:?}"),
+    }
+}
+
+#[test]
 fn scalar_if_keeps_short_circuit_semantics() {
     assert_eq!(n(&eval("=IF(A1>5,1,2)")), 1.0);
     assert_eq!(eval("=IF(A1>50,1)"), LiteralValue::Boolean(false));
