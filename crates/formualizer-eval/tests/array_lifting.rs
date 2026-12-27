@@ -143,6 +143,19 @@ fn array_if_leaves_what_a_shorter_argument_does_not_reach_as_na() {
 }
 
 #[test]
+fn text_comparisons_ignore_case_beyond_ascii() {
+    for formula in [
+        "=\"NAÏVE\"=\"naïve\"",
+        "=\"Ünit\"=\"üNIT\"",
+        "=\"ÉCLAIR\"<=\"éclair\"",
+        "=NOT(\"Σ\"<>\"σ\")",
+    ] {
+        assert_eq!(eval(formula), LiteralValue::Boolean(true), "{formula}");
+    }
+    assert_eq!(n(&eval("=SUM(IF({\"Éa\",\"éA\",\"ea\"}=\"éa\",1,0))")), 2.0);
+}
+
+#[test]
 fn scalar_if_keeps_short_circuit_semantics() {
     assert_eq!(n(&eval("=IF(A1>5,1,2)")), 1.0);
     assert_eq!(eval("=IF(A1>50,1)"), LiteralValue::Boolean(false));

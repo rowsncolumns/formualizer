@@ -65,9 +65,10 @@ impl Locale {
         Some(if negative { -n } else { n } / percent_divisor)
     }
 
-    /// Case folding for comparisons; invariant = ASCII lower.
+    /// Case folding for comparisons; invariant = Unicode lower, so `="ÜBER"="über"` is TRUE as in
+    /// Excel and agrees with what `COUNTIF` and the lookups match.
     pub fn fold_case_invariant(&self, s: &str) -> String {
-        s.to_ascii_lowercase()
+        s.to_lowercase()
     }
 }
 
