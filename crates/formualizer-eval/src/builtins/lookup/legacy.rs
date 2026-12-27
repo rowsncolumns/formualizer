@@ -181,8 +181,14 @@ impl Function for LookupFn {
             cols > rows
         };
         let found = if has_result_vector && rows != 1 && cols != 1 {
+            lookup.read(ctx, 0, 0, rows, cols);
             search(&Line::Values(&lookup.flat()), &lookup_value)?
         } else {
+            if across {
+                lookup.read(ctx, 0, 0, 1, cols);
+            } else {
+                lookup.read(ctx, 0, 0, rows, 1);
+            }
             lookup.search_first_line(across, &lookup_value, ctx)?
         };
         let Some(at) = found else {
@@ -194,15 +200,15 @@ impl Function for LookupFn {
         Ok(CalcValue::Scalar(if has_result_vector {
             let result = Cells::of(&args[2], ctx)?;
             match result.dims() {
-                (1, _) => result.get(0, at),
-                (_, 1) => result.get(at, 0),
+                (1, _) => result.take(ctx, 0, at),
+                (_, 1) => result.take(ctx, at, 0),
                 (_, 0) => LiteralValue::Empty,
-                (_, cols) => result.get(at / cols, at % cols),
+                (_, cols) => result.take(ctx, at / cols, at % cols),
             }
         } else if across {
-            lookup.get(rows - 1, at)
+            lookup.take(ctx, rows - 1, at)
         } else {
-            lookup.get(at, cols - 1)
+            lookup.take(ctx, at, cols - 1)
         }))
     }
 }
@@ -211,7 +217,8 @@ impl Function for LookupFn {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// The cells of a range, read where they lie, or an array's values.
+/// The cells of a range, read where they lie, or an array's values. A range does not count as
+/// read until `read` or `take` says which of its cells were.
 enum Cells<'b> {
     View(RangeView<'b>),
     Rows(Vec<Vec<LiteralValue>>),
@@ -220,7 +227,7 @@ enum Cells<'b> {
 impl<'b> Cells<'b> {
     fn of(arg: &ArgumentHandle<'_, 'b>, ctx: &dyn FunctionContext<'b>) -> Result<Self, ExcelError> {
         if let Ok(r) = arg.as_reference_or_eval() {
-            let view = ctx.resolve_range_view(&r, ctx.current_sheet())?;
+            let view = ctx.resolve_range_view_unread(&r, ctx.current_sheet())?;
             let (rows, cols) = view.dims();
             crate::array_size::check_array_size(rows, cols)?;
             return Ok(Self::View(view));
@@ -236,6 +243,31 @@ impl<'b> Cells<'b> {
             Self::View(view) => view.dims(),
             Self::Rows(rows) => (rows.len(), rows.first().map_or(0, Vec::len)),
         }
+    }
+
+    /// A block of the cells was read.
+    fn read(
+        &self,
+        ctx: &dyn FunctionContext<'b>,
+        row: usize,
+        col: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        if let Self::View(view) = self
+            && ctx.records_reads()
+        {
+            let (height, width) = view.dims();
+            if row < height && col < width {
+                ctx.record_read(&view.sub_view(row, col, rows, cols));
+            }
+        }
+    }
+
+    /// The value of a cell, which counts as read.
+    fn take(&self, ctx: &dyn FunctionContext<'b>, row: usize, col: usize) -> LiteralValue {
+        self.read(ctx, row, col, 1, 1);
+        self.get(row, col)
     }
 
     /// The value of a cell; a blank one past the last.

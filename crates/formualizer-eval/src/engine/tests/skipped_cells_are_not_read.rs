@@ -117,6 +117,8 @@ fn a_cell_that_is_read_is_still_circular() {
         "=VLOOKUP(\"a\",C1:D1,2,FALSE)",
         "=XLOOKUP(\"a\",C1:C1,D1:D1)",
         "=INDEX(D1:D1,1)",
+        "=LOOKUP(\"a\",C1:C1,D1:D1)",
+        "=LOOKUP(\"a\",C1:D1)",
     ] {
         let engine = evaluate(&[(1, 3, "a"), (5, 2, formula), (1, 4, "=B5+1")]);
         assert_eq!(num(&engine, 5, 2), 0.0, "{formula}");
@@ -137,6 +139,8 @@ fn whole_columns_read_the_same_cells() {
         "=MAXIFS(D:D,C:C,\"a\")",
         "=VLOOKUP(\"a\",C:D,2,FALSE)",
         "=XLOOKUP(\"a\",C:C,D:D)",
+        "=LOOKUP(\"a\",C:C,D:D)",
+        "=INDEX(D:D,MATCH(\"a\",C:C,0))",
     ] {
         // The row passed over reads the result: no circle.
         let engine = evaluate(&[
@@ -154,6 +158,51 @@ fn whole_columns_read_the_same_cells() {
         assert_eq!(num(&engine, 5, 2), 0.0, "{formula}");
         assert!(!engine.last_cycle_cells().is_empty(), "{formula}");
     }
+}
+
+/// Totals under a table that read their own column whole, and each other, as a report sheet does.
+/// `E2` and `G2` read rows and columns those totals sit in. Values are Excel's.
+#[test]
+fn totals_under_a_table_are_not_circular() {
+    let mut cells: Vec<(u32, u32, String)> = vec![
+        (1, 1, "id".into()),
+        (1, 2, "name".into()),
+        (1, 3, "value".into()),
+    ];
+    for i in 1..=8u32 {
+        cells.push((i + 1, 1, i.to_string()));
+        cells.push((i + 1, 2, format!("n{i}")));
+        cells.push((i + 1, 3, (i * 10).to_string()));
+    }
+    let totals: [(u32, u32, &str, f64); 9] = [
+        (11, 3, "=SUMIF(A:A,\">2\",C:C)", 330.0),
+        (12, 3, "=INDEX(C:C,MATCH(\"n2\",B:B,0))", 20.0),
+        (13, 3, "=XLOOKUP(\"n2\",B:B,C:C)", 20.0),
+        (14, 3, "=AVERAGEIF(B:B,\"n*\",C:C)", 45.0),
+        (15, 3, "=MAXIFS(C:C,B:B,\"n*\")", 80.0),
+        (16, 3, "=LOOKUP(\"n4\",B:B,C:C)", 40.0),
+        (17, 3, "=SUMIFS(C:C,B:B,\"n*\")", 360.0),
+        (2, 5, "=VLOOKUP(3,A:D,3,FALSE)", 30.0),
+        (2, 7, "=HLOOKUP(\"value\",1:3,2,FALSE)", 10.0),
+    ];
+    for &(row, col, formula, _) in &totals {
+        cells.push((row, col, formula.into()));
+    }
+    let cells: Vec<(u32, u32, &str)> = cells
+        .iter()
+        .map(|(row, col, input)| (*row, *col, input.as_str()))
+        .collect();
+    let engine = evaluate(&cells);
+    let got: Vec<(&str, f64)> = totals
+        .iter()
+        .map(|&(row, col, formula, _)| (formula, num(&engine, row, col)))
+        .collect();
+    let expected: Vec<(&str, f64)> = totals
+        .iter()
+        .map(|&(_, _, formula, result)| (formula, result))
+        .collect();
+    assert_eq!(got, expected);
+    assert!(engine.last_cycle_cells().is_empty());
 }
 
 /// Matched cells that only name the result in a branch they do not take are computed before

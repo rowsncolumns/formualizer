@@ -1940,6 +1940,15 @@ pub trait FunctionContext<'ctx> {
         false
     }
 
+    /// See [`EvaluationContext::resolve_range_view_unread`].
+    fn resolve_range_view_unread(
+        &self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+    ) -> Result<RangeView<'ctx>, ExcelError> {
+        self.resolve_range_view(reference, current_sheet)
+    }
+
     /// See [`EvaluationContext::record_read`].
     fn record_read(&self, _view: &RangeView<'_>) {}
 
@@ -2136,6 +2145,15 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
 
     fn records_reads(&self) -> bool {
         self.base.records_reads()
+    }
+
+    fn resolve_range_view_unread(
+        &self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+    ) -> Result<RangeView<'a>, ExcelError> {
+        self.base
+            .resolve_range_view_unread(reference, current_sheet)
     }
 
     fn record_read(&self, view: &RangeView<'_>) {
