@@ -25524,6 +25524,21 @@ where
                 }
             }
 
+            // The store grows once, to the array's last row and column. Left to the writes below,
+            // it grew a row at a time, and each growth copies the last chunk of every column.
+            if let Some(first) = targets.first()
+                && rows.first().is_some_and(|row| !row.is_empty())
+            {
+                let sheet_name = self.graph.sheet_name(first.sheet_id).to_string();
+                let last_row = targets.iter().map(|cell| cell.coord.row()).max();
+                let last_col = targets.iter().map(|cell| cell.coord.col()).max();
+                self.reserve_computed_overlay_extent(
+                    &sheet_name,
+                    last_row.unwrap_or(0) + 1,
+                    last_col.unwrap_or(0) + 1,
+                );
+            }
+
             for (idx, cell) in targets.iter().enumerate() {
                 if rows.is_empty() || rows[0].is_empty() {
                     break;
