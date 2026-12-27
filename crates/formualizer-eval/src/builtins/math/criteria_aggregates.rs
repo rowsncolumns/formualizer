@@ -133,6 +133,44 @@ fn criteria_positions(arg_count: usize, agg_type: AggregationType, multi: bool) 
     (first..arg_count).step_by(2).collect()
 }
 
+/// One criterion: the range it tests (or the single value standing for it), and the test.
+pub(crate) type Criterion<'v, 'b> = (
+    Option<&'v crate::engine::range_view::RangeView<'b>>,
+    &'v crate::args::CriteriaPredicate,
+    Option<&'v LiteralValue>,
+);
+
+/// Records the cells of `target` the criteria take a value from, for a `target` resolved
+/// unread. A cell that fails one is not read, so it may read the result without a circle.
+pub(crate) fn record_matched<'b>(
+    ctx: &dyn FunctionContext<'b>,
+    target: &crate::engine::range_view::RangeView<'b>,
+    criteria: &[Criterion<'_, 'b>],
+) {
+    // Every row of the range: a formula still to be computed stores nothing yet, and it is the
+    // cell that must count as read.
+    let (rows, cols) = target.dims();
+    for col in 0..cols {
+        // Neighbouring cells are recorded together.
+        let mut first = None;
+        for row in 0..=rows {
+            let holds = row < rows
+                && criteria.iter().all(|(view, pred, value)| match view {
+                    Some(view) => criteria_match(pred, &view.get_cell(row, col)),
+                    None => criteria_match(pred, value.unwrap_or(&LiteralValue::Empty)),
+                });
+            match first {
+                None if holds => first = Some(row),
+                Some(start) if !holds => {
+                    ctx.record_read(&target.sub_view(start, col, row - start, 1));
+                    first = None;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// How many rows below the driver's stored ones are read at once.
 const ROWS_AT_ONCE: usize = 32 * 1024;
 
@@ -187,7 +225,7 @@ fn eval_if_family<'a, 'b>(
 
         if agg_type != AggregationType::Count {
             if args.len() == 3 {
-                if let Ok(v) = args[2].range_view() {
+                if let Ok(v) = args[2].range_view_unread() {
                     let crit_dims = crit_specs[0].0.as_ref().map(|v| v.dims()).unwrap_or((1, 1));
                     sum_view = Some(v.expand_to(crit_dims.0, crit_dims.1));
                 } else {
@@ -254,7 +292,7 @@ fn eval_if_family<'a, 'b>(
                     )),
                 )));
             }
-            if let Ok(v) = args[0].range_view() {
+            if let Ok(v) = args[0].range_view_unread() {
                 if is_bounded_range_arg(&args[0]) {
                     bounded_shapes.push(v.dims());
                 }
@@ -299,6 +337,19 @@ fn eval_if_family<'a, 'b>(
                 a.0, a.1, b.0, b.1
             )),
         )));
+    }
+
+    if ctx.records_reads()
+        && let Some(sum) = &sum_view
+    {
+        record_matched(
+            ctx,
+            sum,
+            &crit_specs
+                .iter()
+                .map(|(view, pred, value)| (view.as_ref(), pred, value.as_ref()))
+                .collect::<Vec<_>>(),
+        );
     }
 
     // Determine union dimensions

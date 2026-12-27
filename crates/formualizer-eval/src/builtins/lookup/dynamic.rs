@@ -314,7 +314,7 @@ impl Function for XLookupFn {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
-        let ret_view = match args[2].range_view() {
+        let ret_view = match args[2].range_view_unread() {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -482,6 +482,15 @@ impl Function for XLookupFn {
             let (ret_rows, ret_cols) = ret_view.dims();
             if ret_rows == 0 || ret_cols == 0 {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Empty));
+            }
+
+            // Only the matched row or column of the return array is read.
+            if _ctx.records_reads() {
+                _ctx.record_read(&if vertical {
+                    ret_view.sub_view(idx, 0, 1, ret_cols)
+                } else {
+                    ret_view.sub_view(0, idx, ret_rows, 1)
+                });
             }
 
             if vertical {

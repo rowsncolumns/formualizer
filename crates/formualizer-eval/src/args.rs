@@ -393,6 +393,13 @@ pub fn validate_and_prepare<'a, 'b>(
             continue;
         }
 
+        // While reads are recorded, a range that nothing here can reject is left for the function:
+        // reading it now would count the cells the function passes over.
+        if matches!(spec.coercion, CoercionPolicy::None) && arg.awaits_its_reader() {
+            items.push(PreparedArg::Value(Cow::Owned(LiteralValue::Empty)));
+            continue;
+        }
+
         // By-ref argument: prefer a reference (AST literal or function-returned). Range/array
         // shaped by-ref slots (`FILTER`'s include, `SORT`/`UNIQUE`'s array, …) also accept a
         // computed array such as `B1:B4>0` or a nested `FILTER(...)` — those fall through to the

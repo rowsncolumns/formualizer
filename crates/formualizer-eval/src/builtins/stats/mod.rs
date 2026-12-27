@@ -2105,6 +2105,7 @@ pub struct DevsqFn;
 
 /* ─────────────────────────── MAXIFS / MINIFS ──────────────────────────── */
 
+use super::math::criteria_aggregates::record_matched;
 use super::utils::{ARG_ANY_ONE, criteria_match};
 
 /// Returns the maximum numeric value in a range that meets all criteria.
@@ -2311,7 +2312,7 @@ fn eval_maxminifs<'a, 'b>(
     }
 
     // Get target range
-    let target_view = match args[0].range_view() {
+    let target_view = match args[0].range_view_unread() {
         Ok(v) => v,
         Err(_) => {
             // Single value case - if criteria match, return that value
@@ -2366,6 +2367,15 @@ fn eval_maxminifs<'a, 'b>(
         let pred = crate::args::parse_criteria_in(&args[i + 1].value()?.into_literal(), ctx)?;
         criteria_ranges.push(crit_view);
         predicates.push(pred);
+    }
+
+    if ctx.records_reads() {
+        let criteria: Vec<_> = criteria_ranges
+            .iter()
+            .zip(&predicates)
+            .map(|(view, pred)| (view.as_ref(), pred, None))
+            .collect();
+        record_matched(ctx, &target_view, &criteria);
     }
 
     // Iterate through all cells and find max/min where all criteria match

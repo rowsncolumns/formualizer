@@ -173,13 +173,25 @@ impl LiveEdgeCollector {
     }
 
     /// Record a rectangle read (0-based, inclusive corners). Intersection is
-    /// O(|SCC|): each member is tested against the rect once; the rect is
-    /// never enumerated per cell.
+    /// O(min(|SCC|, cells of the rect)): the members are tested against the
+    /// rect, or a smaller rect's cells are looked up among the members.
     pub fn record_rect(&self, sheet_id: SheetId, sr: u32, sc: u32, er: u32, ec: u32) {
         let mut st = self.state.lock().unwrap();
         let Some(from) = st.current else {
             return;
         };
+        let cells = (u64::from(er.saturating_sub(sr)) + 1) * (u64::from(ec.saturating_sub(sc)) + 1);
+        if cells < self.members.len() as u64 {
+            // A function that takes scattered cells records many small rects.
+            for row in sr..=er {
+                for col in sc..=ec {
+                    if let Some(&to) = self.index.get(&(sheet_id, row, col)) {
+                        st.edges.insert((from, to));
+                    }
+                }
+            }
+            return;
+        }
         for (i, m) in self.members.iter().enumerate() {
             if m.sheet_id == sheet_id && m.row >= sr && m.row <= er && m.col >= sc && m.col <= ec {
                 st.edges.insert((from, i as u32));
@@ -420,6 +432,25 @@ impl<'a, R: EvaluationContext> FunctionProvider for RecordingContext<'a, R> {
 
 impl<'a, R: EvaluationContext> EvaluationContext for RecordingContext<'a, R> {
     /* ── intercept-and-record ── */
+
+    fn records_reads(&self) -> bool {
+        true
+    }
+
+    fn resolve_range_view_unread<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+    ) -> Result<RangeView<'c>, ExcelError> {
+        if let ReferenceType::NamedRange(name) = reference {
+            self.record_name(name);
+        }
+        self.engine.resolve_range_view(reference, current_sheet)
+    }
+
+    fn record_read(&self, view: &RangeView<'_>) {
+        self.record_view(view);
+    }
 
     fn resolve_range_view<'c>(
         &'c self,

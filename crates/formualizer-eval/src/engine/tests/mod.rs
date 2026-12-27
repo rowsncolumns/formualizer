@@ -189,6 +189,7 @@ mod scc_iterate;
 mod scc_runtime_cycles;
 mod scc_runtime_property;
 mod scc_zero_policy;
+mod skipped_cells_are_not_read;
 mod seed_formula_values;
 mod short_circuit_dispatch;
 mod stale_formula_cells;
