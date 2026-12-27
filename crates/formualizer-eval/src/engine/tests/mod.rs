@@ -27,6 +27,7 @@ mod load_fast_mappings;
 mod mark_dirty_multi_source;
 mod mixed_target_coordinator;
 mod parallel;
+mod random_draws;
 mod range_dependencies;
 mod range_property_tests;
 mod recalc_plan;

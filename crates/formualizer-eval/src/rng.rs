@@ -1,6 +1,29 @@
 //! Deterministic RNG helpers for functions
 use rand::{SeedableRng, rngs::SmallRng};
 
+thread_local! {
+    /// How many numbers the evaluation on this thread has drawn. A formula is evaluated on one
+    /// thread from start to end.
+    static DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A cell's formula begins: its draws count from the first. Every evaluation starts here, also one
+/// that follows another of the same cell, so both draw the same numbers.
+pub(crate) fn begin_evaluation() {
+    DRAWN.with(|drawn| drawn.set(0));
+}
+
+/// The salt of the next draw, so that `=RAND()-RAND()` draws twice. The first draw of an
+/// evaluation has the function's own salt.
+pub(crate) fn next_draw_salt(fn_salt: u64) -> u64 {
+    let drawn = DRAWN.with(|drawn| {
+        let before = drawn.get();
+        drawn.set(before.wrapping_add(1));
+        before
+    });
+    fn_salt ^ drawn.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// Stable 64-bit FNV-1a hash (deterministic across platforms)
 #[inline]
 pub fn fnv1a64(data: &[u8]) -> u64 {

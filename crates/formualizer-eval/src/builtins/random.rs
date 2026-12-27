@@ -1,6 +1,7 @@
 //! Volatile functions like RAND, RANDBETWEEN.
 use crate::args::ArgSchema;
 use crate::function::Function;
+use crate::rng::next_draw_salt;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
@@ -71,7 +72,7 @@ impl Function for RandFn {
         _args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let mut rng = ctx.rng_for_current(self.function_salt());
+        let mut rng = ctx.rng_for_current(next_draw_salt(self.function_salt()));
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             rng.gen_range(0.0..1.0),
         )))
@@ -238,7 +239,7 @@ impl Function for RandBetweenFn {
             return Err(ExcelError::new(formualizer_common::ExcelErrorKind::Num)
                 .with_message("RANDBETWEEN: hi < lo".to_string()));
         }
-        let mut rng = ctx.rng_for_current(self.function_salt());
+        let mut rng = ctx.rng_for_current(next_draw_salt(self.function_salt()));
         let n = if (hi - lo) as u64 == u64::MAX {
             lo
         } else {
