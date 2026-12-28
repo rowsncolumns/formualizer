@@ -171,6 +171,17 @@ pub trait Function: Send + Sync + 'static {
         None
     }
 
+    /// The reference this call names as one end of a range (`A1:CHOOSE(2,B1,B2)`). A function
+    /// whose value elsewhere is read as a value, and is a reference only here, overrides this
+    /// and not [`Self::eval_reference`], so no other caller evaluates its arguments twice.
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn crate::traits::FunctionContext<'b>,
+    ) -> Option<Result<formualizer_parse::parser::ReferenceType, ExcelError>> {
+        self.eval_reference(args, ctx)
+    }
+
     /// Dispatch to the unified evaluation path with automatic argument validation.
     fn dispatch<'a, 'b, 'c>(
         &self,

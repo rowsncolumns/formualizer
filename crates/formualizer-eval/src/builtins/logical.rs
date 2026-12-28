@@ -478,6 +478,26 @@ impl Function for IfFn {
         &ONE[..]
     }
 
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<formualizer_parse::parser::ReferenceType, ExcelError>> {
+        let condition = match args.first()?.value() {
+            Ok(value) => value.into_literal(),
+            Err(e) => return Some(Err(e)),
+        };
+        if matches!(condition, LiteralValue::Array(_)) {
+            return None;
+        }
+        match if_truthy(&condition, args[0].as_reference().is_ok()) {
+            Ok(true) => args.get(1),
+            Ok(false) => args.get(2),
+            Err(e) => return Some(Err(e)),
+        }
+        .map(ArgumentHandle::as_range_end)
+    }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],

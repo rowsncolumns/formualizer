@@ -82,6 +82,10 @@ pub(crate) struct InterpreterParameterBindings<'a> {
     pub(crate) literal_values: &'a [LiteralValue],
 }
 
+fn no_reference_error() -> ExcelError {
+    ExcelError::new(ExcelErrorKind::Ref).with_message("Function does not return a reference")
+}
+
 /// A union `(A1:A2,B1:B2)` has no single rectangle; by-reference consumers fall back to the value
 /// path, which stacks the areas (see `Interpreter::union_calc_values`).
 fn multi_area_reference_error() -> ExcelError {
@@ -394,6 +398,59 @@ impl<'a> Interpreter<'a> {
         )?])
     }
 
+    /// One end of a range (`left:right`) as a reference: a call answers through
+    /// `Function::eval_range_end`.
+    pub(crate) fn range_end_of_ast(&self, node: &ASTNode) -> Result<ReferenceType, ExcelError> {
+        let ASTNodeType::Function { name, args } = &node.node_type else {
+            return self.evaluate_ast_as_reference(node);
+        };
+        let Some(fun) = self.context.get_function("", name) else {
+            return self.evaluate_ast_as_reference(node);
+        };
+        let handles: Vec<ArgumentHandle> =
+            args.iter().map(|n| ArgumentHandle::new(n, self)).collect();
+        let fctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
+        fun.eval_range_end(&handles, &fctx)
+            .unwrap_or_else(|| Err(no_reference_error()))
+    }
+
+    /// Arena twin of [`Self::range_end_of_ast`].
+    pub(crate) fn range_end_of_arena_ast(
+        &self,
+        node_id: AstNodeId,
+        data_store: &DataStore,
+        sheet_registry: &SheetRegistry,
+    ) -> Result<ReferenceType, ExcelError> {
+        let as_reference =
+            || self.evaluate_arena_ast_as_reference(node_id, data_store, sheet_registry);
+        let Some(AstNodeData::Function { name_id, .. }) = data_store.get_node(node_id) else {
+            return as_reference();
+        };
+        let name = data_store.resolve_ast_string(*name_id);
+        let (Some(fun), Some(args)) = (
+            self.context.get_function("", name),
+            data_store.get_args(node_id),
+        ) else {
+            return as_reference();
+        };
+        let handles: Vec<ArgumentHandle> = args
+            .iter()
+            .copied()
+            .map(|arg_id| ArgumentHandle::new_arena(arg_id, self, data_store, sheet_registry))
+            .collect();
+        let fctx = DefaultFunctionContext::new_with_sheet(
+            self.context,
+            self.current_cell,
+            self.current_sheet,
+        );
+        fun.eval_range_end(&handles, &fctx)
+            .unwrap_or_else(|| Err(no_reference_error()))
+    }
+
     /// Evaluate an AST node in a reference context and return a ReferenceType.
     /// This is used for range combinators (e.g., ":"), by-ref argument flows,
     /// and spill planning. Functions that can return references must set
@@ -425,8 +482,8 @@ impl<'a> Interpreter<'a> {
                 }
             }
             ASTNodeType::BinaryOp { op, left, right } if op == ":" => {
-                let lref = self.evaluate_ast_as_reference(left)?;
-                let rref = self.evaluate_ast_as_reference(right)?;
+                let lref = self.range_end_of_ast(left)?;
+                let rref = self.range_end_of_ast(right)?;
                 self.range_reference_operands(&lref, &rref)
             }
             ASTNodeType::BinaryOp { op, left, right } if op == " " => {
@@ -511,13 +568,19 @@ impl<'a> Interpreter<'a> {
                     return Err(ExcelError::new(ExcelErrorKind::Ref)
                         .with_message("Expression cannot be used as a reference"));
                 }
-                let lref =
-                    self.evaluate_arena_ast_as_reference(*left_id, data_store, sheet_registry)?;
-                let rref =
-                    self.evaluate_arena_ast_as_reference(*right_id, data_store, sheet_registry)?;
                 if op == ":" {
+                    let lref = self.range_end_of_arena_ast(*left_id, data_store, sheet_registry)?;
+                    let rref =
+                        self.range_end_of_arena_ast(*right_id, data_store, sheet_registry)?;
                     self.range_reference_operands(&lref, &rref)
                 } else {
+                    let lref =
+                        self.evaluate_arena_ast_as_reference(*left_id, data_store, sheet_registry)?;
+                    let rref = self.evaluate_arena_ast_as_reference(
+                        *right_id,
+                        data_store,
+                        sheet_registry,
+                    )?;
                     self.intersect_reference_operands(&lref, &rref)
                 }
             }
@@ -979,13 +1042,9 @@ impl<'a> Interpreter<'a> {
             } => {
                 let op = data_store.resolve_ast_string(*op_id);
                 if op == ":" {
-                    let lref =
-                        self.evaluate_arena_ast_as_reference(*left_id, data_store, sheet_registry)?;
-                    let rref = self.evaluate_arena_ast_as_reference(
-                        *right_id,
-                        data_store,
-                        sheet_registry,
-                    )?;
+                    let lref = self.range_end_of_arena_ast(*left_id, data_store, sheet_registry)?;
+                    let rref =
+                        self.range_end_of_arena_ast(*right_id, data_store, sheet_registry)?;
                     return match self.range_reference_operands(&lref, &rref) {
                         Ok(_r) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                             ExcelError::new(ExcelErrorKind::Ref).with_message(
@@ -1667,8 +1726,8 @@ impl<'a> Interpreter<'a> {
         match op {
             ":" => {
                 // Compute a combined reference; in value context return #REF! for now.
-                let lref = self.evaluate_ast_as_reference(left)?;
-                let rref = self.evaluate_ast_as_reference(right)?;
+                let lref = self.range_end_of_ast(left)?;
+                let rref = self.range_end_of_ast(right)?;
                 match self.range_reference_operands(&lref, &rref) {
                     Ok(_r) => Err(ExcelError::new(ExcelErrorKind::Ref).with_message(
                         "Reference produced by ':' cannot be used directly as a value",

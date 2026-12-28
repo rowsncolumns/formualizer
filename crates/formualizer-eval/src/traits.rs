@@ -1047,6 +1047,21 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// This argument as one end of a range, for a function that hands its own argument on as
+    /// one (`A1:IF(x,B1,B2)`).
+    pub(crate) fn as_range_end(&self) -> Result<ReferenceType, ExcelError> {
+        match &self.expr {
+            ArgumentExpr::Ast(node) => self.interp.range_end_of_ast(node),
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => self
+                .interp
+                .range_end_of_arena_ast(*id, data_store, sheet_registry),
+        }
+    }
+
     /// Returns a `ReferenceType` if this argument is a reference or a function that
     /// can yield a reference via `eval_reference`. Materializes no values.
     pub fn as_reference_or_eval(&self) -> Result<ReferenceType, ExcelError> {
