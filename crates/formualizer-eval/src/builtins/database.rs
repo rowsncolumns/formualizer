@@ -170,10 +170,46 @@ fn row_matches_criteria(
     false
 }
 
+/// Records what a D-function takes from the records of its database: the columns its criteria
+/// test, and the field of each record that matches. A total kept under the field's column does not
+/// read itself. The header row is recorded by the caller, before the field is looked up in it.
+fn record_matching_records<'b>(
+    ctx: &dyn FunctionContext<'b>,
+    db_view: &crate::engine::range_view::RangeView<'b>,
+    criteria_rows: &[Vec<(usize, CriteriaPredicate)>],
+    field_idx: usize,
+) {
+    if !ctx.records_reads() {
+        return;
+    }
+    let (rows, _) = db_view.dims();
+    let tested: std::collections::BTreeSet<usize> = criteria_rows
+        .iter()
+        .flatten()
+        .map(|(col, _)| *col)
+        .collect();
+    for col in tested {
+        ctx.record_read(&db_view.sub_view(0, col, rows, 1));
+    }
+    // Neighbouring records are recorded together.
+    let mut first = None;
+    for row in 1..=rows {
+        let holds = row < rows && row_matches_criteria(db_view, row, criteria_rows);
+        match first {
+            None if holds => first = Some(row),
+            Some(start) if !holds => {
+                ctx.record_read(&db_view.sub_view(start, field_idx, row - start, 1));
+                first = None;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Core evaluation function for all D-functions.
 fn eval_d_function<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
     agg_type: DAggregate,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if args.len() != 3 {
@@ -186,7 +222,7 @@ fn eval_d_function<'a, 'b>(
     }
 
     // Get database range
-    let db_view = match args[0].range_view() {
+    let db_view = match args[0].range_view_unread() {
         Ok(v) => v,
         Err(_) => {
             // Try to get as array literal
@@ -213,6 +249,7 @@ fn eval_d_function<'a, 'b>(
     }
 
     // Get database headers (first row)
+    ctx.record_read(&db_view.sub_view(0, 0, 1, db_cols));
     let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
 
     // Get field argument and resolve to column index
@@ -239,6 +276,7 @@ fn eval_d_function<'a, 'b>(
 
     // Parse criteria
     let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
+    record_matching_records(ctx, &db_view, &criteria_rows, field_idx);
 
     // Collect matching values from the field column
     let mut values: Vec<f64> = Vec::new();
@@ -337,7 +375,7 @@ enum DStatOp {
 /// Core evaluation function for database statistical functions (DVAR, DVARP, DSTDEV, DSTDEVP).
 fn eval_d_stat_function<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
     stat_op: DStatOp,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if args.len() != 3 {
@@ -350,7 +388,7 @@ fn eval_d_stat_function<'a, 'b>(
     }
 
     // Get database range
-    let db_view = match args[0].range_view() {
+    let db_view = match args[0].range_view_unread() {
         Ok(v) => v,
         Err(_) => {
             let val = args[0].value()?.into_literal();
@@ -376,6 +414,7 @@ fn eval_d_stat_function<'a, 'b>(
     }
 
     // Get database headers (first row)
+    ctx.record_read(&db_view.sub_view(0, 0, 1, db_cols));
     let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
 
     // Get field argument and resolve to column index
@@ -402,6 +441,7 @@ fn eval_d_stat_function<'a, 'b>(
 
     // Parse criteria
     let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
+    record_matching_records(ctx, &db_view, &criteria_rows, field_idx);
 
     // Collect matching numeric values from the field column
     let mut values: Vec<f64> = Vec::new();
@@ -469,7 +509,7 @@ fn eval_d_stat_function<'a, 'b>(
 /// Core evaluation function for DGET - returns single value matching criteria.
 fn eval_dget<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if args.len() != 3 {
         return Ok(CalcValue::Scalar(LiteralValue::Error(
@@ -479,7 +519,7 @@ fn eval_dget<'a, 'b>(
     }
 
     // Get database range
-    let db_view = match args[0].range_view() {
+    let db_view = match args[0].range_view_unread() {
         Ok(v) => v,
         Err(_) => {
             let val = args[0].value()?.into_literal();
@@ -505,6 +545,7 @@ fn eval_dget<'a, 'b>(
     }
 
     // Get database headers (first row)
+    ctx.record_read(&db_view.sub_view(0, 0, 1, db_cols));
     let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
 
     // Get field argument and resolve to column index
@@ -531,6 +572,7 @@ fn eval_dget<'a, 'b>(
 
     // Parse criteria
     let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
+    record_matching_records(ctx, &db_view, &criteria_rows, field_idx);
 
     // Find matching values
     let mut matching_values: Vec<LiteralValue> = Vec::new();
@@ -561,7 +603,7 @@ fn eval_dget<'a, 'b>(
 /// Core evaluation function for DCOUNTA - counts non-blank cells matching criteria.
 fn eval_dcounta<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
-    _ctx: &dyn FunctionContext<'b>,
+    ctx: &dyn FunctionContext<'b>,
 ) -> Result<CalcValue<'b>, ExcelError> {
     if args.len() != 3 {
         return Ok(CalcValue::Scalar(LiteralValue::Error(
@@ -571,7 +613,7 @@ fn eval_dcounta<'a, 'b>(
     }
 
     // Get database range
-    let db_view = match args[0].range_view() {
+    let db_view = match args[0].range_view_unread() {
         Ok(v) => v,
         Err(_) => {
             let val = args[0].value()?.into_literal();
@@ -597,6 +639,7 @@ fn eval_dcounta<'a, 'b>(
     }
 
     // Get database headers (first row)
+    ctx.record_read(&db_view.sub_view(0, 0, 1, db_cols));
     let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
 
     // Get field argument and resolve to column index
@@ -623,6 +666,7 @@ fn eval_dcounta<'a, 'b>(
 
     // Parse criteria
     let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
+    record_matching_records(ctx, &db_view, &criteria_rows, field_idx);
 
     // Count non-blank cells in matching rows
     let mut count = 0;

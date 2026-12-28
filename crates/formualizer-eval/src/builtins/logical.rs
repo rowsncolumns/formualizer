@@ -616,36 +616,72 @@ impl<'b> Branch<'b> {
     }
 }
 
-/// `IF` over an array condition: element `(i, j)` takes the matching element of the
-/// chosen branch (scalar branches broadcast, vector branches stretch along their unit
-/// dimension, cells a shorter branch does not reach are `#N/A`). An omitted false branch
-/// contributes `FALSE`, so `SUM(IF(rng>25,rng))` ignores the untaken cells.
+/// `IF` over an array condition. The result has the most rows and the most columns of the
+/// three arguments, so a column condition against a row of values makes a grid, as in Excel.
+/// Element `(i, j)` takes the matching element of the chosen branch: scalars broadcast,
+/// vectors stretch along their unit dimension, and cells a shorter argument does not reach
+/// are `#N/A`. An omitted false branch contributes `FALSE`, so `SUM(IF(rng>25,rng))`
+/// ignores the untaken cells.
 fn if_elementwise<'a, 'b, 'c>(
     conds: Vec<Vec<LiteralValue>>,
     args: &'c [ArgumentHandle<'a, 'b>],
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-    let shape = (conds.len(), conds.first().map(|r| r.len()).unwrap_or(0));
+    let cond_shape = (conds.len(), conds.first().map(|r| r.len()).unwrap_or(0));
     let when_true = args.get(1).map(Branch::of).transpose()?;
     let when_false = args.get(2).map(Branch::of).transpose()?;
+    let dims = |branch: &Option<Branch<'b>>| branch.as_ref().map_or((1, 1), Branch::dims);
+    let (true_shape, false_shape) = (dims(&when_true), dims(&when_false));
+    // A condition without values makes an array without values, whatever the branches hold.
+    let shape = if cond_shape.0 == 0 || cond_shape.1 == 0 {
+        cond_shape
+    } else {
+        (
+            cond_shape.0.max(true_shape.0).max(false_shape.0),
+            cond_shape.1.max(true_shape.1).max(false_shape.1),
+        )
+    };
     let held = |branch: &Option<Branch<'b>>| branch.as_ref().map_or((0, 0), Branch::held);
-    crate::array_size::check_held(&[held(&when_true), held(&when_false)], shape)?;
+    // A condition of the result's own shape is given up row by row as the result is made.
+    let cond_held = if cond_shape == shape {
+        (0, 0)
+    } else {
+        cond_shape
+    };
+    crate::array_size::check_held(&[cond_held, held(&when_true), held(&when_false)], shape)?;
     // The caller has seen to it that there are two arguments or three.
     let pick = |branch: &Option<Branch<'b>>, i: usize, j: usize| match branch {
         Some(branch) => branch.at(i, j),
         None => LiteralValue::Boolean(false),
     };
-    let mut out = Vec::with_capacity(shape.0);
-    // A row of the condition is gone once its row of the result is there.
-    for (i, row) in conds.into_iter().enumerate() {
-        let mut out_row = Vec::with_capacity(shape.1);
-        for (j, cond) in row.iter().enumerate() {
-            out_row.push(match if_truthy(cond, true) {
-                Err(e) => LiteralValue::Error(e),
-                Ok(true) => pick(&when_true, i, j),
-                Ok(false) => pick(&when_false, i, j),
-            });
+    let choose = |cond: &LiteralValue, i: usize, j: usize| match if_truthy(cond, true) {
+        Err(e) => LiteralValue::Error(e),
+        Ok(true) => pick(&when_true, i, j),
+        Ok(false) => pick(&when_false, i, j),
+    };
+    let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(shape.0);
+    if cond_shape == shape {
+        for (i, row) in conds.into_iter().enumerate() {
+            out.push(
+                row.iter()
+                    .enumerate()
+                    .map(|(j, cond)| choose(cond, i, j))
+                    .collect(),
+            );
         }
-        out.push(out_row);
+    } else {
+        for i in 0..shape.0 {
+            let row = conds.get(if cond_shape.0 == 1 { 0 } else { i });
+            out.push(
+                (0..shape.1)
+                    .map(
+                        |j| match row.and_then(|r| r.get(if cond_shape.1 == 1 { 0 } else { j })) {
+                            Some(cond) => choose(cond, i, j),
+                            None => LiteralValue::Error(ExcelError::new(ExcelErrorKind::Na)),
+                        },
+                    )
+                    .collect(),
+            );
+        }
     }
     Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(out)))
 }

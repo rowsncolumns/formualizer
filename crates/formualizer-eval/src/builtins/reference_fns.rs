@@ -142,7 +142,8 @@ fn resolve_reference_bounds<'b>(
             {
                 return Ok((sheet.clone(), *sr, *sc, *er, *ec));
             }
-            let rv = ctx.resolve_range_view(base, ctx.current_sheet())?;
+            // Only how far the range reaches is taken from it here.
+            let rv = ctx.resolve_range_view_unread(base, ctx.current_sheet())?;
             if rv.is_empty() {
                 return Err(ExcelError::new(ExcelErrorKind::Ref));
             }

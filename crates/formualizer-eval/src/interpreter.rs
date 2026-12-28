@@ -129,6 +129,7 @@ impl<'a> Interpreter<'a> {
         current_sheet: &'a str,
         cell: crate::CellRef,
     ) -> Self {
+        crate::rng::begin_evaluation();
         Self {
             context,
             current_sheet,
@@ -151,6 +152,7 @@ impl<'a> Interpreter<'a> {
     }
 
     pub(crate) fn with_current_cell(&self, cell: crate::CellRef) -> Self {
+        crate::rng::begin_evaluation();
         Self {
             context: self.context,
             current_sheet: self.current_sheet,

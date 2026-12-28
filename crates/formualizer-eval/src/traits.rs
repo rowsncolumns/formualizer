@@ -593,6 +593,36 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// Whether this is a plain reference while reads are being recorded: nothing should read it
+    /// before the function that takes what it needs from it.
+    pub(crate) fn awaits_its_reader(&self) -> bool {
+        self.interp.context.records_reads()
+            && match &self.expr {
+                ArgumentExpr::Ast(node) => matches!(node.node_type, ASTNodeType::Reference { .. }),
+                ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                    data_store.get_node(*id),
+                    Some(crate::engine::arena::AstNodeData::Reference { .. })
+                ),
+            }
+    }
+
+    /// [`Self::range_view`] for a range only some of whose cells the function reads: while reads
+    /// are recorded, a plain reference is resolved without counting as read, and the function
+    /// reports what it takes with `record_read`. Anything else is read as a whole.
+    pub fn range_view_unread(&self) -> Result<RangeView<'b>, ExcelError> {
+        if !self.awaits_its_reader() || self.local_binding_value().is_some() {
+            return self.range_view();
+        }
+        let reference = self.reference_for_eval()?;
+        if let Some(view) = self.local_range_view(&reference)? {
+            return Ok(view);
+        }
+        self.interp
+            .context
+            .resolve_range_view_unread(&reference, self.interp.current_sheet())
+            .map(|v| v.with_cancel_token(self.interp.context.cancellation_token()))
+    }
+
     /// Resolve as a RangeView (Phase 2 API). Only supports reference arguments.
     pub fn range_view(&self) -> Result<RangeView<'b>, ExcelError> {
         // A `LET`/`LAMBDA` local bound to an array or range (`LET(a,F1:F3,SUM(a))`) is a
@@ -1527,6 +1557,25 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         Err(ExcelError::new(ExcelErrorKind::NImpl))
     }
 
+    /// Whether reads are being recorded, to tell a circular reference that calculation walks
+    /// from one only on paper. A function that passes over cells then resolves their range with
+    /// `resolve_range_view_unread` and hands `record_read` the ones it takes a value from.
+    fn records_reads(&self) -> bool {
+        false
+    }
+
+    /// `resolve_range_view` for a range only some of whose cells are read.
+    fn resolve_range_view_unread<'c>(
+        &'c self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+    ) -> Result<RangeView<'c>, ExcelError> {
+        self.resolve_range_view(reference, current_sheet)
+    }
+
+    /// The cells of `view` were read.
+    fn record_read(&self, _view: &RangeView<'_>) {}
+
     /// Geometry of a defined workbook table, if this context tracks tables.
     /// Enables the interpreter to lower structured references that need row
     /// context or combination handling (`Table[[#This Row],[Col]]`,
@@ -1886,6 +1935,23 @@ pub trait FunctionContext<'ctx> {
         _current_sheet: &str,
     ) -> Result<RangeView<'ctx>, ExcelError>;
 
+    /// See [`EvaluationContext::records_reads`].
+    fn records_reads(&self) -> bool {
+        false
+    }
+
+    /// See [`EvaluationContext::resolve_range_view_unread`].
+    fn resolve_range_view_unread(
+        &self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+    ) -> Result<RangeView<'ctx>, ExcelError> {
+        self.resolve_range_view(reference, current_sheet)
+    }
+
+    /// See [`EvaluationContext::record_read`].
+    fn record_read(&self, _view: &RangeView<'_>) {}
+
     // Flats removed
 
     /// Deterministic RNG seeded for the current evaluation site and function salt.
@@ -2075,6 +2141,23 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
         current_sheet: &str,
     ) -> Result<RangeView<'a>, ExcelError> {
         self.base.resolve_range_view(reference, current_sheet)
+    }
+
+    fn records_reads(&self) -> bool {
+        self.base.records_reads()
+    }
+
+    fn resolve_range_view_unread(
+        &self,
+        reference: &ReferenceType,
+        current_sheet: &str,
+    ) -> Result<RangeView<'a>, ExcelError> {
+        self.base
+            .resolve_range_view_unread(reference, current_sheet)
+    }
+
+    fn record_read(&self, view: &RangeView<'_>) {
+        self.base.record_read(view)
     }
 
     // Flats removed

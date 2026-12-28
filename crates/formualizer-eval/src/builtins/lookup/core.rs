@@ -490,7 +490,11 @@ impl Function for VLookupFn {
         // Handle both cell references and array literals
         if let Some(table_ref) = table_ref_opt {
             let current_sheet = ctx.current_sheet();
-            let rv = ctx.resolve_range_view(&table_ref, current_sheet)?;
+            let rv = if ctx.records_reads() {
+                args[1].range_view_unread()?
+            } else {
+                ctx.resolve_range_view(&table_ref, current_sheet)?
+            };
             let (rows, cols) = rv.dims();
             if col_index as usize > cols {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -499,6 +503,7 @@ impl Function for VLookupFn {
             }
 
             let first_col_view = rv.sub_view(0, 0, rows, 1);
+            ctx.record_read(&first_col_view);
             let row_idx_opt = if !approximate {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 if !wildcard_mode
@@ -519,6 +524,9 @@ impl Function for VLookupFn {
             match row_idx_opt {
                 Some(i) => {
                     let target_col_idx = (col_index - 1) as usize;
+                    if ctx.records_reads() {
+                        ctx.record_read(&rv.sub_view(i, target_col_idx, 1, 1));
+                    }
                     // A blank result cell stays `Empty`, exactly like `=B2` on a blank cell: the
                     // consumer coerces it (0 in arithmetic and comparison, "" in text, 0 on display),
                     // so `+0` is 0, `=""` is TRUE and `&"x"` is "x". Only a hardcoded 0 would make
@@ -735,7 +743,11 @@ impl Function for HLookupFn {
         // Handle both cell references and array literals
         if let Some(table_ref) = table_ref_opt {
             let current_sheet = ctx.current_sheet();
-            let rv = ctx.resolve_range_view(&table_ref, current_sheet)?;
+            let rv = if ctx.records_reads() {
+                args[1].range_view_unread()?
+            } else {
+                ctx.resolve_range_view(&table_ref, current_sheet)?
+            };
             let (rows, cols) = rv.dims();
             if row_index as usize > rows {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -743,6 +755,7 @@ impl Function for HLookupFn {
                 )));
             }
             let first_row_view = rv.sub_view(0, 0, 1, cols);
+            ctx.record_read(&first_row_view);
             let col_idx_opt = if approximate {
                 search_view_in_order(&first_row_view, &lookup_value, false, ctx)?
             } else {
@@ -763,6 +776,9 @@ impl Function for HLookupFn {
             match col_idx_opt {
                 Some(i) => {
                     let target_row_idx = (row_index - 1) as usize;
+                    if ctx.records_reads() {
+                        ctx.record_read(&rv.sub_view(target_row_idx, i, 1, 1));
+                    }
                     // Blank result cell stays `Empty` (see VLOOKUP): `=B2` semantics, not a 0.
                     Ok(crate::traits::CalcValue::Scalar(
                         rv.get_cell(target_row_idx, i),
