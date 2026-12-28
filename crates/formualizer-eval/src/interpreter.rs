@@ -1171,12 +1171,13 @@ impl<'a> Interpreter<'a> {
                 {
                     let mut eval_args = Vec::with_capacity(args.len());
                     for arg_id in args {
-                        eval_args.push(
-                            self.evaluate_arena_ast(*arg_id, data_store, sheet_registry)?
-                                .into_literal(),
-                        );
+                        eval_args.push(self.evaluate_arena_ast(
+                            *arg_id,
+                            data_store,
+                            sheet_registry,
+                        )?);
                     }
-                    return callable.invoke(self, &eval_args);
+                    return callable.invoke_with(self, eval_args);
                 }
 
                 // Same contract as `eval_function_to_calc`: an unknown function is a
@@ -1867,9 +1868,9 @@ impl<'a> Interpreter<'a> {
         };
         let mut eval_args = Vec::with_capacity(args.len());
         for arg in without_trailing_omitted(args) {
-            eval_args.push(self.evaluate_ast(arg)?.into_literal());
+            eval_args.push(self.evaluate_ast(arg)?);
         }
-        callable.invoke(self, &eval_args)
+        callable.invoke_with(self, eval_args)
     }
 
     /// A worksheet function that fails with an Excel error has *produced* that error: in
@@ -1996,9 +1997,9 @@ impl<'a> Interpreter<'a> {
         {
             let mut eval_args = Vec::with_capacity(args.len());
             for arg in without_trailing_omitted(args) {
-                eval_args.push(self.evaluate_ast(arg)?.into_literal());
+                eval_args.push(self.evaluate_ast(arg)?);
             }
-            return callable.invoke(self, &eval_args);
+            return callable.invoke_with(self, eval_args);
         }
 
         // Include the function name in the error message for better debugging

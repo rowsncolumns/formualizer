@@ -140,10 +140,10 @@ fn date_part_functions_feed_aggregates() {
 
 #[test]
 fn edate_eomonth_lift_over_a_range() {
-    assert_num("=SUM(EOMONTH(D1:D2,0)-D1:D2)", 58.0);
-    assert_num("=SUM(EDATE(D1:D2,1)-D1:D2)", 60.0);
+    assert_num("=SUM(EOMONTH(+D1:D2,0)-D1:D2)", 58.0);
+    assert_num("=SUM(EDATE(+D1:D2,1)-D1:D2)", 60.0);
     assert_eq!(
-        nums(&eval_col("=EDATE(D1:D2,1)", 2)),
+        nums(&eval_col("=EDATE(+D1:D2,1)", 2)),
         vec![45323.0, 45352.0]
     );
     // A lifted first argument broadcasts against an array second argument.

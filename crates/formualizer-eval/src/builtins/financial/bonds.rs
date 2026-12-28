@@ -290,15 +290,14 @@ fn quasi_coupon_fraction(
 /// Returns accrued interest for a coupon-bearing security.
 ///
 /// `ACCRINT` accrues `par × rate / frequency × Σ A_i / NL_i` over the quasi-coupon periods
-/// anchored on `first_interest` (Excel's odd-period arithmetic), from `issue` — or, when
-/// `calc_method` is FALSE and settlement is past `first_interest`, from `first_interest`.
+/// anchored on `first_interest` (Excel's odd-period arithmetic), from `issue`.
 ///
 /// # Remarks
 /// - Date inputs are spreadsheet serial dates; `settlement` must be after `issue`.
 /// - `rate` is the annual coupon rate as a decimal (for example, `0.06` for 6%), and `par` is principal amount; both must be positive.
 /// - `frequency` must be `1` (annual), `2` (semiannual), or `4` (quarterly).
 /// - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
-/// - `calc_method` (default TRUE) only matters when `settlement > first_interest`: TRUE returns the total accrued from `issue`, FALSE the accrued interest from `first_interest`.
+/// - `calc_method` is accepted and does not change the result, as in Excel.
 /// - Return value is in the same currency units as `par` and is positive for valid positive inputs.
 ///
 /// # Examples
@@ -310,9 +309,9 @@ fn quasi_coupon_fraction(
 /// ```
 ///
 /// ```yaml,sandbox
-/// title: "calc_method FALSE accrues from first_interest once settlement passes it"
+/// title: "calc_method FALSE still accrues from issue"
 /// formula: "=ACCRINT(DATE(2024,1,1), DATE(2024,7,1), DATE(2024,10,1), 0.08, 1000, 2, 0, 0)"
-/// expected: 20
+/// expected: 60
 /// ```
 /// ```yaml,docs
 /// related:
@@ -321,7 +320,7 @@ fn quasi_coupon_fraction(
 ///   - YIELD
 /// faq:
 ///   - q: "When does `calc_method` change the result?"
-///     a: "Only when `settlement` is later than `first_interest`: FALSE accrues from `first_interest`, TRUE (the default) accrues the total from `issue`."
+///     a: "It does not: Excel accrues from `issue` for TRUE and FALSE alike."
 ///   - q: "Which inputs return `#NUM!`?"
 ///     a: "Invalid `basis`, non-positive `rate`/`par`, unsupported `frequency`, or `settlement <= issue` return `#NUM!`."
 /// ```
@@ -384,7 +383,8 @@ impl Function for AccrintFn {
         let par = coerce_num(&args[4])?;
         let frequency = coerce_num(&args[5])?.trunc() as i32;
         let basis_int = opt_num(args, 6)?.map_or(0, |v| v.trunc() as i32);
-        let calc_method = opt_num(args, 7)?.is_none_or(|v| v != 0.0);
+        // Read for the error it may hold.
+        opt_num(args, 7)?;
 
         // Validate inputs
         if rate <= 0.0 || par <= 0.0 {
@@ -407,16 +407,18 @@ impl Function for AccrintFn {
             ));
         }
 
-        // calc_method only matters once settlement passes first_interest: TRUE accrues the total
-        // from issue, FALSE only from first_interest. Interest accrues per quasi-coupon period
-        // anchored on first_interest (par × rate / frequency × Σ A_i / NL_i).
-        let start = if !calc_method && settlement > first_interest {
-            first_interest
-        } else {
-            issue
+        // Excel accrues from issue whatever calc_method says, though its documentation has FALSE
+        // start at first_interest. Interest accrues per quasi-coupon period anchored on
+        // first_interest (par × rate / frequency × Σ A_i / NL_i).
+        // On the 30/360 bases that is the days of the whole span: counting each period apart
+        // would lose or gain a day at a month's end.
+        let periods = match basis {
+            DayCountBasis::UsNasd30360 | DayCountBasis::European30360 => {
+                days_between(&issue, &settlement, basis) as f64 / 360.0 * frequency as f64
+            }
+            _ => quasi_coupon_fraction(&issue, &settlement, &first_interest, frequency, basis),
         };
-        let accrued_interest = par * rate / frequency as f64
-            * quasi_coupon_fraction(&start, &settlement, &first_interest, frequency, basis);
+        let accrued_interest = par * rate / frequency as f64 * periods;
 
         Ok(CalcValue::Scalar(LiteralValue::Number(accrued_interest)))
     }

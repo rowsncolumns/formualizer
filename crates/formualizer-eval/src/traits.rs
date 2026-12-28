@@ -109,6 +109,18 @@ pub trait CustomCallable: Send + Sync {
         interp: &Interpreter<'ctx>,
         args: &[LiteralValue],
     ) -> Result<CalcValue<'ctx>, ExcelError>;
+
+    /// [`Self::invoke`] with arguments that may themselves be lambdas
+    /// (`LAMBDA(f,f(2))(LAMBDA(y,y*10))`). A callable that takes values only reads one as the
+    /// error an uncalled `LAMBDA` is.
+    fn invoke_with<'ctx>(
+        &self,
+        interp: &Interpreter<'ctx>,
+        args: Vec<CalcValue<'ctx>>,
+    ) -> Result<CalcValue<'ctx>, ExcelError> {
+        let values: Vec<LiteralValue> = args.into_iter().map(CalcValue::into_literal).collect();
+        self.invoke(interp, &values)
+    }
 }
 
 #[derive(Clone)]

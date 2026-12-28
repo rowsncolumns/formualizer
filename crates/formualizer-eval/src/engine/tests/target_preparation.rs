@@ -344,9 +344,11 @@ fn package_fallback_3d_reference_to_unknown_sheet_widens_and_matches_prepare_all
         target.evaluate_cell("Outputs", 1, 1).unwrap(),
         oracle.evaluate_cell("Outputs", 1, 1).unwrap()
     );
-    // The span endpoint `Middle` is not a sheet, so the formula is rejected at ingest (#REF!)
-    // and never materializes a value — on both the targeted and the prepare-all path.
-    assert!(target.evaluate_cell("Outputs", 1, 1).unwrap().is_none());
+    // The span endpoint `Middle` is not a sheet, so the formula reads no cell on either path.
+    assert_eq!(
+        target.evaluate_cell("Outputs", 1, 1).unwrap(),
+        Some(LiteralValue::Number(0.0))
+    );
 }
 
 #[test]

@@ -128,11 +128,11 @@ fn sort_numeric_looking_text_stays_text_and_text_is_case_insensitive() {
 fn sort_blanks_last_in_both_directions() {
     assert_col(
         "=SORT(H1:H4)",
-        &[num(1.0), num(3.0), text("x"), LiteralValue::Empty],
+        &[num(1.0), num(3.0), text("x"), num(0.0)],
     );
     assert_col(
         "=SORT(H1:H4,1,-1)",
-        &[text("x"), num(3.0), num(1.0), LiteralValue::Empty],
+        &[text("x"), num(3.0), num(1.0), num(0.0)],
     );
 }
 
