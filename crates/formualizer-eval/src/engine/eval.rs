@@ -12392,11 +12392,18 @@ where
     }
 
     fn observe_function_semantic_epoch(&mut self) -> Result<bool, ExcelError> {
+        let provider_revision = self.resolver.planning_semantic_revision();
+        let provider_changed = provider_revision != self.function_provider_revision_seen;
+        // Asked on every single-cell write, so by the epoch alone first: the list of changes
+        // holds every function registered so far.
+        if !provider_changed
+            && crate::function_registry::semantic_epoch() == self.function_semantic_epoch_seen
+        {
+            return Ok(false);
+        }
         let changes =
             crate::function_registry::semantic_changes_since(self.function_semantic_epoch_seen);
         let global_changed = changes.epoch != self.function_semantic_epoch_seen;
-        let provider_revision = self.resolver.planning_semantic_revision();
-        let provider_changed = provider_revision != self.function_provider_revision_seen;
         if !global_changed && !provider_changed {
             return Ok(false);
         }
@@ -15416,7 +15423,7 @@ where
                 LiteralValue::Int(i) => OverlayValue::Number(*i as f64),
                 LiteralValue::Number(n) => OverlayValue::Number(*n),
                 LiteralValue::Boolean(b) => OverlayValue::Boolean(*b),
-                LiteralValue::Text(s) => OverlayValue::Text(std::sync::Arc::from(s.clone())),
+                LiteralValue::Text(s) => OverlayValue::Text(std::sync::Arc::from(s.as_str())),
                 LiteralValue::Error(e) => {
                     OverlayValue::Error(crate::arrow_store::map_error_code(e.kind))
                 }
@@ -15458,9 +15465,11 @@ where
             } else {
                 return;
             };
-            // Heuristic compaction: > len/50 or > 1024
-            let abs_threshold = 1024usize;
-            let frac_den = 50usize;
+            // Heuristic compaction: > len/50 or > 1024, or past what the host asks for
+            let (abs_threshold, frac_den) = match self.config.delta_overlay_fold_after {
+                Some(cells) => (cells, 1),
+                None => (1024usize, 50usize),
+            };
             let freed = asheet.maybe_compact_chunk(col0, ch_idx, abs_threshold, frac_den);
             if freed > 0 {
                 self.overlay_compactions = self.overlay_compactions.saturating_add(1);
