@@ -3,6 +3,7 @@ use crate::engine::graph::DependencyGraph;
 use crate::engine::named_range::NameScope;
 use crate::engine::vertex::{VertexId, VertexKind};
 use formualizer_common::{Coord as AbsCoord, ExcelError, ExcelErrorKind};
+use rustc_hash::FxHashSet;
 
 #[derive(Debug, Clone)]
 pub struct SourceScalarEntry {
@@ -48,6 +49,22 @@ impl DependencyGraph {
 
     pub fn resolve_source_table_entry(&self, name: &str) -> Option<&SourceTableEntry> {
         self.source_tables.get(name)
+    }
+
+    /// Whether a formula reads a source, itself or through the names it reads.
+    pub(crate) fn reads_a_source(&self, vertex: VertexId) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut left = self.get_dependencies(vertex);
+        while let Some(read) = left.pop() {
+            match self.get_vertex_kind(read) {
+                VertexKind::External => return true,
+                VertexKind::NamedScalar | VertexKind::NamedArray if seen.insert(read) => {
+                    left.extend(self.get_dependencies(read));
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     pub fn define_source_scalar(
