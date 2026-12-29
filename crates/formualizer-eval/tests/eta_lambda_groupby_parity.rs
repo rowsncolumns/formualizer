@@ -316,18 +316,6 @@ fn groupby_gives_each_function_of_an_hstack_its_own_column() {
 }
 
 #[test]
-fn a_month_function_refuses_a_reference_to_several_cells() {
-    for formula in ["=EOMONTH(B1:B3,0)", "=EDATE(B1:B3,0)"] {
-        assert!(
-            matches!(eval(formula), LiteralValue::Error(e) if e.kind == ExcelErrorKind::Value),
-            "{formula}"
-        );
-    }
-    assert_eq!(eval("=EOMONTH(B1,0)"), LiteralValue::Number(31.0));
-    assert_eq!(eval("=SUM(EOMONTH(+B1:B3,0))"), LiteralValue::Number(93.0));
-}
-
-#[test]
 fn a_blank_in_a_spilled_answer_holds_zero() {
     let mut e = seeded();
     let got = spill(&mut e, "=SORT(B1:B4)", 4, 1);

@@ -182,12 +182,6 @@ pub trait Function: Send + Sync + 'static {
         self.eval_reference(args, ctx)
     }
 
-    /// Whether a reference to several cells is `#VALUE!` here, where an array of the same values
-    /// is computed for each: `EOMONTH(A1:A3,0)` and `EOMONTH(+A1:A3,0)`.
-    fn refuses_several_cells(&self) -> bool {
-        false
-    }
-
     /// Dispatch to the unified evaluation path with automatic argument validation.
     fn dispatch<'a, 'b, 'c>(
         &self,
@@ -231,19 +225,6 @@ pub trait Function: Send + Sync + 'static {
         // or a multi-cell range (`LEN(A1:A3)` spills `{1;2;3}`, `SUM(LEN(A1:A3))` sums
         // them). Functions opt in with `ELEMENTWISE`; every other function keeps seeing
         // its range arguments whole.
-        if self.refuses_several_cells()
-            && args.iter().any(|arg| {
-                arg.as_reference_or_eval()
-                    .and_then(|reference| {
-                        crate::builtins::reference_fns::resolve_reference_bounds(ctx, &reference)
-                    })
-                    .is_ok_and(|(_, top, left, bottom, right)| (top, left) != (bottom, right))
-            })
-        {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
         if self.caps().contains(FnCaps::ELEMENTWISE)
             && let Some(lifted) = crate::lift::lift_elementwise(self, args, ctx)?
         {

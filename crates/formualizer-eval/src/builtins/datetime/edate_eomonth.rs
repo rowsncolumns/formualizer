@@ -89,10 +89,6 @@ pub struct EdateFn;
 impl Function for EdateFn {
     func_caps!(PURE, ELEMENTWISE);
 
-    fn refuses_several_cells(&self) -> bool {
-        true
-    }
-
     fn name(&self) -> &'static str {
         "EDATE"
     }
@@ -179,10 +175,6 @@ pub struct EomonthFn;
 /// [formualizer-docgen:schema:end]
 impl Function for EomonthFn {
     func_caps!(PURE, ELEMENTWISE);
-
-    fn refuses_several_cells(&self) -> bool {
-        true
-    }
 
     fn name(&self) -> &'static str {
         "EOMONTH"
