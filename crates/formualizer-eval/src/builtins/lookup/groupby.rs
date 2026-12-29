@@ -15,11 +15,12 @@
 use super::super::utils::collapse_if_scalar;
 use super::lookup_utils::sort_ordering;
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
-use crate::builtins::lambda::EtaCallable;
+use crate::builtins::lambda::{ETA_PREFIX, EtaCallable};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, CustomCallable, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
+use formualizer_parse::parser::{ASTNodeType, ReferenceType};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -137,39 +138,86 @@ struct Aggregator<'h, 'a, 'b> {
     handle: &'h ArgumentHandle<'a, 'b>,
     callable: Arc<dyn CustomCallable>,
     two_args: bool,
+    name: String,
+}
+
+/// The function an argument names, and whether it takes the comparison set as well.
+fn aggregation(
+    handle: &ArgumentHandle<'_, '_>,
+) -> Result<(Arc<dyn CustomCallable>, bool), LiteralValue> {
+    let callable: Arc<dyn CustomCallable> = match handle.value() {
+        Ok(CalcValue::Callable(c)) => c,
+        Ok(other) => match other.into_literal() {
+            LiteralValue::Error(e) => return Err(LiteralValue::Error(e)),
+            lit => {
+                let f = legacy_function_name(&lit)
+                    .and_then(|name| crate::function_registry::get("", name))
+                    .ok_or_else(|| {
+                        error_value(
+                            ExcelErrorKind::Value,
+                            "function must be a LAMBDA, e.g. SUM or LAMBDA(v,SUM(v))",
+                        )
+                    })?;
+                Arc::new(EtaCallable::new(f))
+            }
+        },
+        Err(e) => return Err(LiteralValue::Error(e)),
+    };
+    let min = callable.min_arity();
+    if min > 2 || callable.arity() == 0 {
+        return Err(error_value(
+            ExcelErrorKind::Value,
+            "The aggregation LAMBDA must take one or two arguments",
+        ));
+    }
+    Ok((callable, min == 2))
 }
 
 impl<'h, 'a, 'b> Aggregator<'h, 'a, 'b> {
-    fn new(handle: &'h ArgumentHandle<'a, 'b>) -> Result<Self, LiteralValue> {
-        let callable: Arc<dyn CustomCallable> = match handle.value() {
-            Ok(CalcValue::Callable(c)) => c,
-            Ok(other) => match other.into_literal() {
-                LiteralValue::Error(e) => return Err(LiteralValue::Error(e)),
-                lit => {
-                    let f = legacy_function_name(&lit)
-                        .and_then(|name| crate::function_registry::get("", name))
-                        .ok_or_else(|| {
-                            error_value(
-                                ExcelErrorKind::Value,
-                                "function must be a LAMBDA, e.g. SUM or LAMBDA(v,SUM(v))",
-                            )
-                        })?;
-                    Arc::new(EtaCallable::new(f))
-                }
-            },
-            Err(e) => return Err(LiteralValue::Error(e)),
-        };
-        let min = callable.min_arity();
-        if min > 2 || callable.arity() == 0 {
-            return Err(error_value(
-                ExcelErrorKind::Value,
-                "The aggregation LAMBDA must take one or two arguments",
-            ));
+    /// The functions of `HSTACK(SUM,COUNT)`, each of which gets a column of its own; one for
+    /// any other `function` argument.
+    fn all(handle: &'h ArgumentHandle<'a, 'b>) -> Result<Vec<Self>, LiteralValue> {
+        match &handle.ast().node_type {
+            ASTNodeType::Function { name, args }
+                if name.eq_ignore_ascii_case("HSTACK") && !args.is_empty() =>
+            {
+                args.iter()
+                    .map(|arg| {
+                        let (callable, two_args) =
+                            aggregation(&ArgumentHandle::new(arg, handle.interp()))?;
+                        let name = match &arg.node_type {
+                            ASTNodeType::Reference {
+                                reference: ReferenceType::NamedRange(function),
+                                ..
+                            } => {
+                                let function = function.to_ascii_uppercase();
+                                function
+                                    .strip_prefix(&ETA_PREFIX.to_ascii_uppercase())
+                                    .unwrap_or(&function)
+                                    .to_string()
+                            }
+                            _ => "CUSTOM".to_string(),
+                        };
+                        Ok(Self {
+                            handle,
+                            callable,
+                            two_args,
+                            name,
+                        })
+                    })
+                    .collect()
+            }
+            _ => Ok(vec![Self::new(handle)?]),
         }
+    }
+
+    fn new(handle: &'h ArgumentHandle<'a, 'b>) -> Result<Self, LiteralValue> {
+        let (callable, two_args) = aggregation(handle)?;
         Ok(Self {
             handle,
             callable,
-            two_args: min == 2,
+            two_args,
+            name: String::new(),
         })
     }
 
@@ -313,7 +361,7 @@ impl Slot {
                     if c < level {
                         groups[group].keys[c].clone()
                     } else {
-                        LiteralValue::Empty
+                        no_label()
                     }
                 })
                 .collect(),
@@ -322,7 +370,7 @@ impl Slot {
                     if c == 0 {
                         LiteralValue::Text(TOTAL_LABEL.to_string())
                     } else {
-                        LiteralValue::Empty
+                        no_label()
                     }
                 })
                 .collect(),
@@ -454,6 +502,11 @@ fn filtered_rows(
     Ok(keep)
 }
 
+/// What Excel shows where a label or a value is left out: the empty text.
+fn no_label() -> LiteralValue {
+    LiteralValue::Text(String::new())
+}
+
 fn header_cells(
     data: &[Vec<LiteralValue>],
     has_headers: bool,
@@ -478,7 +531,7 @@ fn width(rows: &[Vec<LiteralValue>]) -> usize {
 /// Shared engine: `col_keys` is `None` for GROUPBY.
 #[allow(clippy::too_many_arguments)]
 fn summarize(
-    agg: &Aggregator<'_, '_, '_>,
+    aggs: &[Aggregator<'_, '_, '_>],
     row_keys: &[Vec<LiteralValue>],
     col_keys: Option<&[Vec<LiteralValue>]>,
     values: &[Vec<LiteralValue>],
@@ -491,6 +544,8 @@ fn summarize(
     col_sort: Option<&[i64]>,
     relative_to: i64,
 ) -> Result<Vec<Vec<LiteralValue>>, LiteralValue> {
+    // One function for every value column, or one for each.
+    let agg = |j: usize| &aggs[j % aggs.len()];
     let rf = width(row_keys);
     let vc = width(values);
     let cell = |r: usize, c: usize| values[r].get(c).cloned().unwrap_or(LiteralValue::Empty);
@@ -518,7 +573,7 @@ fn summarize(
 
     // Sorting by a value column compares the group's total for that column.
     let row_value = |g: usize, j: usize| {
-        agg.apply(
+        agg(j).apply(
             column(&mut row_groups[g].rows.iter().copied(), j),
             &all_rows(j),
         )
@@ -534,7 +589,7 @@ fn summarize(
 
     let col_plan = if col_keys.is_some() {
         let col_value = |g: usize, j: usize| {
-            agg.apply(
+            agg(j).apply(
                 column(&mut col_groups[g].rows.iter().copied(), j),
                 &all_rows(j),
             )
@@ -557,15 +612,20 @@ fn summarize(
 
     let mut out: Vec<Vec<LiteralValue>> = Vec::new();
     let value_headers = header_cells(values, has_headers, vc, "Value");
+    if aggs.len() > 1 {
+        let mut line = vec![no_label(); rf];
+        line.extend(aggs.iter().map(|agg| LiteralValue::Text(agg.name.clone())));
+        out.push(line);
+    }
     if col_keys.is_some() {
         // One header row per column-field level, plus a row naming the value columns when there
         // is more than one of them.
         for level in 0..cf {
-            let mut line = vec![LiteralValue::Empty; rf];
+            let mut line = vec![no_label(); rf];
             for &slot in &col_plan {
                 let label = slot.labels(&col_groups, cf)[level].clone();
                 line.push(label);
-                line.extend(std::iter::repeat_n(LiteralValue::Empty, vc - 1));
+                line.extend(std::iter::repeat_n(no_label(), vc - 1));
             }
             out.push(line);
         }
@@ -573,7 +633,7 @@ fn summarize(
             let mut line = if show_headers {
                 header_cells(row_keys, has_headers, rf, "Row Field ")
             } else {
-                vec![LiteralValue::Empty; rf]
+                vec![no_label(); rf]
             };
             for _ in &col_plan {
                 line.extend(value_headers.iter().cloned());
@@ -596,11 +656,11 @@ fn summarize(
                 .collect();
             for j in 0..vc {
                 if members.is_empty() {
-                    line.push(LiteralValue::Empty);
+                    line.push(no_label());
                     continue;
                 }
                 let subset = column(&mut members.iter().copied(), j);
-                let total = if !agg.two_args {
+                let total = if !agg(j).two_args {
                     Vec::new()
                 } else if col_keys.is_none() {
                     all_rows(j)
@@ -620,7 +680,7 @@ fn summarize(
                         j,
                     )
                 };
-                line.push(agg.apply(subset, &total));
+                line.push(agg(j).apply(subset, &total));
             }
         }
         out.push(line);
@@ -746,7 +806,20 @@ impl Function for GroupByFn {
                     "row_fields and values must have the same number of rows",
                 ));
             }
-            let agg = Aggregator::new(&args[2])?;
+            let mut values = values;
+            let aggs = Aggregator::all(&args[2])?;
+            if aggs.len() > 1 {
+                if width(&values) > 1 {
+                    return Err(error_value(
+                        ExcelErrorKind::Value,
+                        "Several functions summarize one value column",
+                    ));
+                }
+                for row in &mut values {
+                    let value = row.first().cloned().unwrap_or(LiteralValue::Empty);
+                    *row = vec![value; aggs.len()];
+                }
+            }
             let (has, show) = header_mode(opt_int(args, 3)?, &values)?;
             let rf = width(&keys);
             let relationship = opt_int(args, 7)?.unwrap_or(0);
@@ -768,7 +841,7 @@ impl Function for GroupByFn {
                 return Err(error_value(ExcelErrorKind::Calc, "No rows to group"));
             }
             summarize(
-                &agg,
+                &aggs,
                 &keys,
                 None,
                 &values,
@@ -883,7 +956,7 @@ impl Function for PivotByFn {
                 return Err(error_value(ExcelErrorKind::Calc, "No rows to group"));
             }
             summarize(
-                &agg,
+                std::slice::from_ref(&agg),
                 &row_keys,
                 Some(&col_keys),
                 &values,

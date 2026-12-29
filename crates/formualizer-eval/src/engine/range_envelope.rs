@@ -11,7 +11,8 @@
 //! (rowsncolumns/spreadsheet#2679).
 //!
 //! An end whose cells cannot be bounded this way (`OFFSET` and `INDIRECT`, both volatile, or
-//! any call but `INDEX`) yields no rectangle, and the formula keeps only its operands'
+//! any call but `INDEX`, `CHOOSE`, `IF` and
+//! `XLOOKUP`) yields no rectangle, and the formula keeps only its operands'
 //! precedents.
 
 use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType};
@@ -95,6 +96,24 @@ fn of_node(node: &ASTNode, current_sheet: &str, ends: &Ends) -> Option<Envelope>
         // `INDEX` returns a part of the reference it is given.
         ASTNodeType::Function { name, args } if name.eq_ignore_ascii_case("INDEX") => {
             of_node(args.first()?, current_sheet, ends)
+        }
+        // Each returns one of the references it is given, or a part of one; an argument that is
+        // no reference makes the range an error, which reads no cells.
+        ASTNodeType::Function { name, args }
+            if ["CHOOSE", "IF", "XLOOKUP"]
+                .iter()
+                .any(|choosing| name.eq_ignore_ascii_case(choosing)) =>
+        {
+            let answers = if name.eq_ignore_ascii_case("XLOOKUP") {
+                args.get(2..args.len().min(4))?
+            } else {
+                args.get(1..)?
+            };
+            answers
+                .iter()
+                .filter_map(|answer| of_node(answer, current_sheet, ends))
+                .map(Some)
+                .reduce(|a, b| span(a?, b?, current_sheet))?
         }
         _ => None,
     }

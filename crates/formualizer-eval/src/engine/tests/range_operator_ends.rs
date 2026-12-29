@@ -8,7 +8,7 @@ use crate::engine::named_range::{NameScope, NamedDefinition};
 use crate::engine::{Engine, EvalConfig};
 use crate::reference::{CellRef, Coord, RangeRef};
 use crate::test_workbook::TestWorkbook;
-use formualizer_common::LiteralValue;
+use formualizer_common::{ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::parse;
 
 fn engine() -> Engine<TestWorkbook> {
@@ -171,6 +171,43 @@ fn formulas_loaded_in_a_batch_follow_the_cells_inside_the_range() {
     e.evaluate_all().unwrap();
     for (i, formula) in formulas.iter().enumerate() {
         assert_num(&e, i as u32 + 1, 5, 140.0, formula);
+    }
+}
+
+#[test]
+fn a_range_ends_in_a_function_that_picks_a_reference() {
+    let mut e = engine();
+    let formulas = [
+        ("=SUM(A1:CHOOSE(2,B1,B3))", 40.0),
+        ("=SUM(A1:IF(A1>5,B3,B1))", 40.0),
+        ("=SUM(A1:IF(A1>5,CHOOSE(1,B3),B1))", 40.0),
+        ("=SUM(XLOOKUP(10,A1:A3,A1:A3):XLOOKUP(3,A1:A3,B1:B3))", 40.0),
+        ("=SUM(A1:XLOOKUP(3,A:A,B:B))", 40.0),
+        ("=SUM(A1:XLOOKUP(99,A1:A3,B1:B3,B3))", 40.0),
+        ("=SUM(A1:XLOOKUP(3,A1:A3,A1:B3))", 40.0),
+    ];
+    for (i, (formula, _)) in formulas.iter().enumerate() {
+        set(&mut e, i as u32 + 1, 5, formula);
+    }
+    set(&mut e, 1, 6, "=SUM(A1:XLOOKUP(99,A1:A3,B1:B3))");
+    set(&mut e, 2, 6, "=SUM(A1:CHOOSE(3,B1,B3))");
+    e.evaluate_all().unwrap();
+    for (i, (formula, expected)) in formulas.iter().enumerate() {
+        assert_num(&e, i as u32 + 1, 5, *expected, formula);
+    }
+    for (row, kind) in [(1, ExcelErrorKind::Na), (2, ExcelErrorKind::Value)] {
+        match value(&e, row, 6) {
+            LiteralValue::Error(error) => assert_eq!(error.kind, kind),
+            other => panic!("row {row}: expected an error, got {other:?}"),
+        }
+    }
+
+    // B2 is inside A1:B3 and is an operand of no end that names single cells.
+    e.set_cell_value("Sheet1", 2, 2, LiteralValue::Number(102.0))
+        .unwrap();
+    e.evaluate_all().unwrap();
+    for (i, (formula, expected)) in formulas.iter().enumerate() {
+        assert_num(&e, i as u32 + 1, 5, expected + 100.0, formula);
     }
 }
 

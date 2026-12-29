@@ -281,6 +281,30 @@ impl CustomCallable for LambdaClosure {
         interp: &crate::interpreter::Interpreter<'ctx>,
         args: &[LiteralValue],
     ) -> Result<CalcValue<'ctx>, ExcelError> {
+        self.invoke_bound(
+            interp,
+            args.iter().cloned().map(LocalBinding::Value).collect(),
+        )
+    }
+
+    fn invoke_with<'ctx>(
+        &self,
+        interp: &crate::interpreter::Interpreter<'ctx>,
+        args: Vec<CalcValue<'ctx>>,
+    ) -> Result<CalcValue<'ctx>, ExcelError> {
+        self.invoke_bound(
+            interp,
+            args.into_iter().map(binding_from_calc_value).collect(),
+        )
+    }
+}
+
+impl LambdaClosure {
+    fn invoke_bound<'ctx>(
+        &self,
+        interp: &crate::interpreter::Interpreter<'ctx>,
+        args: Vec<LocalBinding>,
+    ) -> Result<CalcValue<'ctx>, ExcelError> {
         // Excel rejects surplus arguments but accepts a call with fewer
         // arguments than parameters: the missing ones are bound as omitted,
         // so `ISOMITTED(p)` is TRUE and reading `p` as a value is `#VALUE!`.
@@ -303,11 +327,9 @@ impl CustomCallable for LambdaClosure {
         };
 
         let mut env = self.captured_env.clone();
-        for (idx, param) in self.params.iter().enumerate() {
-            let binding = match args.get(idx) {
-                Some(value) => LocalBinding::Value(value.clone()),
-                None => LocalBinding::Omitted,
-            };
+        let mut args = args.into_iter();
+        for param in &self.params {
+            let binding = args.next().unwrap_or(LocalBinding::Omitted);
             env = env.with_binding(&param.name, binding);
         }
 
@@ -677,9 +699,9 @@ impl Function for ImmediateCallFn {
         let passed = &call_args[..call_args.len() - skipped];
         let mut values = Vec::with_capacity(passed.len());
         for arg in passed {
-            values.push(arg.value()?.into_literal());
+            values.push(arg.value()?);
         }
-        callee.invoke_callable(&callable, &values)
+        callable.invoke_with(callee.interp(), values)
     }
 }
 

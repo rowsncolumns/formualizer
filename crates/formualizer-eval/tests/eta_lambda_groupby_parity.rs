@@ -236,17 +236,17 @@ fn groupby_two_row_fields_get_subtotals() {
         vec![
             vec![t("a"), t("Q1"), n(2.0)],
             vec![t("a"), t("Q2"), n(4.0)],
-            vec![t("a"), LiteralValue::Empty, n(6.0)],
+            vec![t("a"), t(""), n(6.0)],
             vec![t("b"), t("Q1"), n(3.0)],
-            vec![t("b"), LiteralValue::Empty, n(3.0)],
-            vec![t("Total"), LiteralValue::Empty, n(9.0)],
+            vec![t("b"), t(""), n(3.0)],
+            vec![t("Total"), t(""), n(9.0)],
         ]
     );
 }
 
 #[test]
 fn pivotby_with_function_argument_has_totals() {
-    let e = LiteralValue::Empty;
+    let e = t("");
     assert_eq!(
         normalise(spill(
             &mut seeded(),
@@ -281,4 +281,45 @@ fn pivotby_with_function_argument_has_totals() {
         num(&eval("=COLUMNS(PIVOTBY(A1:A3,C1:C3,B1:B3,SUM,0,0,1,0))")),
         3.0
     );
+}
+
+#[test]
+fn a_lambda_is_passed_to_a_lambda() {
+    for formula in [
+        "=LAMBDA(f,f(2))(LAMBDA(y,y*10))",
+        "=LET(g,LAMBDA(f,x,f(x)),g(LAMBDA(y,y*10),2))",
+        "=LAMBDA(f,f(2,18))(SUM)",
+    ] {
+        assert_eq!(eval(formula), LiteralValue::Number(20.0), "{formula}");
+    }
+}
+
+#[test]
+fn groupby_gives_each_function_of_an_hstack_its_own_column() {
+    let text = |s: &str| LiteralValue::Text(s.into());
+    let n = LiteralValue::Number;
+    for formula in [
+        "=GROUPBY(A1:A3,B1:B3,HSTACK(SUM,COUNT))",
+        "=GROUPBY(A1:A3,B1:B3,HSTACK(_xleta.SUM,_xleta.COUNT))",
+    ] {
+        assert_eq!(
+            spill(&mut seeded(), formula, 4, 3),
+            vec![
+                vec![text(""), text("SUM"), text("COUNT")],
+                vec![text("a"), n(6.0), n(2.0)],
+                vec![text("b"), n(3.0), n(1.0)],
+                vec![text("Total"), n(9.0), n(3.0)],
+            ],
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn a_blank_in_a_spilled_answer_holds_zero() {
+    let mut e = seeded();
+    let got = spill(&mut e, "=SORT(B1:B4)", 4, 1);
+    assert_eq!(got[3][0], LiteralValue::Number(0.0));
+    let got = spill(&mut e, "=B2:B5", 4, 1);
+    assert_eq!(got[3][0], LiteralValue::Number(0.0));
 }

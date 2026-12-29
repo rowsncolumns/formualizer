@@ -27088,9 +27088,9 @@ impl<R: EvaluationContext> Engine<R> {
     ///   empty cell (`=Z2`, `=XLOOKUP(…)` landing on an empty cell, `=IF(TRUE,Z2)`, a missing `IF`
     ///   value argument) to the number 0. So the cell is not blank — `ISBLANK` of it is FALSE and
     ///   references to it read 0. A direct reference to the empty cell INSIDE a formula is untouched
-    ///   (`=Z2=""`, `=ISBLANK(Z2)` stay TRUE), as is an explicit `=""`, which is text. Array elements
-    ///   are left as they are: a blank a function builds into its result (GROUPBY / PIVOTBY subtotal
-    ///   labels) stays blank in Excel, and the array cannot yet tell those from dereferenced blanks.
+    ///   (`=Z2=""`, `=ISBLANK(Z2)` stay TRUE), as is an explicit `=""`, which is text. So does each
+    ///   blank of an array (`=A1:A3`, `=SORT(A1:A3)`): a label a function leaves out of its result
+    ///   (GROUPBY / PIVOTBY subtotals) is the empty text.
     /// - An array that is not built for its size ([`crate::array_size`]) is `#SPILL!`, as a built one
     ///   would be, where it would not have fitted from this cell on or a cell there is used.
     /// - An array of too many values to fill the cells with is `#NUM!`, and `#SPILL!` where one of
@@ -27117,6 +27117,14 @@ impl<R: EvaluationContext> Engine<R> {
                             expected_cols: w as u32,
                         }),
                 )
+            }
+            LiteralValue::Array(mut rows) => {
+                for value in rows.iter_mut().flatten() {
+                    if matches!(value, LiteralValue::Empty) {
+                        *value = LiteralValue::Number(0.0);
+                    }
+                }
+                LiteralValue::Array(rows)
             }
             LiteralValue::Empty => LiteralValue::Number(0.0),
             LiteralValue::Error(e) if self.is_array_that_would_not_spill(vertex_id, &e) => {

@@ -109,6 +109,18 @@ pub trait CustomCallable: Send + Sync {
         interp: &Interpreter<'ctx>,
         args: &[LiteralValue],
     ) -> Result<CalcValue<'ctx>, ExcelError>;
+
+    /// [`Self::invoke`] with arguments that may themselves be lambdas
+    /// (`LAMBDA(f,f(2))(LAMBDA(y,y*10))`). A callable that takes values only reads one as the
+    /// error an uncalled `LAMBDA` is.
+    fn invoke_with<'ctx>(
+        &self,
+        interp: &Interpreter<'ctx>,
+        args: Vec<CalcValue<'ctx>>,
+    ) -> Result<CalcValue<'ctx>, ExcelError> {
+        let values: Vec<LiteralValue> = args.into_iter().map(CalcValue::into_literal).collect();
+        self.invoke(interp, &values)
+    }
 }
 
 #[derive(Clone)]
@@ -1044,6 +1056,21 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                 let reference = self.reference_for_eval()?;
                 Ok(self.cached_ref.get_or_init(|| reference))
             }
+        }
+    }
+
+    /// This argument as one end of a range, for a function that hands its own argument on as
+    /// one (`A1:IF(x,B1,B2)`).
+    pub(crate) fn as_range_end(&self) -> Result<ReferenceType, ExcelError> {
+        match &self.expr {
+            ArgumentExpr::Ast(node) => self.interp.range_end_of_ast(node),
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => self
+                .interp
+                .range_end_of_arena_ast(*id, data_store, sheet_registry),
         }
     }
 

@@ -2453,14 +2453,14 @@
     },
     {
       "formula": "=PIVOTBY(A2:A5,B2:B5,C2:C5,\"SUM\",1)",
-      "result": [[null, "East", "West", "Total"], ["Fruit", null, 200, 200], ["Veggie", 50, 75, 125], ["Total", 50, 275, 325]],
+      "result": [["", "East", "West", "Total"], ["Fruit", "", 200, 200], ["Veggie", 50, 75, 125], ["Total", 50, 275, 325]],
       "result_type": "array",
       "description": "PIVOTBY sum with headers",
       "context": {"A1": "Category", "A2": "Fruit", "A3": "Fruit", "A4": "Veggie", "A5": "Veggie", "B1": "Region", "B2": "East", "B3": "West", "B4": "East", "B5": "West", "C1": "Sales", "C2": 100, "C3": 200, "C4": 50, "C5": 75}
     },
     {
       "formula": "=PIVOTBY(A2:A5,B2:B5,C2:C5,\"COUNT\",1)",
-      "result": [[null, "East", "West", "Total"], ["Fruit", null, 1, 1], ["Veggie", 1, 1, 2], ["Total", 1, 2, 3]],
+      "result": [["", "East", "West", "Total"], ["Fruit", "", 1, 1], ["Veggie", 1, 1, 2], ["Total", 1, 2, 3]],
       "result_type": "array",
       "description": "PIVOTBY count with headers",
       "context": {"A1": "Category", "A2": "Fruit", "A3": "Fruit", "A4": "Veggie", "A5": "Veggie", "B1": "Region", "B2": "East", "B3": "West", "B4": "East", "B5": "West", "C1": "Sales", "C2": 100, "C3": 200, "C4": 50, "C5": 75}

@@ -168,12 +168,12 @@ fn trimrange_modes_select_leading_trailing_or_none() {
     // 1 = leading only: D1 dropped, D4 kept.
     assert_eq!(
         column("=TRIMRANGE(D1:D4,1)", 4),
-        vec![Some(5.0), Some(6.0), None, None]
+        vec![Some(5.0), Some(6.0), Some(0.0), None]
     );
     // 2 = trailing only: D1 kept, D4 dropped.
     assert_eq!(
         column("=TRIMRANGE(D1:D4,2)", 3),
-        vec![None, Some(5.0), Some(6.0)]
+        vec![Some(0.0), Some(5.0), Some(6.0)]
     );
     // 0 = keep every row; a skipped slot is the default (3).
     assert_num("=ROWS(TRIMRANGE(D1:D4,0))", 4.0);
@@ -194,7 +194,7 @@ fn trimrange_blank_cell_mode_coerces_to_zero_not_default() {
     assert_num("=ROWS(TRIMRANGE(D1:D4,0))", 4.0);
     assert_eq!(
         column("=TRIMRANGE(D1:D4,C1)", 4),
-        vec![None, Some(5.0), Some(6.0), None]
+        vec![Some(0.0), Some(5.0), Some(6.0), Some(0.0)]
     );
     // Same for the column slot; the row slot still trims by default.
     assert_num("=COLUMNS(TRIMRANGE(H8:N8,3,C1))", 7.0);

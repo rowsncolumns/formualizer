@@ -3,7 +3,7 @@
 //!
 //! - `ACCRINT` accrued `par × rate × YEARFRAC(issue, settlement)` and, for `calc_method = FALSE`,
 //!   from the previous coupon; Excel accrues per quasi-coupon period anchored on `first_interest`
-//!   (`Σ A_i / NL_i`) and `calc_method = FALSE` starts at `first_interest`.
+//!   (`Σ A_i / NL_i`) from `issue` whatever `calc_method` says.
 //! - The actual/actual year fraction prorated across calendar years; Excel's YEARFRAC divides a
 //!   span of one year or less by 365/366 (366 when it straddles a Feb 29) and a longer span by the
 //!   average year length — this feeds ACCRINTM, DISC, PRICEDISC, YIELDDISC, INTRATE, RECEIVED,
@@ -80,23 +80,17 @@ fn accrint_accrues_per_quasi_coupon_period_from_issue() {
 }
 
 #[test]
-fn accrint_calc_method_false_starts_at_first_interest_once_settlement_passes_it() {
-    assert_close(
-        "=ACCRINT(DATE(2008,1,1), DATE(2008,7,1), DATE(2008,10,1), 0.08, 1000, 2, 0, FALSE)",
-        20.0,
-        1e-9,
-    );
-    assert_close(
-        "=ACCRINT(DATE(2008,1,1), DATE(2008,7,1), DATE(2008,10,1), 0.08, 1000, 2, 0)",
-        60.0,
-        1e-9,
-    );
-    // Two coupons past first_interest: FALSE still measures from first_interest (Excel's doc).
-    assert_close(
-        "=ACCRINT(DATE(2008,1,1), DATE(2008,7,1), DATE(2009,4,1), 0.08, 1000, 2, 0, FALSE)",
-        60.0,
-        1e-9,
-    );
+fn accrint_accrues_from_issue_whatever_calc_method_says() {
+    // Excel's own answer, though its documentation has FALSE start at first_interest.
+    for calc_method in ["TRUE", "FALSE"] {
+        assert_close(
+            &format!(
+                "=ACCRINT(DATE(2008,4,5), DATE(2008,8,31), DATE(2009,5,1), 0.1, 1000, 2, 0, {calc_method})"
+            ),
+            107.22222222222221,
+            1e-9,
+        );
+    }
     assert_num_error("=ACCRINT(DATE(2008,5,1), DATE(2008,8,31), DATE(2008,3,1), 0.1, 1000, 2, 0)");
 }
 

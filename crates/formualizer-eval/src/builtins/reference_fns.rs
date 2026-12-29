@@ -124,7 +124,7 @@ fn arg_byref_reference() -> Vec<ArgSchema> {
 /// whole-column/whole-row (or open-ended) ranges are clamped to the used
 /// region via `ctx.resolve_range_view`, mirroring how MATCH/VLOOKUP resolve
 /// the same references. An empty resolved view yields `#REF!`.
-fn resolve_reference_bounds<'b>(
+pub(crate) fn resolve_reference_bounds<'b>(
     ctx: &dyn FunctionContext<'b>,
     base: &ReferenceType,
 ) -> Result<(Option<String>, u32, u32, u32, u32), ExcelError> {

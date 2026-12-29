@@ -12,6 +12,7 @@ use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
+use formualizer_parse::parser::ReferenceType;
 
 #[derive(Debug)]
 pub struct ChooseFn;
@@ -106,6 +107,26 @@ impl Function for ChooseFn {
             ]
         });
         &SCHEMA
+    }
+
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<ReferenceType, ExcelError>> {
+        let index = match args.first()?.value() {
+            Ok(value) => match value.into_literal() {
+                LiteralValue::Number(n) => n as i64,
+                LiteralValue::Int(i) => i,
+                LiteralValue::Error(e) => return Some(Err(e)),
+                _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
+            },
+            Err(e) => return Some(Err(e)),
+        };
+        Some(match usize::try_from(index) {
+            Ok(index) if index >= 1 && index < args.len() => args[index].as_range_end(),
+            _ => Err(ExcelError::new(ExcelErrorKind::Value)),
+        })
     }
 
     fn eval<'a, 'b, 'c>(

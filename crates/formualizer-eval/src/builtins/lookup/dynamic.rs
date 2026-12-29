@@ -18,6 +18,7 @@
 //! - Wildcard escaping.
 //! - PERFORMANCE: streaming FILTER without full materialization; UNIQUE using smallvec for tiny sets.
 
+use super::super::reference_fns::resolve_reference_bounds;
 use super::super::utils::collapse_if_scalar;
 use super::lookup_utils::{
     PreparedLookupMatcher, blank_for_zero, cmp_for_approx_lookup, find_exact_index_in_view,
@@ -31,6 +32,7 @@ use crate::function::Function; // FnCaps imported via macro
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
+use formualizer_parse::parser::ReferenceType;
 
 /* ─────────────────── generated-array allocation guard ───────────────────
  *
@@ -294,191 +296,61 @@ impl Function for XLookupFn {
         });
         &SCHEMA
     }
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<ReferenceType, ExcelError>> {
+        let found = match locate(args, ctx) {
+            Ok(Ok(located)) => located.index,
+            Ok(Err(e)) | Err(e) => return Some(Err(e)),
+        };
+        let Some((index, vertical)) = found else {
+            return Some(match args.get(3) {
+                Some(if_not_found) if !if_not_found.is_skipped() => if_not_found.as_range_end(),
+                _ => Err(ExcelError::new(ExcelErrorKind::Na)),
+            });
+        };
+        let bounds = args[2]
+            .as_range_end()
+            .and_then(|returned| resolve_reference_bounds(ctx, &returned));
+        Some(
+            bounds.map(|(sheet, start_row, start_col, end_row, end_col)| {
+                let index = index as u32;
+                if vertical {
+                    let row = start_row + index;
+                    ReferenceType::range(
+                        sheet,
+                        Some(row),
+                        Some(start_col),
+                        Some(row),
+                        Some(end_col),
+                    )
+                } else {
+                    let col = start_col + index;
+                    ReferenceType::range(
+                        sheet,
+                        Some(start_row),
+                        Some(col),
+                        Some(end_row),
+                        Some(col),
+                    )
+                }
+            }),
+        )
+    }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        if args.len() < 3 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        }
-        let lookup_value = args[0].value()?.into_literal();
-        if let LiteralValue::Error(ref e) = lookup_value {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                e.clone(),
-            )));
-        }
-        let lookup_view = match args[1].range_view() {
-            Ok(v) => v,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-        let ret_view = match args[2].range_view_unread() {
-            Ok(v) => v,
+        let Located { index, ret_view } = match locate(args, _ctx)? {
+            Ok(located) => located,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
-        let (lookup_rows, lookup_cols) = lookup_view.dims();
-        let (ret_rows, ret_cols) = ret_view.dims();
-
-        // XLOOKUP requires a 1-D lookup array (single row or single column).
-        // If the lookup range is completely empty (used-region trimmed to 0),
-        // fall back to the return range's used-region length and treat missing lookup
-        // cells as Empty.
-        let vertical = if lookup_cols == 1 {
-            true
-        } else if lookup_rows == 1 {
-            false
-        } else if lookup_rows == 0 && lookup_cols == 0 {
-            if ret_cols == 1 {
-                true
-            } else if ret_rows == 1 {
-                false
-            } else {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-        } else {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        };
-
-        // Excel: the return array must span the lookup array's length along the lookup axis
-        // (`XLOOKUP(v,A1:A5,B1:B3)` is #VALUE!). Only checked when neither side is a whole-row /
-        // whole-column reference — those views are trimmed to the sheet's used region, so their
-        // dims are not the declared extents.
-        if !is_open_ended_reference(&args[1]) && !is_open_ended_reference(&args[2]) {
-            let (need, have) = if vertical {
-                (lookup_rows, ret_rows)
-            } else {
-                (lookup_cols, ret_cols)
-            };
-            if need > 0 && need != have {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-        }
-
-        let lookup_len = {
-            let raw = if vertical { lookup_rows } else { lookup_cols };
-            if raw == 0 {
-                if vertical { ret_rows } else { ret_cols }
-            } else {
-                raw
-            }
-        };
-
-        if lookup_len == 0 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Na),
-            )));
-        }
-
-        let match_mode = if args.len() >= 5 {
-            match args[4].value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        let search_mode = if args.len() >= 6 {
-            match args[5].value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 1,
-            }
-        } else {
-            1
-        };
-
-        let wildcard = match_mode == 2;
-
-        let mut found: Option<usize> = None;
-        let needle = lookup_value;
-        let prepared_matcher = PreparedLookupMatcher::new(&needle, wildcard);
-        if match_mode == 3 {
-            found = match regex_lookup_index(
-                &lookup_view,
-                vertical,
-                lookup_len,
-                &needle,
-                search_mode < 0,
-            ) {
-                Ok(found) => found,
-                Err(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-            };
-        } else if match_mode == 0 || wildcard {
-            if match_mode == 0 && search_mode == 1 && lookup_rows > 0 && lookup_cols > 0 {
-                let axis = if vertical {
-                    LookupAxis::ColumnInView(0)
-                } else {
-                    LookupAxis::RowInView(0)
-                };
-                let index = _ctx.get_lookup_index(&lookup_view, axis);
-                let first = |needle: &LiteralValue| match &index {
-                    Some(index) => Ok(index.find_first_exact(needle)),
-                    None => find_exact_index_in_view(&lookup_view, needle, false),
-                };
-                found = first(&needle)?;
-                if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
-                    found = first(&blank)?;
-                }
-            } else if search_mode == 1 && lookup_rows > 0 && lookup_cols > 0 {
-                found = find_exact_index_in_view(&lookup_view, &needle, wildcard)?;
-                if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
-                    found = find_exact_index_in_view(&lookup_view, &blank, false)?;
-                }
-            } else if search_mode == -1 {
-                for i in (0..lookup_len).rev() {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if prepared_matcher.matches(&cand) {
-                        found = Some(i);
-                        break;
-                    }
-                }
-            } else {
-                // Fallback linear scan (also used when the lookup view is empty and
-                // we are treating missing cells as Empty).
-                for i in 0..lookup_len {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if prepared_matcher.matches(&cand) {
-                        found = Some(i);
-                        break;
-                    }
-                }
-            }
-        } else if match_mode == -1 || match_mode == 1 {
-            found = nearest_item(
-                &lookup_view,
-                lookup_len,
-                &needle,
-                match_mode == 1,
-                search_mode,
-                _ctx,
-            )?;
-        } else {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        }
-
-        if let Some(idx) = found {
+        if let Some((idx, vertical)) = index {
             let (ret_rows, ret_cols) = ret_view.dims();
             if ret_rows == 0 || ret_cols == 0 {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Empty));
@@ -531,6 +403,189 @@ impl Function for XLookupFn {
             ExcelError::new(ExcelErrorKind::Na),
         )))
     }
+}
+
+/// Where `XLOOKUP` found its value: the position along the lookup array and whether that array
+/// runs down, or nothing for no match.
+struct Located<'b> {
+    index: Option<(usize, bool)>,
+    ret_view: crate::engine::range_view::RangeView<'b>,
+}
+
+/// The search of `XLOOKUP`. The inner error is the call's own answer.
+fn locate<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    _ctx: &dyn FunctionContext<'b>,
+) -> Result<Result<Located<'b>, ExcelError>, ExcelError> {
+    if args.len() < 3 {
+        return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
+    }
+    let lookup_value = args[0].value()?.into_literal();
+    if let LiteralValue::Error(ref e) = lookup_value {
+        return Ok(Err(e.clone()));
+    }
+    let lookup_view = match args[1].range_view() {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    let ret_view = match args[2].range_view_unread() {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+
+    let (lookup_rows, lookup_cols) = lookup_view.dims();
+    let (ret_rows, ret_cols) = ret_view.dims();
+
+    // XLOOKUP requires a 1-D lookup array (single row or single column).
+    // If the lookup range is completely empty (used-region trimmed to 0),
+    // fall back to the return range's used-region length and treat missing lookup
+    // cells as Empty.
+    let vertical = if lookup_cols == 1 {
+        true
+    } else if lookup_rows == 1 {
+        false
+    } else if lookup_rows == 0 && lookup_cols == 0 {
+        if ret_cols == 1 {
+            true
+        } else if ret_rows == 1 {
+            false
+        } else {
+            return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
+        }
+    } else {
+        return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
+    };
+
+    // Excel: the return array must span the lookup array's length along the lookup axis
+    // (`XLOOKUP(v,A1:A5,B1:B3)` is #VALUE!). Only checked when neither side is a whole-row /
+    // whole-column reference — those views are trimmed to the sheet's used region, so their
+    // dims are not the declared extents.
+    if !is_open_ended_reference(&args[1]) && !is_open_ended_reference(&args[2]) {
+        let (need, have) = if vertical {
+            (lookup_rows, ret_rows)
+        } else {
+            (lookup_cols, ret_cols)
+        };
+        if need > 0 && need != have {
+            return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
+        }
+    }
+
+    let lookup_len = {
+        let raw = if vertical { lookup_rows } else { lookup_cols };
+        if raw == 0 {
+            if vertical { ret_rows } else { ret_cols }
+        } else {
+            raw
+        }
+    };
+
+    if lookup_len == 0 {
+        return Ok(Err(ExcelError::new(ExcelErrorKind::Na)));
+    }
+
+    let match_mode = if args.len() >= 5 {
+        match args[4].value()?.into_literal() {
+            LiteralValue::Int(i) => i,
+            LiteralValue::Number(n) => n as i64,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let search_mode = if args.len() >= 6 {
+        match args[5].value()?.into_literal() {
+            LiteralValue::Int(i) => i,
+            LiteralValue::Number(n) => n as i64,
+            _ => 1,
+        }
+    } else {
+        1
+    };
+
+    let wildcard = match_mode == 2;
+
+    let mut found: Option<usize> = None;
+    let needle = lookup_value;
+    let prepared_matcher = PreparedLookupMatcher::new(&needle, wildcard);
+    if match_mode == 3 {
+        found = match regex_lookup_index(
+            &lookup_view,
+            vertical,
+            lookup_len,
+            &needle,
+            search_mode < 0,
+        ) {
+            Ok(found) => found,
+            Err(e) => {
+                return Ok(Err(e));
+            }
+        };
+    } else if match_mode == 0 || wildcard {
+        if match_mode == 0 && search_mode == 1 && lookup_rows > 0 && lookup_cols > 0 {
+            let axis = if vertical {
+                LookupAxis::ColumnInView(0)
+            } else {
+                LookupAxis::RowInView(0)
+            };
+            let index = _ctx.get_lookup_index(&lookup_view, axis);
+            let first = |needle: &LiteralValue| match &index {
+                Some(index) => Ok(index.find_first_exact(needle)),
+                None => find_exact_index_in_view(&lookup_view, needle, false),
+            };
+            found = first(&needle)?;
+            if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
+                found = first(&blank)?;
+            }
+        } else if search_mode == 1 && lookup_rows > 0 && lookup_cols > 0 {
+            found = find_exact_index_in_view(&lookup_view, &needle, wildcard)?;
+            if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
+                found = find_exact_index_in_view(&lookup_view, &blank, false)?;
+            }
+        } else if search_mode == -1 {
+            for i in (0..lookup_len).rev() {
+                let cand = if vertical {
+                    lookup_view.get_cell(i, 0)
+                } else {
+                    lookup_view.get_cell(0, i)
+                };
+                if prepared_matcher.matches(&cand) {
+                    found = Some(i);
+                    break;
+                }
+            }
+        } else {
+            // Fallback linear scan (also used when the lookup view is empty and
+            // we are treating missing cells as Empty).
+            for i in 0..lookup_len {
+                let cand = if vertical {
+                    lookup_view.get_cell(i, 0)
+                } else {
+                    lookup_view.get_cell(0, i)
+                };
+                if prepared_matcher.matches(&cand) {
+                    found = Some(i);
+                    break;
+                }
+            }
+        }
+    } else if match_mode == -1 || match_mode == 1 {
+        found = nearest_item(
+            &lookup_view,
+            lookup_len,
+            &needle,
+            match_mode == 1,
+            search_mode,
+            _ctx,
+        )?;
+    } else {
+        return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
+    }
+
+    Ok(Ok(Located {
+        index: found.map(|index| (index, vertical)),
+        ret_view,
+    }))
 }
 
 /* ───────────────────────── XMATCH() ───────────────────────── */
