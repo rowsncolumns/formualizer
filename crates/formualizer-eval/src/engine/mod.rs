@@ -811,6 +811,11 @@ pub struct EvalConfig {
     pub arrow_storage_enabled: bool,
     /// Enable delta overlay for Arrow sheets (Phase C)
     pub delta_overlay_enabled: bool,
+    /// How many edited cells a chunk's delta overlay holds before a single-cell write folds it
+    /// into the chunk's base lanes, each fold rebuilding the whole chunk. `None`: more than a
+    /// fiftieth of the chunk's rows, or 1,024. A host that folds the written chunks itself before
+    /// it evaluates raises it, so a write of a whole column is not one rebuild per 655 cells.
+    pub delta_overlay_fold_after: Option<usize>,
 
     /// Mirror formula scalar results into Arrow overlay for Arrow-backed reads
     /// This enables Arrow-only RangeView correctness without Hybrid fallback.
@@ -929,6 +934,7 @@ impl Default for EvalConfig {
             warmup: tuning::WarmupConfig::default(),
             arrow_storage_enabled: true,
             delta_overlay_enabled: true,
+            delta_overlay_fold_after: None,
             write_formula_overlay_enabled: true,
             max_overlay_memory_bytes: None,
             date_system: DateSystem::Excel1900,
@@ -995,6 +1001,13 @@ impl EvalConfig {
     #[inline]
     pub fn with_delta_overlay(mut self, enable: bool) -> Self {
         self.delta_overlay_enabled = enable;
+        self
+    }
+
+    /// See [`EvalConfig::delta_overlay_fold_after`].
+    #[inline]
+    pub fn with_delta_overlay_fold_after(mut self, cells: Option<usize>) -> Self {
+        self.delta_overlay_fold_after = cells;
         self
     }
 
