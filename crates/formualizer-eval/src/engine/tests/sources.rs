@@ -898,3 +898,69 @@ fn external_range_source_is_read_by_value() {
     assert_eq!(engine.get_cell_value("Sheet1", 10, 1), Some(number(6.0)));
     assert_eq!(engine.get_cell_value("Sheet1", 1, 5), Some(number(16.0)));
 }
+
+/// The host answers a blank for a linked cell it has not saved. An array of nothing else is no value
+/// to put over the one the formula was saved with, so the cell stays blank (`None`), where a blank
+/// among the values it does have, or of the formula's own sheet, is the number 0.
+#[test]
+fn an_array_of_source_cells_the_host_has_none_of_stays_blank() {
+    let ctx = SourceCtx::default();
+    let raw = "[1]Sheet1!$A$1:$B$3";
+    let row = |a: LiteralValue, b: LiteralValue| vec![a, b];
+    let (blank, number) = (LiteralValue::Empty, LiteralValue::Number);
+    ctx.set_table(
+        raw,
+        Arc::new(MemTable {
+            headers: vec!["A".into(), "B".into()],
+            data: vec![
+                row(number(42.0), blank.clone()),
+                row(blank.clone(), blank.clone()),
+                row(blank.clone(), number(7.0)),
+            ],
+        }),
+    );
+    let mut engine: Engine<_> = Engine::new(ctx, EvalConfig::default());
+    engine.add_sheet("Sheet1").unwrap();
+    engine.define_source_table(raw, Some(1)).unwrap();
+    // `Rates` reads the source, and `Same` reads it through that name.
+    for (name, reads) in [("Rates", "=[1]Sheet1!$A$1:$B$3"), ("Same", "=Rates")] {
+        engine
+            .define_name(
+                name,
+                NamedDefinition::Formula {
+                    ast: formualizer_parse::parser::parse(reads).unwrap(),
+                    dependencies: Vec::new(),
+                    range_deps: Vec::new(),
+                },
+                NameScope::Workbook,
+            )
+            .unwrap();
+    }
+    for (row, formula) in [
+        (1, "=INDEX([1]Sheet1!$A$1:$B$3,2,0)"),
+        (2, "=INDEX(Rates,2,0)"),
+        (3, "=INDEX(Same,2,0)"),
+        (4, "=INDEX(Rates,1,0)"),
+        (5, "=INDEX(Rates,3,0)"),
+        (6, "=H1:I1"),
+    ] {
+        let formula = formualizer_parse::parser::parse(formula).unwrap();
+        engine.set_cell_formula("Sheet1", row, 1, formula).unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    let shown: Vec<_> = (1..=6)
+        .map(|row| [1, 2].map(|col| engine.get_cell_value("Sheet1", row, col)))
+        .collect();
+    let zero = Some(number(0.0));
+    assert_eq!(
+        shown,
+        [
+            [None, None],
+            [None, None],
+            [None, None],
+            [Some(number(42.0)), zero.clone()],
+            [zero.clone(), Some(number(7.0))],
+            [zero.clone(), zero],
+        ]
+    );
+}

@@ -27100,6 +27100,10 @@ impl<R: EvaluationContext> Engine<R> {
     ///   (`=Z2=""`, `=ISBLANK(Z2)` stay TRUE), as is an explicit `=""`, which is text. So does each
     ///   blank of an array (`=A1:A3`, `=SORT(A1:A3)`): a label a function leaves out of its result
     ///   (GROUPBY / PIVOTBY subtotals) is the empty text.
+    /// - An array of nothing but blanks stays blank where the formula reads a source: the host has
+    ///   none of the cells it asked for (a linked workbook's cells are known only as far as they were
+    ///   saved), which is not the same as a sheet's empty cells. The formula holds no value, and the
+    ///   host keeps the one it has saved.
     /// - An array that is not built for its size ([`crate::array_size`]) is `#SPILL!`, as a built one
     ///   would be, where it would not have fitted from this cell on or a cell there is used.
     /// - An array of too many values to fill the cells with is `#NUM!`, and `#SPILL!` where one of
@@ -27126,6 +27130,15 @@ impl<R: EvaluationContext> Engine<R> {
                             expected_cols: w as u32,
                         }),
                 )
+            }
+            LiteralValue::Array(rows)
+                if rows
+                    .iter()
+                    .flatten()
+                    .all(|value| matches!(value, LiteralValue::Empty))
+                    && self.graph.reads_a_source(vertex_id) =>
+            {
+                LiteralValue::Array(rows)
             }
             LiteralValue::Array(mut rows) => {
                 for value in rows.iter_mut().flatten() {
