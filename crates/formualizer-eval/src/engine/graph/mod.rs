@@ -4197,6 +4197,66 @@ impl DependencyGraph {
         affected.into_iter().collect()
     }
 
+    /// Marks every formula that reads a cell of the rectangle (0-based, inclusive) dirty, with
+    /// all it feeds, for a caller that wrote the values of those cells into the value store and
+    /// not through an edit of each here. A formula that stands in the rectangle was not written:
+    /// it is marked where it reads one of the cells. Answers how many were marked.
+    ///
+    /// At once, inside a deferred-dirty scope too: the sources are values, and an edit later in
+    /// the scope is a source of its own.
+    pub fn mark_readers_of_rect_dirty(
+        &mut self,
+        sheet_id: SheetId,
+        (start_row, start_col): (u32, u32),
+        (end_row, end_col): (u32, u32),
+    ) -> usize {
+        if start_row > end_row || start_col > end_col {
+            return 0;
+        }
+        self.prepare_sheet_index_for_query(sheet_id);
+        let mut to_visit = self
+            .collect_range_dependents_for_rect(sheet_id, start_row, start_col, end_row, end_col);
+        for source in self.vertices_in_region(sheet_id, start_row, end_row, start_col, end_col) {
+            if !matches!(
+                self.store.kind(source),
+                VertexKind::Cell | VertexKind::Empty
+            ) {
+                continue;
+            }
+            self.push_dependents(source, &mut to_visit);
+        }
+        // By level, so that the ranges over a column of formulas are looked for once.
+        let mut marked: FxHashSet<VertexId> = FxHashSet::default();
+        while !to_visit.is_empty() {
+            let mut next = Vec::new();
+            let mut rects = DenseSourceRects::default();
+            for id in std::mem::take(&mut to_visit) {
+                if !marked.insert(id) {
+                    continue;
+                }
+                self.dirty_propagation_visits += 1;
+                self.store.set_dirty(id, true);
+                self.push_dependents(id, &mut next);
+                rects.push_cell_source(self, id);
+            }
+            rects.collect_range_dependents(self, &mut next);
+            to_visit = next;
+        }
+        self.formula_dirty.legacy_extend(marked.iter().copied());
+        marked.len()
+    }
+
+    /// Adds the vertices that read `id` itself, by its address or a name of it, to `to_visit`.
+    fn push_dependents(&self, id: VertexId, to_visit: &mut Vec<VertexId>) {
+        match self.dependents_slice(id) {
+            Some(dependents) => to_visit.extend_from_slice(dependents),
+            None => to_visit.extend(self.get_dependents(id)),
+        }
+        if let Some(names) = self.cell_to_name_dependents.get(&id) {
+            to_visit.extend(names.iter().copied());
+        }
+    }
+
     fn collect_range_dependents_for_vertex(&self, vertex_id: VertexId) -> Vec<VertexId> {
         match self.store.kind(vertex_id) {
             VertexKind::Cell

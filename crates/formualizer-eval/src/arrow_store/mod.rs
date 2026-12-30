@@ -12,6 +12,8 @@ use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashMap};
 
+pub(crate) mod value_move;
+
 /// Compact type tag per row (UInt8 backing)
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
