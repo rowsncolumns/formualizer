@@ -187,6 +187,7 @@ mod narrow_recalculation;
 mod range_operator_ends;
 mod reference_only_args_cycle;
 mod regression_pairwise_blanks;
+mod results_kept_over_shifts;
 mod scc_iterate;
 mod scc_runtime_cycles;
 mod scc_runtime_property;

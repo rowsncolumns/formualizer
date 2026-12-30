@@ -225,6 +225,19 @@ impl<T: Clone + Eq + std::hash::Hash> IntervalTree<T> {
         }
     }
 
+    /// Move every interval that starts at or after `from` to where `to` puts its two ends. `to`
+    /// keeps the order of what it moves, and moves nothing onto an interval that stays.
+    pub fn shift_from(&mut self, from: u32, to: impl Fn(u32) -> u32) {
+        let tail = self.map.split_off(&from);
+        // In order and past what stays: each goes to the end of the map.
+        self.map.extend(tail.into_iter().map(|(low, mut nodes)| {
+            for node in &mut nodes {
+                node.high = to(node.high);
+            }
+            (to(low), nodes)
+        }));
+    }
+
     /// Bulk build optimization for a collection of point intervals [x,x].
     pub fn bulk_build_points(&mut self, mut items: Vec<(u32, HashSet<T>)>) {
         if !self.is_empty() {

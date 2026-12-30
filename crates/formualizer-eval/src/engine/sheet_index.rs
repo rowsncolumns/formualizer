@@ -170,6 +170,17 @@ impl SheetIndex {
         self.add_vertex(new_coord, vertex_id);
     }
 
+    /// Every vertex on a row (`rows`) or column from `from` on goes to the line `to` gives its
+    /// own: an edit that moves whole lines moves each line's set of vertices, not each vertex.
+    pub(crate) fn shift_lines(&mut self, rows: bool, from: u32, to: impl Fn(u32) -> u32) {
+        let tree = if rows {
+            &mut self.row_tree
+        } else {
+            &mut self.col_tree
+        };
+        tree.shift_from(from, to);
+    }
+
     fn record_coordinate_visits(&self, count: usize) {
         #[cfg(test)]
         self.query_coordinate_nodes_visited

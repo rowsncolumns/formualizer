@@ -873,7 +873,9 @@ pub struct EvalConfig {
     ///   when an input of its came out changed, and an array that spills the same values over the
     ///   same cells again leaves its readers alone. The volatile formulas themselves are always
     ///   evaluated;
-    /// - a deleted sheet dirties what read it, not every formula of the workbook.
+    /// - a deleted sheet dirties what read it, not every formula of the workbook;
+    /// - a row or column put in or taken out leaves the result of a formula that reads the same
+    ///   cells after it (`=E5*F5`, now `=E6*F6`).
     pub narrow_recalculation: bool,
 
     /// Excel's Manual calculation mode, as `INFO("recalc")` reports it. The host decides when to

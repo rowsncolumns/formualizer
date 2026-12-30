@@ -3,6 +3,7 @@ pub mod ast;
 pub(crate) mod canonical;
 pub mod data_store;
 pub mod error_arena;
+pub(crate) mod line_shift;
 /// Arena-based storage for values and AST nodes
 /// Phase 1 of the SoA implementation plan
 pub mod scalar;

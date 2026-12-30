@@ -14999,6 +14999,12 @@ where
         Ok(())
     }
 
+    /// May a row or column edit leave the result of a formula that reads the same cells after it
+    /// ([`EvalConfig::narrow_recalculation`])? Not where a formula has no vertex of its own.
+    fn keeps_results_over_shifts(&self) -> bool {
+        self.config.narrow_recalculation && self.config.formula_plane_mode == FormulaPlaneMode::Off
+    }
+
     /// Insert rows (1-based) and mirror into Arrow store when enabled
     pub fn insert_rows(
         &mut self,
@@ -15023,16 +15029,22 @@ where
             count,
         };
         self.demote_spans_for_structural_op(op, affected_region)?;
+        let keep_results = self.keeps_results_over_shifts();
         let summary = {
             let mut editor = VertexEditor::new(&mut self.graph);
+            if keep_results {
+                editor = editor.keep_results();
+            }
             editor.insert_rows(sheet_id, before0, count)?
         };
         if let Some(asheet) = self.arrow_sheets.sheet_mut(sheet) {
             let before0 = before0 as usize;
             asheet.insert_rows(before0, count as usize);
         }
-        self.mark_moved_formula_vertices_dirty(&summary);
-        self.clear_computed_overlay_after_row(sheet, before0 as usize);
+        if !summary.results_kept {
+            self.mark_moved_formula_vertices_dirty(&summary);
+            self.clear_computed_overlay_after_row(sheet, before0 as usize);
+        }
         self.shift_row_visibility_insert(sheet_id, before0, count);
         self.record_formula_plane_structural_change(StructuralScope::Region(affected_region));
         self.mark_topology_edited();
@@ -15063,16 +15075,22 @@ where
             count,
         };
         self.demote_spans_for_structural_op(op, affected_region)?;
+        let keep_results = self.keeps_results_over_shifts();
         let summary = {
             let mut editor = VertexEditor::new(&mut self.graph);
+            if keep_results {
+                editor = editor.keep_results();
+            }
             editor.delete_rows(sheet_id, start0, count)?
         };
         if let Some(asheet) = self.arrow_sheets.sheet_mut(sheet) {
             let start0 = start0 as usize;
             asheet.delete_rows(start0, count as usize);
         }
-        self.mark_moved_formula_vertices_dirty(&summary);
-        self.clear_computed_overlay_after_row(sheet, start0 as usize);
+        if !summary.results_kept {
+            self.mark_moved_formula_vertices_dirty(&summary);
+            self.clear_computed_overlay_after_row(sheet, start0 as usize);
+        }
         self.shift_row_visibility_delete(sheet_id, start0, count);
         self.record_formula_plane_structural_change(StructuralScope::Region(affected_region));
         self.mark_topology_edited();
@@ -15108,16 +15126,22 @@ where
             count,
         };
         self.demote_spans_for_structural_op(op, affected_region)?;
+        let keep_results = self.keeps_results_over_shifts();
         let summary = {
             let mut editor = VertexEditor::new(&mut self.graph);
+            if keep_results {
+                editor = editor.keep_results();
+            }
             editor.insert_columns(sheet_id, before0, count)?
         };
         if let Some(asheet) = self.arrow_sheets.sheet_mut(sheet) {
             let before0 = before0 as usize;
             asheet.insert_columns(before0, count as usize);
         }
-        self.mark_moved_formula_vertices_dirty(&summary);
-        self.clear_computed_overlay_after_col(sheet, before0 as usize);
+        if !summary.results_kept {
+            self.mark_moved_formula_vertices_dirty(&summary);
+            self.clear_computed_overlay_after_col(sheet, before0 as usize);
+        }
         self.record_formula_plane_structural_change(StructuralScope::Region(affected_region));
         self.mark_topology_edited();
         Ok(summary)
@@ -15152,16 +15176,22 @@ where
             count,
         };
         self.demote_spans_for_structural_op(op, affected_region)?;
+        let keep_results = self.keeps_results_over_shifts();
         let summary = {
             let mut editor = VertexEditor::new(&mut self.graph);
+            if keep_results {
+                editor = editor.keep_results();
+            }
             editor.delete_columns(sheet_id, start0, count)?
         };
         if let Some(asheet) = self.arrow_sheets.sheet_mut(sheet) {
             let start0 = start0 as usize;
             asheet.delete_columns(start0, count as usize);
         }
-        self.mark_moved_formula_vertices_dirty(&summary);
-        self.clear_computed_overlay_after_col(sheet, start0 as usize);
+        if !summary.results_kept {
+            self.mark_moved_formula_vertices_dirty(&summary);
+            self.clear_computed_overlay_after_col(sheet, start0 as usize);
+        }
         self.record_formula_plane_structural_change(StructuralScope::Region(affected_region));
         self.mark_topology_edited();
         Ok(summary)
@@ -17351,6 +17381,19 @@ where
         let er0 = er.saturating_sub(1) as usize;
         let ec0 = ec.saturating_sub(1) as usize;
         asheet.range_view(sr0, sc0, er0, ec0)
+    }
+
+    /// Does the cell hold a formula? What [`Self::get_cell`] answers, without a copy of the formula.
+    pub fn holds_formula(&self, sheet: &str, row: u32, col: u32) -> bool {
+        if self.config.formula_plane_mode != FormulaPlaneMode::Off {
+            return matches!(self.get_cell(sheet, row, col), Some((Some(_), _)));
+        }
+        self.graph.sheet_id(sheet).is_some_and(|sheet_id| {
+            let cell = CellRef::new(sheet_id, Coord::from_excel(row, col, true, true));
+            self.graph
+                .get_vertex_for_cell(&cell)
+                .is_some_and(|id| self.graph.vertex_has_formula(id))
+        })
     }
 
     /// Get formula AST (if any) and current stored value for a cell

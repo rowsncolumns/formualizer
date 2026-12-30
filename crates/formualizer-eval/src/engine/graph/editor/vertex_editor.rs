@@ -1,4 +1,5 @@
 use crate::SheetId;
+use crate::engine::arena::line_shift::LineShift;
 use crate::engine::graph::DependencyGraph;
 use crate::engine::graph::editor::reference_adjuster::{
     MoveReferenceAdjuster, ReferenceAdjuster, RelativeReferenceAdjuster, ShiftOperation,
@@ -87,6 +88,10 @@ pub struct ShiftSummary {
     pub vertices_deleted: Vec<VertexId>,
     pub references_adjusted: usize,
     pub formulas_updated: usize,
+    /// The formulas that read the same cells after the edit kept their results, and what may
+    /// answer otherwise was marked dirty with all that reads it: the caller drops no result and
+    /// marks nothing. `false`: every formula that moved is to be evaluated again.
+    pub results_kept: bool,
 }
 
 /// Summary of range operations
@@ -214,6 +219,7 @@ pub struct VertexEditor<'g> {
     change_logger: Option<&'g mut dyn ChangeLogger>,
     spill_value_reader: Option<&'g dyn SpillValueReader>,
     batch_mode: bool,
+    keep_results: bool,
 }
 
 impl<'g> VertexEditor<'g> {
@@ -224,6 +230,7 @@ impl<'g> VertexEditor<'g> {
             change_logger: None,
             spill_value_reader: None,
             batch_mode: false,
+            keep_results: false,
         }
     }
 
@@ -237,6 +244,7 @@ impl<'g> VertexEditor<'g> {
             change_logger: Some(logger as &'g mut dyn ChangeLogger),
             spill_value_reader: None,
             batch_mode: false,
+            keep_results: false,
         }
     }
 
@@ -251,7 +259,16 @@ impl<'g> VertexEditor<'g> {
             change_logger: Some(logger as &'g mut dyn ChangeLogger),
             spill_value_reader: Some(spill_value_reader),
             batch_mode: false,
+            keep_results: false,
         }
+    }
+
+    /// Let a row or column edit keep the result of each formula that reads the same cells after
+    /// it (see [`ShiftSummary::results_kept`]). An edit that is logged, or of a sheet an array
+    /// stands spilled on, keeps none.
+    pub(crate) fn keep_results(mut self) -> Self {
+        self.keep_results = true;
+        self
     }
 
     /// Start batch mode to defer expensive operations until commit
@@ -866,6 +883,124 @@ impl<'g> VertexEditor<'g> {
         true
     }
 
+    /// Move each of `vertices` to where `op` leaves its line.
+    fn shift_vertices(
+        &mut self,
+        vertices: Vec<(VertexId, AbsCoord)>,
+        op: &ShiftOperation,
+        summary: &mut ShiftSummary,
+    ) -> Result<(), EditorError> {
+        let shift = LineShift::from(op);
+        summary.results_kept =
+            self.keep_results && !self.has_logger() && !self.graph.sheet_has_spills(shift.sheet);
+        if summary.results_kept {
+            self.graph.shift_vertices(&vertices, &shift);
+        } else {
+            for &(id, old_coord) in &vertices {
+                let new_coord = if shift.rows {
+                    AbsCoord::new(shift.moved(old_coord.row()), old_coord.col())
+                } else {
+                    AbsCoord::new(old_coord.row(), shift.moved(old_coord.col()))
+                };
+                if self.has_logger() {
+                    self.log_change(ChangeEvent::VertexMoved {
+                        id,
+                        sheet_id: shift.sheet,
+                        old_coord,
+                        new_coord,
+                    });
+                }
+                self.move_vertex(id, new_coord)?;
+            }
+        }
+        summary
+            .vertices_moved
+            .extend(vertices.into_iter().map(|(id, _)| id));
+        Ok(())
+    }
+
+    /// Give every formula the text `op` leaves it. Only references that resolve to the shifted
+    /// sheet move: sheet-qualified refs by name, unqualified refs via the formula's own sheet.
+    ///
+    /// Where results are kept ([`ShiftSummary::results_kept`]), returns what may answer
+    /// otherwise after the edit; its readers are yet to be marked. Empty in the general way,
+    /// which marks each formula here and leaves the ones that only moved to the caller.
+    fn shift_formulas(
+        &mut self,
+        op: &ShiftOperation,
+        summary: &mut ShiftSummary,
+    ) -> Result<Vec<VertexId>, EditorError> {
+        let shift = LineShift::from(op);
+        let adjuster = ReferenceAdjuster::new();
+        let op_sheet_name = self.graph.sheet_reg().name(shift.sheet).to_string();
+        let formula_vertices: Vec<VertexId> = self.graph.vertices_with_formulas().collect();
+        let mut stale = Vec::new();
+
+        for id in formula_vertices {
+            if summary.results_kept
+                && let Some(changed) = self.graph.keep_formula_over_shift(id, &shift)?
+            {
+                summary.formulas_updated += usize::from(changed);
+                continue;
+            }
+            let scope = StructuralShiftScope {
+                formula_sheet_id: self.graph.get_sheet_id(id),
+                op_sheet_name: &op_sheet_name,
+            };
+            let Some(ast) = self.get_formula_ast(id) else {
+                continue;
+            };
+            let may_answer_otherwise =
+                if let Some(adjusted) = adjuster.adjust_ast_if_changed_scoped(&ast, op, &scope) {
+                    if self.has_logger() {
+                        self.log_change(ChangeEvent::FormulaAdjusted {
+                            id,
+                            addr: self.graph.get_cell_ref_for_vertex(id),
+                            old_ast: ast.clone(),
+                            new_ast: adjusted.clone(),
+                        });
+                    }
+                    self.graph.update_vertex_formula(id, adjusted)?;
+                    summary.formulas_updated += 1;
+                    true
+                } else {
+                    // Text unchanged but the cells it reads moved under it (a whole-column
+                    // `B:B` under a row insert, a range the delete shrank back onto the same
+                    // address): the stripe/range edges don't fire for a geometric shift, so the
+                    // formula would keep its pre-edit cached value.
+                    adjuster.ast_touches_shift(&ast, op, &scope)
+                };
+            if may_answer_otherwise {
+                self.graph.mark_vertex_dirty(id);
+            }
+            if summary.results_kept
+                && (may_answer_otherwise || self.answers_by_its_place(id, &ast, &shift))
+            {
+                stale.push(id);
+            }
+        }
+        if summary.results_kept {
+            stale.extend(self.graph.names_over(&summary.vertices_moved));
+        }
+        Ok(stale)
+    }
+
+    /// After the edit: may a formula whose text it left alone, and whose cells and ranges stand
+    /// clear of it, answer otherwise all the same? One that moved may (`=ROW()`), and one that
+    /// reads through a name, a table or a cell it works out for itself.
+    fn answers_by_its_place(&self, id: VertexId, ast: &ASTNode, shift: &LineShift) -> bool {
+        use formualizer_parse::parser::ReferenceType;
+        let line = |at: AbsCoord| if shift.rows { at.row() } else { at.col() };
+        // The first line that moved, where it stands now.
+        let moved_to = shift.moved(shift.first_moved());
+        (self.graph.get_sheet_id(id) == shift.sheet && line(self.graph.get_coord(id)) >= moved_to)
+            || self.graph.reads_cells_it_works_out(id)
+            || ast
+                .get_dependencies()
+                .iter()
+                .any(|r| !matches!(r, ReferenceType::Cell { .. } | ReferenceType::Range { .. }))
+    }
+
     /// Insert rows at the specified position, shifting existing rows down
     pub fn insert_rows(
         &mut self,
@@ -877,6 +1012,11 @@ impl<'g> VertexEditor<'g> {
             return Ok(ShiftSummary::default());
         }
 
+        let op = ShiftOperation::InsertRows {
+            sheet_id,
+            before,
+            count,
+        };
         let mut summary = ShiftSummary::default();
 
         // Begin batch for efficiency
@@ -902,61 +1042,10 @@ impl<'g> VertexEditor<'g> {
             ));
         }
         // 2. Shift vertices down (emit VertexMoved)
-        for (id, old_coord) in vertices_to_shift {
-            let new_coord = AbsCoord::new(old_coord.row() + count, old_coord.col());
-            if self.has_logger() {
-                self.log_change(ChangeEvent::VertexMoved {
-                    id,
-                    sheet_id,
-                    old_coord,
-                    new_coord,
-                });
-            }
-            self.move_vertex(id, new_coord)?;
-            summary.vertices_moved.push(id);
-        }
+        self.shift_vertices(vertices_to_shift, &op, &mut summary)?;
 
         // 3. Adjust formulas using ReferenceAdjuster
-        let op = ShiftOperation::InsertRows {
-            sheet_id,
-            before,
-            count,
-        };
-        let adjuster = ReferenceAdjuster::new();
-        let op_sheet_name = self.graph.sheet_reg().name(sheet_id).to_string();
-
-        // Get all formulas and adjust them. Only references that resolve to
-        // the shifted sheet move: sheet-qualified refs by name, unqualified
-        // refs via the formula's own sheet.
-        let formula_vertices: Vec<VertexId> = self.graph.vertices_with_formulas().collect();
-
-        for id in formula_vertices {
-            let scope = StructuralShiftScope {
-                formula_sheet_id: self.graph.get_sheet_id(id),
-                op_sheet_name: &op_sheet_name,
-            };
-            if let Some(ast) = self.get_formula_ast(id) {
-                if let Some(adjusted) = adjuster.adjust_ast_if_changed_scoped(&ast, &op, &scope) {
-                    if self.has_logger() {
-                        self.log_change(ChangeEvent::FormulaAdjusted {
-                            id,
-                            addr: self.graph.get_cell_ref_for_vertex(id),
-                            old_ast: ast.clone(),
-                            new_ast: adjusted.clone(),
-                        });
-                    }
-                    self.graph.update_vertex_formula(id, adjusted)?;
-                    self.graph.mark_vertex_dirty(id);
-                    summary.formulas_updated += 1;
-                } else if adjuster.ast_touches_shift(&ast, &op, &scope) {
-                    // Text unchanged but the cells it reads moved under it (a whole-column
-                    // `B:B` under a row insert, a range the delete shrank back onto the same
-                    // address): the stripe/range edges don't fire for a geometric shift, so the
-                    // formula would keep its pre-edit cached value.
-                    self.graph.mark_vertex_dirty(id);
-                }
-            }
-        }
+        let stale = self.shift_formulas(&op, &mut summary)?;
 
         // 4. Adjust named ranges
         let old_names = if self.has_logger() {
@@ -987,6 +1076,8 @@ impl<'g> VertexEditor<'g> {
         }
 
         self.commit_batch();
+        // With the edges settled: whatever reads a formula that may answer otherwise.
+        self.graph.mark_dirty_many(&stale);
 
         Ok(summary)
     }
@@ -1002,6 +1093,11 @@ impl<'g> VertexEditor<'g> {
             return Ok(ShiftSummary::default());
         }
 
+        let op = ShiftOperation::DeleteRows {
+            sheet_id,
+            start,
+            count,
+        };
         let mut summary = ShiftSummary::default();
 
         self.begin_batch();
@@ -1040,58 +1136,10 @@ impl<'g> VertexEditor<'g> {
             })
             .collect();
 
-        for (id, old_coord) in vertices_to_shift {
-            let new_coord = AbsCoord::new(old_coord.row() - count, old_coord.col());
-            if self.has_logger() {
-                self.log_change(ChangeEvent::VertexMoved {
-                    id,
-                    sheet_id,
-                    old_coord,
-                    new_coord,
-                });
-            }
-            self.move_vertex(id, new_coord)?;
-            summary.vertices_moved.push(id);
-        }
+        self.shift_vertices(vertices_to_shift, &op, &mut summary)?;
 
         // 3. Adjust formulas
-        let op = ShiftOperation::DeleteRows {
-            sheet_id,
-            start,
-            count,
-        };
-        let adjuster = ReferenceAdjuster::new();
-        let op_sheet_name = self.graph.sheet_reg().name(sheet_id).to_string();
-
-        let formula_vertices: Vec<VertexId> = self.graph.vertices_with_formulas().collect();
-
-        for id in formula_vertices {
-            let scope = StructuralShiftScope {
-                formula_sheet_id: self.graph.get_sheet_id(id),
-                op_sheet_name: &op_sheet_name,
-            };
-            if let Some(ast) = self.get_formula_ast(id) {
-                if let Some(adjusted) = adjuster.adjust_ast_if_changed_scoped(&ast, &op, &scope) {
-                    if self.has_logger() {
-                        self.log_change(ChangeEvent::FormulaAdjusted {
-                            id,
-                            addr: self.graph.get_cell_ref_for_vertex(id),
-                            old_ast: ast.clone(),
-                            new_ast: adjusted.clone(),
-                        });
-                    }
-                    self.graph.update_vertex_formula(id, adjusted)?;
-                    self.graph.mark_vertex_dirty(id);
-                    summary.formulas_updated += 1;
-                } else if adjuster.ast_touches_shift(&ast, &op, &scope) {
-                    // Text unchanged but the cells it reads moved under it (a whole-column
-                    // `B:B` under a row insert, a range the delete shrank back onto the same
-                    // address): the stripe/range edges don't fire for a geometric shift, so the
-                    // formula would keep its pre-edit cached value.
-                    self.graph.mark_vertex_dirty(id);
-                }
-            }
-        }
+        let stale = self.shift_formulas(&op, &mut summary)?;
 
         // 4. Adjust named ranges
         let old_names = if self.has_logger() {
@@ -1122,6 +1170,8 @@ impl<'g> VertexEditor<'g> {
         }
 
         self.commit_batch();
+        // With the edges settled: whatever reads a formula that may answer otherwise.
+        self.graph.mark_dirty_many(&stale);
 
         Ok(summary)
     }
@@ -1137,6 +1187,11 @@ impl<'g> VertexEditor<'g> {
             return Ok(ShiftSummary::default());
         }
 
+        let op = ShiftOperation::InsertColumns {
+            sheet_id,
+            before,
+            count,
+        };
         let mut summary = ShiftSummary::default();
 
         // Begin batch for efficiency
@@ -1162,61 +1217,10 @@ impl<'g> VertexEditor<'g> {
             ));
         }
         // 2. Shift vertices right (emit VertexMoved)
-        for (id, old_coord) in vertices_to_shift {
-            let new_coord = AbsCoord::new(old_coord.row(), old_coord.col() + count);
-            if self.has_logger() {
-                self.log_change(ChangeEvent::VertexMoved {
-                    id,
-                    sheet_id,
-                    old_coord,
-                    new_coord,
-                });
-            }
-            self.move_vertex(id, new_coord)?;
-            summary.vertices_moved.push(id);
-        }
+        self.shift_vertices(vertices_to_shift, &op, &mut summary)?;
 
         // 3. Adjust formulas using ReferenceAdjuster
-        let op = ShiftOperation::InsertColumns {
-            sheet_id,
-            before,
-            count,
-        };
-        let adjuster = ReferenceAdjuster::new();
-        let op_sheet_name = self.graph.sheet_reg().name(sheet_id).to_string();
-
-        // Get all formulas and adjust them. Only references that resolve to
-        // the shifted sheet move: sheet-qualified refs by name, unqualified
-        // refs via the formula's own sheet.
-        let formula_vertices: Vec<VertexId> = self.graph.vertices_with_formulas().collect();
-
-        for id in formula_vertices {
-            let scope = StructuralShiftScope {
-                formula_sheet_id: self.graph.get_sheet_id(id),
-                op_sheet_name: &op_sheet_name,
-            };
-            if let Some(ast) = self.get_formula_ast(id) {
-                if let Some(adjusted) = adjuster.adjust_ast_if_changed_scoped(&ast, &op, &scope) {
-                    if self.has_logger() {
-                        self.log_change(ChangeEvent::FormulaAdjusted {
-                            id,
-                            addr: self.graph.get_cell_ref_for_vertex(id),
-                            old_ast: ast.clone(),
-                            new_ast: adjusted.clone(),
-                        });
-                    }
-                    self.graph.update_vertex_formula(id, adjusted)?;
-                    self.graph.mark_vertex_dirty(id);
-                    summary.formulas_updated += 1;
-                } else if adjuster.ast_touches_shift(&ast, &op, &scope) {
-                    // Text unchanged but the cells it reads moved under it (a whole-column
-                    // `B:B` under a row insert, a range the delete shrank back onto the same
-                    // address): the stripe/range edges don't fire for a geometric shift, so the
-                    // formula would keep its pre-edit cached value.
-                    self.graph.mark_vertex_dirty(id);
-                }
-            }
-        }
+        let stale = self.shift_formulas(&op, &mut summary)?;
 
         // 4. Adjust named ranges
         let old_names = if self.has_logger() {
@@ -1247,6 +1251,8 @@ impl<'g> VertexEditor<'g> {
         }
 
         self.commit_batch();
+        // With the edges settled: whatever reads a formula that may answer otherwise.
+        self.graph.mark_dirty_many(&stale);
 
         Ok(summary)
     }
@@ -1262,6 +1268,11 @@ impl<'g> VertexEditor<'g> {
             return Ok(ShiftSummary::default());
         }
 
+        let op = ShiftOperation::DeleteColumns {
+            sheet_id,
+            start,
+            count,
+        };
         let mut summary = ShiftSummary::default();
 
         self.begin_batch();
@@ -1300,58 +1311,10 @@ impl<'g> VertexEditor<'g> {
             })
             .collect();
 
-        for (id, old_coord) in vertices_to_shift {
-            let new_coord = AbsCoord::new(old_coord.row(), old_coord.col() - count);
-            if self.has_logger() {
-                self.log_change(ChangeEvent::VertexMoved {
-                    id,
-                    sheet_id,
-                    old_coord,
-                    new_coord,
-                });
-            }
-            self.move_vertex(id, new_coord)?;
-            summary.vertices_moved.push(id);
-        }
+        self.shift_vertices(vertices_to_shift, &op, &mut summary)?;
 
         // 3. Adjust formulas
-        let op = ShiftOperation::DeleteColumns {
-            sheet_id,
-            start,
-            count,
-        };
-        let adjuster = ReferenceAdjuster::new();
-        let op_sheet_name = self.graph.sheet_reg().name(sheet_id).to_string();
-
-        let formula_vertices: Vec<VertexId> = self.graph.vertices_with_formulas().collect();
-
-        for id in formula_vertices {
-            let scope = StructuralShiftScope {
-                formula_sheet_id: self.graph.get_sheet_id(id),
-                op_sheet_name: &op_sheet_name,
-            };
-            if let Some(ast) = self.get_formula_ast(id) {
-                if let Some(adjusted) = adjuster.adjust_ast_if_changed_scoped(&ast, &op, &scope) {
-                    if self.has_logger() {
-                        self.log_change(ChangeEvent::FormulaAdjusted {
-                            id,
-                            addr: self.graph.get_cell_ref_for_vertex(id),
-                            old_ast: ast.clone(),
-                            new_ast: adjusted.clone(),
-                        });
-                    }
-                    self.graph.update_vertex_formula(id, adjusted)?;
-                    self.graph.mark_vertex_dirty(id);
-                    summary.formulas_updated += 1;
-                } else if adjuster.ast_touches_shift(&ast, &op, &scope) {
-                    // Text unchanged but the cells it reads moved under it (a whole-column
-                    // `B:B` under a row insert, a range the delete shrank back onto the same
-                    // address): the stripe/range edges don't fire for a geometric shift, so the
-                    // formula would keep its pre-edit cached value.
-                    self.graph.mark_vertex_dirty(id);
-                }
-            }
-        }
+        let stale = self.shift_formulas(&op, &mut summary)?;
 
         // 4. Adjust named ranges
         let old_names = if self.has_logger() {
@@ -1382,6 +1345,8 @@ impl<'g> VertexEditor<'g> {
         }
 
         self.commit_batch();
+        // With the edges settled: whatever reads a formula that may answer otherwise.
+        self.graph.mark_dirty_many(&stale);
 
         Ok(summary)
     }
