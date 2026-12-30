@@ -314,6 +314,10 @@ impl DataStore {
         self.asts.resolve_string(id)
     }
 
+    pub(super) fn asts_mut(&mut self) -> &mut AstArena {
+        &mut self.asts
+    }
+
     pub(crate) fn ast_strings(&self) -> &StringInterner {
         self.asts.strings()
     }

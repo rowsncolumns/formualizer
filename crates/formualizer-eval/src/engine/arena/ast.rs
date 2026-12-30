@@ -357,6 +357,22 @@ impl AstArena {
         })
     }
 
+    /// [`Self::insert_function`] for a name the arena holds already.
+    pub(crate) fn insert_function_named(
+        &mut self,
+        name_id: StringId,
+        args: Vec<AstNodeId>,
+    ) -> AstNodeId {
+        let args_offset = self.function_args.len() as u32;
+        let args_count = args.len() as u16;
+        self.function_args.extend(args);
+        self.insert(AstNodeData::Function {
+            name_id,
+            args_offset,
+            args_count,
+        })
+    }
+
     /// Insert an array literal node
     pub fn insert_array(&mut self, rows: u16, cols: u16, elements: Vec<AstNodeId>) -> AstNodeId {
         assert_eq!(

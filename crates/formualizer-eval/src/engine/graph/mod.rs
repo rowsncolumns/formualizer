@@ -38,6 +38,7 @@ mod sources;
 mod tables;
 pub use tables::TableEntry;
 
+use super::arena::line_shift::LineShift;
 use super::arena::{AstNodeId, DataStore, ValueRef};
 use super::delta_edges::CsrMutableEdges;
 use super::ingest_pipeline::{DependencyPlanRow, FormulaAstInput};
@@ -4695,6 +4696,109 @@ impl DependencyGraph {
         if let Some(index) = self.sheet_indexes.get_mut(&sheet_id) {
             index.update_vertex(old, new, id);
         }
+    }
+
+    /// Put each vertex of `moved`, all of the edited sheet from the first line `shift` moves on,
+    /// where the edit leaves it: its own coordinate, its cell and the sheet's spatial index.
+    /// Nothing is marked dirty.
+    pub(crate) fn shift_vertices(&mut self, moved: &[(VertexId, AbsCoord)], shift: &LineShift) {
+        // Out of the cell map first: a cell moved onto one still to move would take its place.
+        // A vertex that is no cell's (a name's) stays out of it.
+        let of_a_cell: Vec<bool> = moved
+            .iter()
+            .map(|&(id, _)| {
+                let cell = self.get_cell_ref_for_vertex(id);
+                cell.is_some_and(|cell| self.cell_to_vertex.remove(&cell).is_some())
+            })
+            .collect();
+        for (&(id, at), of_a_cell) in moved.iter().zip(of_a_cell) {
+            let to = if shift.rows {
+                AbsCoord::new(shift.moved(at.row()), at.col())
+            } else {
+                AbsCoord::new(at.row(), shift.moved(at.col()))
+            };
+            self.store.set_coord(id, to);
+            self.edges.update_coord(id, to);
+            if of_a_cell {
+                let cell = CellRef::new(shift.sheet, Coord::new(to.row(), to.col(), true, true));
+                self.cell_to_vertex.insert(cell, id);
+            }
+        }
+        if let Some(index) = self.sheet_indexes.get_mut(&shift.sheet) {
+            index.shift_lines(shift.rows, shift.first_moved(), |line| shift.moved(line));
+        }
+    }
+
+    /// After [`Self::shift_vertices`]: give the formula of `id` the text the edit leaves it, when
+    /// it reads the same cells as before ([`DataStore::formula_with_the_same_cells`]). Its result
+    /// stands, and it is not marked dirty. `None`: it is another formula, left as it was;
+    /// otherwise whether its text changed.
+    pub(crate) fn keep_formula_over_shift(
+        &mut self,
+        id: VertexId,
+        shift: &LineShift,
+    ) -> Result<Option<bool>, ExcelError> {
+        let own = self.store.sheet_id(id);
+        let Some(&held) = self.vertex_formulas.get(&id) else {
+            return Ok(None);
+        };
+        // An array's place on the sheet is part of its answer.
+        if self.spill_anchor_to_cells.contains_key(&id)
+            || self.vertex_to_names.contains_key(&id)
+            || self.store.kind(id) != VertexKind::FormulaScalar
+        {
+            return Ok(None);
+        }
+        let Some(shifted) = self
+            .data_store
+            .formula_with_the_same_cells(held, own, shift)
+        else {
+            return Ok(None);
+        };
+        if shifted.ranges_moved {
+            // The edges of a range are to places: bound again where it stands now.
+            let Some(ast) = self.data_store.retrieve_ast(shifted.id, &self.sheet_reg) else {
+                return Ok(None);
+            };
+            self.update_vertex_formula(id, ast)?;
+        } else if shifted.id != held {
+            self.vertex_formulas.insert(id, shifted.id);
+        }
+        Ok(Some(shifted.id != held))
+    }
+
+    /// The names over a cell of `cells`.
+    pub(crate) fn names_over(&self, cells: &[VertexId]) -> Vec<VertexId> {
+        if self.named_ranges.is_empty() && self.sheet_named_ranges.is_empty() {
+            return Vec::new();
+        }
+        let is_name = |id: &VertexId| {
+            matches!(
+                self.store.kind(*id),
+                VertexKind::NamedScalar | VertexKind::NamedArray
+            )
+        };
+        let mut names = FxHashSet::default();
+        for cell in cells {
+            names.extend(self.get_dependents(*cell).into_iter().filter(is_name));
+            if let Some(over) = self.cell_to_name_dependents.get(cell) {
+                names.extend(over.iter().copied());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Does the formula read cells its text does not name (`OFFSET`, `INDIRECT`), or answer
+    /// anew each time?
+    pub(crate) fn reads_cells_it_works_out(&self, id: VertexId) -> bool {
+        self.store.is_dynamic(id) || self.store.is_volatile(id)
+    }
+
+    /// Does an array of the sheet stand spilled?
+    pub(crate) fn sheet_has_spills(&self, sheet: SheetId) -> bool {
+        self.spill_anchor_to_cells
+            .keys()
+            .any(|&anchor| self.store.sheet_id(anchor) == sheet)
     }
 
     /// Update edge cache coordinate
