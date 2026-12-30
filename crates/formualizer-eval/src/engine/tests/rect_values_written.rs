@@ -304,6 +304,9 @@ fn a_rectangle_of_values_alone_is_told_from_one_a_formula_or_an_array_reaches() 
     assert!(!engine.rect_holds_values_alone("S", (300, 4), (300, 6)));
     assert!(!engine.rect_holds_values_alone("S", (24, 13), (30, 20)));
     assert!(engine.rect_holds_values_alone("S", (25, 13), (30, 20)));
+    let reached = [(20, 13), (24, 13), (25, 13), (20, 14), (300, 5)]
+        .map(|at| engine.an_array_reaches_into("S", at, at));
+    assert_eq!(reached, [true, true, false, false, false]);
     let sheet = engine.sheet_store_mut().sheet_mut("S").unwrap();
     assert!(sheet.compact_computed_overlay_chunk(12, 0) > 0);
     assert!(!engine.rect_holds_values_alone("S", (24, 13), (30, 20)));

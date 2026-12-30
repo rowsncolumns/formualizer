@@ -5475,6 +5475,24 @@ where
         })
     }
 
+    /// Whether an array reaches into the rectangle of `sheet` (1-based, inclusive): its formula
+    /// stands there, or it fills a cell there. One of a single cell reaches nowhere.
+    pub fn an_array_reaches_into(
+        &self,
+        sheet: &str,
+        (start_row, start_col): (u32, u32),
+        (end_row, end_col): (u32, u32),
+    ) -> bool {
+        let below = |row: u32, col: u32| Some((row.checked_sub(1)?, col.checked_sub(1)?));
+        let ends = below(start_row, start_col).zip(below(end_row, end_col));
+        self.graph
+            .sheet_id(sheet)
+            .zip(ends)
+            .is_some_and(|(sheet_id, (start, end))| {
+                self.an_array_fills_one_of(sheet_id, start, end)
+            })
+    }
+
     fn holds_a_formula(&self, vertex: VertexId) -> bool {
         matches!(
             self.graph.get_vertex_kind(vertex),
