@@ -159,3 +159,50 @@ fn bulk_update_noncontiguous_dense_triggers_rebuild_varied_chunk() {
     assert_eq!(av.get_cell(9, 0), LiteralValue::Number(10.0));
     assert_eq!(av.get_cell(59, 0), LiteralValue::Number(60.0));
 }
+
+#[test]
+fn a_text_rewritten_in_bulk_is_found_by_the_lookups_that_searched_the_old_one() {
+    let mut engine = Engine::new(TestWorkbook::default(), arrow_eval_config());
+    let word = |row: u32, shift: u32| LiteralValue::Text(format!("Word {}", (row + shift) % 10));
+    {
+        let mut ab = engine.begin_bulk_ingest_arrow();
+        ab.add_sheet("S", 2, 64);
+        for row in 1..=128 {
+            ab.append_row("S", &[word(row, 0), LiteralValue::Empty])
+                .unwrap();
+        }
+        ab.finish().unwrap();
+    }
+    let formulas = [
+        "=MATCH(\"word 3\",A1:A128,0)",
+        "=COUNTIF(A1:A64,\"word 1\")",
+        "=SUMPRODUCT(--(A1:A128=\"word 3\"))",
+    ];
+    for (row, formula) in (1..).zip(formulas) {
+        engine
+            .set_cell_formula("S", row, 2, formualizer_parse::parse(formula).unwrap())
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    let answers = |engine: &Engine<TestWorkbook>| -> Vec<Option<LiteralValue>> {
+        (1..=3)
+            .map(|row| engine.get_cell_value("S", row, 2))
+            .collect()
+    };
+    let numbers = |of: [f64; 3]| of.map(|n| Some(LiteralValue::Number(n))).to_vec();
+    assert_eq!(answers(&engine), numbers([3.0, 7.0, 13.0]));
+
+    // Every text goes one row up, in both chunks.
+    let mut ub = engine.begin_bulk_update_arrow();
+    for row in 1..=128 {
+        ub.update_cell("S", row, 1, word(row, 1));
+    }
+    ub.finish().unwrap();
+    for (row, formula) in (1..).zip(formulas) {
+        engine
+            .set_cell_formula("S", row, 2, formualizer_parse::parse(formula).unwrap())
+            .unwrap();
+    }
+    engine.evaluate_all().unwrap();
+    assert_eq!(answers(&engine), numbers([2.0, 6.0, 13.0]));
+}
