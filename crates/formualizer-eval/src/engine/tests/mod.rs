@@ -98,6 +98,7 @@ mod implicit_intersection_103;
 mod implicit_intersection_own_bounds;
 
 mod arrow_bulk_update;
+mod rect_values_written;
 mod arrow_chunk_growth;
 mod arrow_sparse_compaction;
 mod arrow_sparse_extension;

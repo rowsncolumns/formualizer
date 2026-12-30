@@ -12,6 +12,8 @@ use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashMap};
 
+pub(crate) mod value_move;
+
 /// Compact type tag per row (UInt8 backing)
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -188,8 +190,9 @@ impl ColumnChunk {
     }
 
     /// Drops the lowercased text lane: whoever writes other text into the chunk calls it, or
-    /// lookups and criteria go on matching the text that was there.
-    pub(crate) fn forget_lowered_text(&mut self) {
+    /// lookups and criteria go on matching the text that was there. So does a host that fills
+    /// the lanes of a chunk itself, a blank chunk's too.
+    pub fn forget_lowered_text(&mut self) {
         self.lowered_text = OnceCell::new();
     }
 

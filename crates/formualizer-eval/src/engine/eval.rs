@@ -1,4 +1,5 @@
 use crate::SheetId;
+use crate::arrow_store::value_move::RowMoves;
 use crate::arrow_store::{OverlayFragment, OverlayValue, SheetStore};
 use crate::engine::arena::AstNodeId;
 use crate::engine::criteria_mask_cache::{
@@ -5413,6 +5414,192 @@ where
             Some(sid) => self.mark_data_edited_on_sheet(sid),
             None => self.mark_data_edited(),
         }
+    }
+
+    /// The values of the cells of a rectangle of `sheet` (1-based, inclusive) were written into
+    /// the value store ([`crate::engine::arrow_ingest::ArrowBulkUpdateBuilder`]) and not through
+    /// [`Self::set_cell_value`]: the next evaluation computes every formula that reads one of
+    /// them, with all it feeds, as after an edit of each, and no other. No cell written may hold
+    /// a formula, before or after. Answers how many formulas and names were marked.
+    pub fn note_rect_values_written(
+        &mut self,
+        sheet: &str,
+        (start_row, start_col): (u32, u32),
+        (end_row, end_col): (u32, u32),
+    ) -> usize {
+        let Some(sheet_id) = self.graph.sheet_id(sheet) else {
+            return 0;
+        };
+        let start = (start_row.saturating_sub(1), start_col.saturating_sub(1));
+        let end = (end_row.saturating_sub(1), end_col.saturating_sub(1));
+        if start.0 > end.0 || start.1 > end.1 {
+            return 0;
+        }
+        let marked = self.graph.mark_readers_of_rect_dirty(sheet_id, start, end);
+        self.record_formula_plane_structural_change(StructuralScope::Region(Region::rect(
+            sheet_id, start.0, end.0, start.1, end.1,
+        )));
+        self.mark_data_edited_on_sheet(sheet_id);
+        marked
+    }
+
+    /// Whether no formula stands in the rectangle of `sheet` (1-based, inclusive) and no array
+    /// fills a cell of it: what [`Self::note_rect_values_written`] asks of the cells written.
+    pub fn rect_holds_values_alone(
+        &mut self,
+        sheet: &str,
+        (start_row, start_col): (u32, u32),
+        (end_row, end_col): (u32, u32),
+    ) -> bool {
+        let Some(sheet_id) = self.graph.sheet_id(sheet) else {
+            return false;
+        };
+        let (Some(top), Some(left)) = (start_row.checked_sub(1), start_col.checked_sub(1)) else {
+            return false;
+        };
+        if start_row > end_row || start_col > end_col {
+            return true;
+        }
+        let (bottom, right) = (end_row - 1, end_col - 1);
+        self.graph.prepare_sheet_index_for_query(sheet_id);
+        let formula = self
+            .graph
+            .vertices_in_region(sheet_id, top, bottom, left, right)
+            .into_iter()
+            .any(|vertex| self.holds_a_formula(vertex));
+        if formula || self.an_array_fills_one_of(sheet_id, (top, left), (bottom, right)) {
+            return false;
+        }
+        self.sheet_store().sheet(sheet).is_none_or(|store| {
+            !(left..=right).any(|col| store.computed_among(col as usize, top..=bottom))
+        })
+    }
+
+    /// Whether an array reaches into the rectangle of `sheet` (1-based, inclusive): its formula
+    /// stands there, or it fills a cell there. One of a single cell reaches nowhere.
+    pub fn an_array_reaches_into(
+        &self,
+        sheet: &str,
+        (start_row, start_col): (u32, u32),
+        (end_row, end_col): (u32, u32),
+    ) -> bool {
+        let below = |row: u32, col: u32| Some((row.checked_sub(1)?, col.checked_sub(1)?));
+        let ends = below(start_row, start_col).zip(below(end_row, end_col));
+        self.graph
+            .sheet_id(sheet)
+            .zip(ends)
+            .is_some_and(|(sheet_id, (start, end))| {
+                self.an_array_fills_one_of(sheet_id, start, end)
+            })
+    }
+
+    fn holds_a_formula(&self, vertex: VertexId) -> bool {
+        matches!(
+            self.graph.get_vertex_kind(vertex),
+            VertexKind::FormulaScalar | VertexKind::FormulaArray
+        )
+    }
+
+    /// Whether an array of more than its own cell reaches into the rectangle (0-based).
+    fn an_array_fills_one_of(
+        &self,
+        sheet_id: SheetId,
+        (top, left): (u32, u32),
+        (bottom, right): (u32, u32),
+    ) -> bool {
+        self.graph
+            .spill_anchors_in_region(sheet_id, top, left, bottom, right)
+            .into_iter()
+            .filter_map(|array| self.graph.spill_cells_for_anchor(array))
+            .any(|cells| cells.len() > 1)
+    }
+
+    /// Carries values from row to row inside the columns `cols` of `sheet` (1-based): what
+    /// stands in the row `sources[i]` goes to the row `dest[i]`. Both name the same rows, each
+    /// once. A formula stays where it is, with its result, and the next evaluation computes the
+    /// formulas that read a cell of the rows, as after an edit of each.
+    ///
+    /// `false`, and nothing is done, where a formula and a value would take each other's place
+    /// or an array fills a cell of the rows.
+    pub fn reorder_values(
+        &mut self,
+        sheet: &str,
+        dest: &[u32],
+        sources: &[u32],
+        cols: std::ops::RangeInclusive<u32>,
+    ) -> bool {
+        let below = |rows: &[u32]| -> Option<Vec<u32>> {
+            rows.iter().map(|row| row.checked_sub(1)).collect()
+        };
+        let Some(moves) = below(dest)
+            .zip(below(sources))
+            .and_then(|(dest, sources)| RowMoves::new(&dest, &sources))
+        else {
+            return false;
+        };
+        let Some(sheet_id) = self.graph.sheet_id(sheet) else {
+            return false;
+        };
+        if self.graph.value_cache_enabled() || *cols.start() == 0 {
+            return false;
+        }
+        let (first, last) = (moves.first(), moves.last());
+        let (left, right) = (cols.start() - 1, cols.end() - 1);
+        if self.an_array_fills_one_of(sheet_id, (first, left), (last, right)) {
+            return false;
+        }
+        // The rows of each column that hold a formula.
+        let height = (last - first) as usize + 1;
+        let mut formulas: FxHashMap<u32, Vec<bool>> = FxHashMap::default();
+        self.graph.prepare_sheet_index_for_query(sheet_id);
+        for vertex in self
+            .graph
+            .vertices_in_region(sheet_id, first, last, left, right)
+        {
+            if self.holds_a_formula(vertex) {
+                let at = self.graph.vertex_coord(vertex);
+                formulas
+                    .entry(at.col())
+                    .or_insert_with(|| vec![false; height])[(at.row() - first) as usize] = true;
+            }
+        }
+        let in_col = |col: u32| {
+            let rows = formulas.get(&col);
+            move |row: u32| rows.is_some_and(|rows| rows[(row - first) as usize])
+        };
+        for col in left..=right {
+            let stands = in_col(col);
+            if formulas.contains_key(&col)
+                && moves.pairs().any(|(to, from)| stands(to) != stands(from))
+            {
+                return false;
+            }
+        }
+        // A column past the sheet's own holds nothing.
+        let Some(store) = self.sheet_store_mut().sheet_mut(sheet) else {
+            return false;
+        };
+        let computed = |col: u32| {
+            let stands = in_col(col);
+            let written = moves.pairs().map(|(to, _)| to).filter(|&to| !stands(to));
+            store.computed_among(col as usize, written)
+        };
+        if (left..=right).any(computed) {
+            return false;
+        }
+        let mut moved: Vec<u32> = Vec::new();
+        for col in left..=right {
+            let stands = in_col(col);
+            if !formulas.contains_key(&col) || moves.pairs().any(|(to, _)| !stands(to)) {
+                store.move_column_values(col as usize, &moves, &stands);
+                moved.push(col);
+            }
+        }
+        for run in moved.chunk_by(|a, b| a + 1 == *b) {
+            let (from, to) = ((first + 1, run[0] + 1), (last + 1, run[run.len() - 1] + 1));
+            self.note_rect_values_written(sheet, from, to);
+        }
+        true
     }
 
     /// The snapshot term for one sheet: the global snapshot plus the sheet's own offset. Cache
