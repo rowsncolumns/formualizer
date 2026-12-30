@@ -448,6 +448,7 @@ impl<'e, R: EvaluationContext> ArrowBulkUpdateBuilder<'e, R> {
                         ch.meta.non_null_text = non_text;
                         ch.meta.non_null_err = non_err;
                         let _ = ch.overlay.clear();
+                        ch.forget_lowered_text();
                     }
                 }
             }

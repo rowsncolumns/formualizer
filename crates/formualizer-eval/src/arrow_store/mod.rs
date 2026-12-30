@@ -187,6 +187,12 @@ impl ColumnChunk {
         out
     }
 
+    /// Drops the lowercased text lane: whoever writes other text into the chunk calls it, or
+    /// lookups and criteria go on matching the text that was there.
+    pub(crate) fn forget_lowered_text(&mut self) {
+        self.lowered_text = OnceCell::new();
+    }
+
     /// Grow this chunk's logical length to `new_len` (padding with empty/null values).
     ///
     /// This is used to keep already-materialized chunks consistent when `ArrowSheet::nrows`
@@ -270,7 +276,7 @@ impl ColumnChunk {
         self.lazy_null_booleans = OnceCell::new();
         self.lazy_null_text = OnceCell::new();
         self.lazy_null_errors = OnceCell::new();
-        self.lowered_text = OnceCell::new();
+        self.forget_lowered_text();
 
         self.meta.len = new_len;
     }
@@ -3995,7 +4001,7 @@ impl ArrowSheet {
         ch_mut.text = text;
         ch_mut.errors = errors;
         let freed = ch_mut.overlay.clear();
-        ch_mut.lowered_text = OnceCell::new();
+        ch_mut.forget_lowered_text();
         ch_mut.meta.len = len;
         ch_mut.meta.non_null_num = non_num;
         ch_mut.meta.non_null_bool = non_bool;
@@ -4188,7 +4194,7 @@ impl ArrowSheet {
         ch_mut.text = text;
         ch_mut.errors = errors;
         let freed = ch_mut.computed_overlay.clear();
-        ch_mut.lowered_text = OnceCell::new();
+        ch_mut.forget_lowered_text();
         ch_mut.meta.len = len;
         ch_mut.meta.non_null_num = non_num;
         ch_mut.meta.non_null_bool = non_bool;
