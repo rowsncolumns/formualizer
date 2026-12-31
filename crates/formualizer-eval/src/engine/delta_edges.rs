@@ -389,6 +389,23 @@ mod tests {
     }
 
     #[test]
+    fn rebuilds_of_a_growing_graph_grow_far_apart() {
+        // 4,000 formulas entered one by one, each of a range of 50 cells.
+        let coords: Vec<AbsCoord> = (0..4_050u32).map(|i| AbsCoord::new(i, 0)).collect();
+        let mut edges = CsrMutableEdges::with_coords(coords);
+        for formula in 50..4_050u32 {
+            edges.begin_batch();
+            for cell in 0..50u32 {
+                edges.add_edge(VertexId(formula), VertexId(cell));
+            }
+            edges.end_batch();
+        }
+        assert!(edges.rebuild_count() < 40, "{}", edges.rebuild_count());
+        assert_eq!(edges.num_edges_exact(), 200_000);
+        assert_eq!(edges.in_edges_merged(VertexId(7)).len(), 4_000);
+    }
+
+    #[test]
     fn test_add_vertex_defers_rebuild() {
         let mut edges = CsrMutableEdges::new();
         edges.add_vertex(AbsCoord::new(0, 0), 1024);
@@ -528,9 +545,12 @@ impl DeltaEdgeSlab {
         result
     }
 
-    /// Check if the delta needs to be applied (rebuild threshold reached)
-    pub fn needs_rebuild(&self) -> bool {
-        self.op_count >= 1000 || self.coord_changed
+    /// Whether the delta is to be applied to `base`. That goes through all of the base, so the
+    /// delta may grow with it: after every so many edges, whatever the size of the graph, the
+    /// edges of n formulas entered one by one took the square of n.
+    pub fn needs_rebuild(&self, base: &CsrEdges) -> bool {
+        self.coord_changed
+            || self.op_count >= 1000.max((base.num_edges() + base.num_vertices()) / 4)
     }
 
     /// Mark that coordinates have changed and rebuild is needed
@@ -755,7 +775,7 @@ impl CsrMutableEdges {
 
     /// Force a rebuild of the CSR structure
     pub fn rebuild(&mut self) {
-        if self.delta.op_count() > 0 || self.delta.needs_rebuild() {
+        if self.delta.op_count() > 0 || self.delta.coord_changed {
             self.base = self
                 .delta
                 .apply_to_csr(&self.base, &self.coords, &self.vertex_ids);
@@ -774,7 +794,7 @@ impl CsrMutableEdges {
 
     /// Check and perform rebuild if threshold reached
     fn maybe_rebuild(&mut self) {
-        if self.batch_depth == 0 && self.delta.needs_rebuild() {
+        if self.batch_depth == 0 && self.delta.needs_rebuild(&self.base) {
             self.rebuild();
         }
     }
@@ -793,7 +813,7 @@ impl CsrMutableEdges {
     /// rebuild is safe.
     pub fn end_batch(&mut self) {
         self.batch_depth = self.batch_depth.saturating_sub(1);
-        if self.batch_depth == 0 && self.delta.needs_rebuild() {
+        if self.batch_depth == 0 && self.delta.needs_rebuild(&self.base) {
             self.rebuild();
         }
     }
