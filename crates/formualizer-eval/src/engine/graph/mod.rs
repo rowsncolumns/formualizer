@@ -4729,6 +4729,69 @@ impl DependencyGraph {
         }
     }
 
+    /// Take the record of the cells each array fills along with the lines `shift` moves. Left
+    /// behind, it names other cells after the edit, and the array's next answer empties them: a
+    /// number typed right under an array read as nothing once a row above it was deleted. Each
+    /// such array is to be evaluated again, one whose formula stands before the lines too: the
+    /// edit takes the values it filled behind them.
+    pub(crate) fn shift_spill_registry(&mut self, shift: &LineShift) {
+        let line = |cell: &CellRef| {
+            if shift.rows {
+                cell.coord.row()
+            } else {
+                cell.coord.col()
+            }
+        };
+        let moves = |cell: &CellRef| cell.sheet_id == shift.sheet && line(cell) >= shift.at;
+        let anchors: Vec<VertexId> = self
+            .spill_anchor_to_cells
+            .iter()
+            .filter(|(_, cells)| cells.iter().any(moves))
+            .map(|(&anchor, _)| anchor)
+            .collect();
+        if anchors.is_empty() {
+            return;
+        }
+        let lines = if shift.rows { 1_048_576 } else { 16_384 };
+        // Every old place out before the first new one is written: one array's new place may be
+        // another's old one.
+        let by_place = self.spill_cells_by_sheet.entry(shift.sheet).or_default();
+        for anchor in &anchors {
+            for cell in self.spill_anchor_to_cells[anchor]
+                .iter()
+                .filter(|c| moves(c))
+            {
+                self.spill_cell_to_anchor.remove(cell);
+                by_place.remove(&(cell.coord.row(), cell.coord.col()));
+            }
+        }
+        for &anchor in &anchors {
+            let Some(cells) = self.spill_anchor_to_cells.get_mut(&anchor) else {
+                continue;
+            };
+            // A line taken out, or pushed off the sheet, takes its cells with it.
+            cells.retain(|cell| {
+                !moves(cell)
+                    || (line(cell) >= shift.first_moved() && shift.moved(line(cell)) < lines)
+            });
+            for cell in cells.iter_mut().filter(|cell| moves(cell)) {
+                let (row, col) = (cell.coord.row(), cell.coord.col());
+                let (row, col) = if shift.rows {
+                    (shift.moved(row), col)
+                } else {
+                    (row, shift.moved(col))
+                };
+                *cell = CellRef::new_absolute(shift.sheet, row, col);
+                self.spill_cell_to_anchor.insert(*cell, anchor);
+                by_place.insert((row, col), anchor);
+            }
+        }
+        if by_place.is_empty() {
+            self.spill_cells_by_sheet.remove(&shift.sheet);
+        }
+        self.mark_dirty_many(&anchors);
+    }
+
     /// After [`Self::shift_vertices`]: give the formula of `id` the text the edit leaves it, when
     /// it reads the same cells as before ([`DataStore::formula_with_the_same_cells`]). Its result
     /// stands, and it is not marked dirty. `None`: it is another formula, left as it was;

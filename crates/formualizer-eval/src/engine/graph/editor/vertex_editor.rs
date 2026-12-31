@@ -913,6 +913,7 @@ impl<'g> VertexEditor<'g> {
                 self.move_vertex(id, new_coord)?;
             }
         }
+        self.graph.shift_spill_registry(&shift);
         summary
             .vertices_moved
             .extend(vertices.into_iter().map(|(id, _)| id));

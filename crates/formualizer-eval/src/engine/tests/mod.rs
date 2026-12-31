@@ -150,6 +150,7 @@ mod offset_dynamic;
 mod open_ended_bounds_caps;
 mod overlay_compaction;
 mod region_lock;
+mod spill_moves_with_its_lines;
 mod spill_overlay_writeback;
 mod sumif_arrow_used_bounds;
 mod sumifs_arrow_edits;
