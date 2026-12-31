@@ -2,6 +2,7 @@ use super::utils::ARG_ANY_ONE;
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::function_contract::FunctionDependencyContract;
+use crate::lift::Lifted;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
@@ -77,38 +78,8 @@ impl Function for NotFn {
                 ExcelError::new_value(),
             )));
         }
-        let from_reference = args[0].as_reference().is_ok();
-        let v = args[0].value()?.into_literal();
-        let b = match v {
-            LiteralValue::Boolean(b) => !b,
-            LiteralValue::Number(n) => n == 0.0,
-            LiteralValue::Int(i) => i == 0,
-            LiteralValue::Empty => true,
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            // Text read through a reference (a cell that says "TRUE") is #VALUE!.
-            LiteralValue::Text(_) if from_reference => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
-            }
-            // Excel coerces the text booleans in a direct argument (`NOT("TRUE")`).
-            LiteralValue::Text(_) => match crate::coercion::to_logical(&v) {
-                Ok(b) => !b,
-                Err(_) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::new_value(),
-                    )));
-                }
-            },
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value(),
-                )));
-            }
-        };
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(b)))
+        let b = crate::coercion::to_logical(&args[0].value()?.into_literal())?;
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(!b)))
     }
 }
 
@@ -177,109 +148,11 @@ impl Function for XorFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let mut true_count = 0usize;
-        let mut saw_logical = false;
-        let mut first_error: Option<LiteralValue> = None;
-        for a in args {
-            if let Ok(view) = a.range_view() {
-                let mut err: Option<LiteralValue> = None;
-                view.for_each_filled_cell(&mut |val| {
-                    match val {
-                        LiteralValue::Boolean(b) => {
-                            saw_logical = true;
-                            if *b {
-                                true_count += 1;
-                            }
-                        }
-                        LiteralValue::Number(n) => {
-                            saw_logical = true;
-                            if *n != 0.0 {
-                                true_count += 1;
-                            }
-                        }
-                        LiteralValue::Int(i) => {
-                            saw_logical = true;
-                            if *i != 0 {
-                                true_count += 1;
-                            }
-                        }
-                        // Text inside a reference is ignored, as in Excel.
-                        LiteralValue::Text(_) => {}
-                        LiteralValue::Error(_) => {
-                            if first_error.is_none() {
-                                err = Some(val.clone());
-                            }
-                        }
-                        _ => {
-                            if first_error.is_none() {
-                                err = Some(LiteralValue::Error(ExcelError::from_error_string(
-                                    "#VALUE!",
-                                )));
-                            }
-                        }
-                    }
-                    Ok(())
-                })?;
-                if first_error.is_none() {
-                    first_error = err;
-                }
-            } else {
-                let v = a.value()?.into_literal();
-                let v = match v {
-                    LiteralValue::Text(_) => match crate::coercion::to_logical(&v) {
-                        Ok(b) => LiteralValue::Boolean(b),
-                        Err(_) => LiteralValue::Error(ExcelError::from_error_string("#VALUE!")),
-                    },
-                    v => v,
-                };
-                match v {
-                    LiteralValue::Boolean(b) => {
-                        saw_logical = true;
-                        if b {
-                            true_count += 1;
-                        }
-                    }
-                    LiteralValue::Number(n) => {
-                        saw_logical = true;
-                        if n != 0.0 {
-                            true_count += 1;
-                        }
-                    }
-                    LiteralValue::Int(i) => {
-                        saw_logical = true;
-                        if i != 0 {
-                            true_count += 1;
-                        }
-                    }
-                    // An omitted direct argument counts as FALSE.
-                    LiteralValue::Empty => saw_logical = true,
-                    LiteralValue::Error(e) => {
-                        if first_error.is_none() {
-                            first_error = Some(LiteralValue::Error(e));
-                        }
-                    }
-                    _ => {
-                        if first_error.is_none() {
-                            first_error = Some(LiteralValue::Error(ExcelError::from_error_string(
-                                "#VALUE!",
-                            )));
-                        }
-                    }
-                }
-            }
+        let mut odd = false;
+        if let Err(e) = super::logical::each_logical(args, |b| odd ^= b) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        if let Some(err) = first_error {
-            return Ok(crate::traits::CalcValue::Scalar(err));
-        }
-        // Excel: a reference holding only text/blanks leaves nothing to test → #VALUE!.
-        if !saw_logical {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value().with_message("XOR found no logical values"),
-            )));
-        }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(
-            true_count % 2 == 1,
-        )))
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(odd)))
     }
 }
 
@@ -552,6 +425,24 @@ impl Function for IfsFn {
     fn arg_schema(&self) -> &'static [ArgSchema] {
         &ARG_ANY_ONE[..]
     }
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<formualizer_parse::parser::ReferenceType, ExcelError>> {
+        for pair in args.chunks_exact(2) {
+            let holds = pair[0]
+                .value()
+                .and_then(|v| crate::coercion::to_logical(&v.into_literal()));
+            match holds {
+                Ok(true) => return Some(pair[1].as_range_end()),
+                Ok(false) => {}
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        None
+    }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -562,23 +453,22 @@ impl Function for IfsFn {
                 ExcelError::new_value(),
             )));
         }
-        for pair in args.chunks(2) {
-            let cond = pair[0].value()?.into_literal();
-            let is_true = match cond {
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                LiteralValue::Empty => false,
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                _ => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::from_error_string("#VALUE!"),
-                    )));
+        for (from, pair) in args.chunks(2).enumerate() {
+            let condition = match crate::lift::materialize(&pair[0])? {
+                Lifted::Scalar(condition) => condition,
+                // A list of conditions: each item takes the value of its own first TRUE.
+                Lifted::Array(..) => {
+                    return each_item(&args[2 * from..], |item| {
+                        for pair in item.chunks(2) {
+                            if crate::coercion::to_logical(&pair[0])? {
+                                return Ok(pair[1].clone());
+                            }
+                        }
+                        Err(ExcelError::new_na())
+                    });
                 }
             };
-            if is_true {
+            if crate::coercion::to_logical(&condition)? {
                 return pair[1].value();
             }
         }
@@ -665,6 +555,30 @@ impl Function for SwitchFn {
     fn arg_schema(&self) -> &'static [ArgSchema] {
         &ARG_ANY_ONE[..]
     }
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        _ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<formualizer_parse::parser::ReferenceType, ExcelError>> {
+        let (expression, rest) = args.split_first()?;
+        let expression = match expression.value() {
+            Ok(value) => value.into_literal(),
+            Err(e) => return Some(Err(e)),
+        };
+        let pairs = rest.chunks_exact(2);
+        let default = pairs.remainder().first();
+        for pair in pairs {
+            let candidate = match pair[0].value() {
+                Ok(value) => value.into_literal(),
+                Err(e) => return Some(Err(e)),
+            };
+            if switch_values_equal(&expression, &candidate) {
+                return Some(pair[1].as_range_end());
+            }
+        }
+        default.map(ArgumentHandle::as_range_end)
+    }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -675,7 +589,10 @@ impl Function for SwitchFn {
                 ExcelError::new_value(),
             )));
         }
-        let expr = args[0].value()?.into_literal();
+        let expr = match crate::lift::materialize(&args[0])? {
+            Lifted::Scalar(expr) => expr,
+            Lifted::Array(..) => return switch_each_item(args),
+        };
         if let LiteralValue::Error(e) = &expr {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 e.clone(),
@@ -690,7 +607,10 @@ impl Function for SwitchFn {
             rest.len()
         };
         for chunk in rest[..pairs].chunks(2) {
-            let candidate = chunk[0].value()?.into_literal();
+            let candidate = match crate::lift::materialize(&chunk[0])? {
+                Lifted::Scalar(candidate) => candidate,
+                Lifted::Array(..) => return switch_each_item(args),
+            };
             if switch_values_equal(&expr, &candidate) {
                 return chunk[1].value();
             }
@@ -702,6 +622,68 @@ impl Function for SwitchFn {
             ExcelError::new_na(),
         )))
     }
+}
+
+/// `SWITCH` with a list for its expression or for a value to match: one answer for each item.
+fn switch_each_item<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    each_item(args, |item| {
+        let (expr, rest) = item.split_first().ok_or_else(ExcelError::new_value)?;
+        if let LiteralValue::Error(e) = expr {
+            return Err(e.clone());
+        }
+        let pairs = rest.chunks_exact(2);
+        let default = pairs.remainder().first();
+        for pair in pairs {
+            if switch_values_equal(expr, &pair[0]) {
+                return Ok(pair[1].clone());
+            }
+        }
+        default.cloned().ok_or_else(ExcelError::new_na)
+    })
+}
+
+/// One answer for each item of the lists among `args`, every one of them worked out: `answer`
+/// gets the values that item has in each place.
+fn each_item<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    answer: impl Fn(&[LiteralValue]) -> Result<LiteralValue, ExcelError>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    let places: Vec<Lifted> = args
+        .iter()
+        .map(|arg| {
+            crate::lift::materialize(arg).unwrap_or_else(|e| Lifted::Scalar(LiteralValue::Error(e)))
+        })
+        .collect();
+    let shapes: Vec<_> = places
+        .iter()
+        .filter_map(|place| match place {
+            Lifted::Array(_, shape) => Some(*shape),
+            Lifted::Scalar(_) => None,
+        })
+        .collect();
+    let (rows, columns) = crate::lift::target_shape(&shapes);
+    crate::array_size::check_held(&shapes, (rows, columns))?;
+    let answers = (0..rows)
+        .map(|r| {
+            (0..columns)
+                .map(|c| {
+                    let item: Vec<LiteralValue> = places
+                        .iter()
+                        .map(|place| match place {
+                            Lifted::Scalar(value) => value.clone(),
+                            Lifted::Array(data, shape) => crate::lift::pick(data, *shape, r, c),
+                        })
+                        .collect();
+                    answer(&item).unwrap_or_else(LiteralValue::Error)
+                })
+                .collect()
+        })
+        .collect();
+    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(
+        answers,
+    )))
 }
 
 fn switch_values_equal(a: &LiteralValue, b: &LiteralValue) -> bool {

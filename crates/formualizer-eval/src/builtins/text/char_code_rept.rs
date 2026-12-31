@@ -1,6 +1,6 @@
 //! CHAR, CODE, ASC, DBCS/JIS, PHONETIC, REPT text functions
 
-use super::super::utils::{ARG_ANY_ONE, ARG_ANY_TWO, coerce_num};
+use super::super::utils::{ARG_ANY_ONE, ARG_ANY_TWO, coerce_num_for};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -83,7 +83,7 @@ impl Function for CharFn {
         let v = scalar_like_value(&args[0])?;
         let n = match v {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[0], &other)?,
         };
 
         let code = n.trunc() as i32;
@@ -208,7 +208,7 @@ impl Function for CodeFn {
                 )));
             }
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => other.to_string(),
+            other => crate::coercion::to_text_invariant(&other),
         };
 
         if s.is_empty() {
@@ -546,7 +546,7 @@ impl Function for ReptFn {
 
         let count = match count_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[1], &other)?,
         };
 
         let count = count.trunc() as i64;

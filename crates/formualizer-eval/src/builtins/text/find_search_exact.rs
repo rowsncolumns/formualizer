@@ -1,4 +1,4 @@
-use super::super::utils::{ARG_ANY_ONE, lift_elementwise};
+use super::super::utils::{ARG_ANY_ONE, coerce_num_in, lift_elementwise};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -18,28 +18,13 @@ fn text_of(v: &LiteralValue) -> Result<std::borrow::Cow<'_, str>, ExcelError> {
     })
 }
 
-fn int_of(v: &LiteralValue) -> Result<i64, ExcelError> {
-    Ok(match v {
-        LiteralValue::Int(i) => *i,
-        LiteralValue::Number(f) => *f as i64,
-        LiteralValue::Text(t) => t.parse::<i64>().unwrap_or(0),
-        LiteralValue::Boolean(b) => {
-            if *b {
-                1
-            } else {
-                0
-            }
-        }
-        LiteralValue::Empty => 0,
-        LiteralValue::Error(e) => return Err(e.clone()),
-        other => other.to_string().parse::<i64>().unwrap_or(0),
-    })
-}
-
-fn start_of(start_num: Option<&LiteralValue>) -> Result<Option<usize>, ExcelError> {
+fn start_of(
+    ctx: &dyn FunctionContext<'_>,
+    start_num: Option<&LiteralValue>,
+) -> Result<Option<usize>, ExcelError> {
     match start_num {
         Some(v) => {
-            let n = int_of(v)?;
+            let n = coerce_num_in(ctx, v)?.trunc() as i64;
             if n < 1 {
                 Ok(None)
             } else {
@@ -121,13 +106,14 @@ impl Function for FindFn {
             )));
         }
         lift_elementwise(args, ctx, |elems| {
-            find_element(elems[0], elems[1], elems.get(2).copied())
+            find_element(ctx, elems[0], elems[1], elems.get(2).copied())
         })
     }
 }
 
 /// Scalar FIND core, applied per element under array lifting.
 fn find_element(
+    ctx: &dyn FunctionContext<'_>,
     needle: &LiteralValue,
     hay: &LiteralValue,
     start_num: Option<&LiteralValue>,
@@ -135,7 +121,7 @@ fn find_element(
     let compute = || -> Result<LiteralValue, ExcelError> {
         let needle = text_of(needle)?;
         let hay = text_of(hay)?;
-        let Some(start) = start_of(start_num)? else {
+        let Some(start) = start_of(ctx, start_num)? else {
             return Ok(LiteralValue::Error(ExcelError::new_value()));
         };
         if needle.is_empty() {
@@ -222,13 +208,14 @@ impl Function for SearchFn {
             )));
         }
         lift_elementwise(args, ctx, |elems| {
-            search_element(elems[0], elems[1], elems.get(2).copied())
+            search_element(ctx, elems[0], elems[1], elems.get(2).copied())
         })
     }
 }
 
 /// Scalar SEARCH core, applied per element under array lifting.
 fn search_element(
+    ctx: &dyn FunctionContext<'_>,
     needle: &LiteralValue,
     hay: &LiteralValue,
     start_num: Option<&LiteralValue>,
@@ -236,7 +223,7 @@ fn search_element(
     let compute = || -> Result<LiteralValue, ExcelError> {
         let needle = text_of(needle)?.to_ascii_lowercase();
         let hay = text_of(hay)?.to_ascii_lowercase();
-        let Some(start) = start_of(start_num)? else {
+        let Some(start) = start_of(ctx, start_num)? else {
             return Ok(LiteralValue::Error(ExcelError::new_value()));
         };
         if needle.is_empty() {

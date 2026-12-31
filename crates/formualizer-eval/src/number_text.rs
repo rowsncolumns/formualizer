@@ -38,22 +38,21 @@ const SCRIPT_ZEROS: [u32; 17] = [
     0x1810, // Mongolian
 ];
 
+/// The digit `0` to `9` that a digit of another script stands for.
+pub(crate) fn script_digit(c: char) -> Option<char> {
+    let code = c as u32;
+    SCRIPT_ZEROS
+        .iter()
+        .find(|zero| (**zero..**zero + 10).contains(&code))
+        .and_then(|zero| char::from_digit(code - zero, 10))
+}
+
 /// `text` with the digits of other scripts written as `0` to `9`.
 fn with_ascii_digits(text: &str) -> Cow<'_, str> {
-    if text.is_ascii() {
+    if text.is_ascii() || !text.chars().any(|c| script_digit(c).is_some()) {
         return Cow::Borrowed(text);
     }
-    let digit = |c: char| {
-        let code = c as u32;
-        SCRIPT_ZEROS
-            .iter()
-            .find(|zero| (**zero..**zero + 10).contains(&code))
-            .and_then(|zero| char::from_digit(code - zero, 10))
-    };
-    if !text.chars().any(|c| digit(c).is_some()) {
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(text.chars().map(|c| digit(c).unwrap_or(c)).collect())
+    Cow::Owned(text.chars().map(|c| script_digit(c).unwrap_or(c)).collect())
 }
 
 fn all_digits(text: &str) -> bool {

@@ -50,6 +50,41 @@ pub(crate) fn coerce_num_for(
     arg.lenient_number(value)
 }
 
+/// The whole number a count, a position or an index argument gives: the number Excel reads, cut
+/// toward zero (`as i64` saturates).
+pub(crate) fn whole_number_for(
+    arg: &crate::traits::ArgumentHandle<'_, '_>,
+    value: &LiteralValue,
+) -> Result<i64, ExcelError> {
+    Ok(coerce_num_for(arg, value)?.trunc() as i64)
+}
+
+/// [`whole_number_for`] of the argument's own value.
+pub(crate) fn whole_number_arg(
+    arg: &crate::traits::ArgumentHandle<'_, '_>,
+) -> Result<i64, ExcelError> {
+    whole_number_for(arg, &arg.value()?.into_literal())
+}
+
+/// A number argument of a function Excel took over from its Analysis ToolPak (`EFFECT`, `MROUND`,
+/// `DEC2BIN`, `PRICE` …): read as in any other function, but TRUE and FALSE, typed or in a cell,
+/// are no numbers to them.
+pub(crate) fn toolpak_num_for(
+    arg: &crate::traits::ArgumentHandle<'_, '_>,
+    value: &LiteralValue,
+) -> Result<f64, ExcelError> {
+    match value {
+        LiteralValue::Boolean(_) => Err(ExcelError::new_value()),
+        other => coerce_num_for(arg, other),
+    }
+}
+
+/// A yes-or-no argument as Excel reads it: a logical, a number, or the text `TRUE` / `FALSE`. A
+/// blank is FALSE and any other text, `"1"` included, is `#VALUE!`.
+pub(crate) fn logical_arg(arg: &crate::traits::ArgumentHandle<'_, '_>) -> Result<bool, ExcelError> {
+    crate::coercion::to_logical(&arg.value()?.into_literal())
+}
+
 /// Get a single numeric argument, with count and error checks.
 pub fn unary_numeric_arg<'a, 'b>(
     args: &'a [crate::traits::ArgumentHandle<'a, 'b>],
@@ -425,7 +460,13 @@ pub fn collapse_if_scalar(
     rows: Vec<Vec<LiteralValue>>,
     date_system: crate::engine::DateSystem,
 ) -> crate::traits::CalcValue<'static> {
-    if rows.len() == 1 && rows[0].len() == 1 {
+    // A lone text, logical or blank stays an array of one: a function over a list passes it over
+    // in an array and reads it as a value of the formula's own (`SUM(UNIQUE(A1:A9))`).
+    let reads_the_same_alone = !matches!(
+        rows.first().and_then(|row| row.first()),
+        Some(LiteralValue::Text(_) | LiteralValue::Boolean(_) | LiteralValue::Empty)
+    );
+    if rows.len() == 1 && rows[0].len() == 1 && reads_the_same_alone {
         crate::traits::CalcValue::Scalar(rows[0][0].clone())
     } else {
         crate::traits::CalcValue::Range(crate::engine::range_view::RangeView::from_owned_rows(

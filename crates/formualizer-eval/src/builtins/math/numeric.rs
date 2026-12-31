@@ -6,7 +6,7 @@ use crate::args::ArgSchema;
 use crate::filled_cells::FilledCells;
 use crate::function::Function;
 use crate::function_contract::FunctionDependencyContract;
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, FunctionContext, ListArgument};
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
@@ -15,6 +15,26 @@ fn elem_num(ctx: &dyn FunctionContext<'_>, v: &LiteralValue) -> Result<f64, Exce
     match v {
         LiteralValue::Error(e) => Err(e.clone()),
         other => coerce_num_in(ctx, other),
+    }
+}
+
+/// [`elem_num`] for the functions Excel took over from its Analysis ToolPak, to which TRUE and FALSE
+/// are no numbers.
+fn toolpak_elem_num(ctx: &dyn FunctionContext<'_>, v: &LiteralValue) -> Result<f64, ExcelError> {
+    match v {
+        LiteralValue::Boolean(_) => Err(ExcelError::new_value()),
+        other => elem_num(ctx, other),
+    }
+}
+
+/// `ROUND`, `ROUNDUP`, `ROUNDDOWN` and `TRUNC` at more places than a double has: the number itself
+/// to the right of the point, 0 to the left of it.
+fn rounded_past_double(n: f64, digits: f64) -> Option<f64> {
+    if digits >= 0.0 {
+        let scale = 10f64.powi(digits.min(400.0) as i32);
+        (!(n * scale).is_finite() || !scale.is_finite()).then_some(n)
+    } else {
+        (digits <= -309.0).then_some(0.0)
     }
 }
 
@@ -318,10 +338,14 @@ fn trunc_element(
 ) -> LiteralValue {
     let compute = || -> Result<LiteralValue, ExcelError> {
         let mut n = elem_num(ctx, n)?;
-        let digits: i32 = match digits {
-            Some(d) => elem_num(ctx, d)? as i32,
-            None => 0,
+        let digits = match digits {
+            Some(d) => elem_num(ctx, d)?.trunc(),
+            None => 0.0,
         };
+        if let Some(n) = rounded_past_double(n, digits) {
+            return Ok(LiteralValue::Number(n));
+        }
+        let digits = digits as i32;
         if digits >= 0 {
             let f = 10f64.powi(digits);
             n = (n * f).trunc() / f;
@@ -403,7 +427,11 @@ fn round_element(
 ) -> LiteralValue {
     let compute = || -> Result<LiteralValue, ExcelError> {
         let n = elem_num(ctx, n)?;
-        let digits = elem_num(ctx, digits)? as i32;
+        let digits = elem_num(ctx, digits)?.trunc();
+        if let Some(n) = rounded_past_double(n, digits) {
+            return Ok(LiteralValue::Number(n));
+        }
+        let digits = digits as i32;
         let f = 10f64.powi(digits.abs());
         // Excel rounds the 15-significant-digit decimal, so `ROUND(1.005,2)` is
         // 1.01 even though 1.005*100 is 100.49999999999999 as a double.
@@ -488,7 +516,11 @@ fn rounddown_element(
 ) -> LiteralValue {
     let compute = || -> Result<LiteralValue, ExcelError> {
         let n = elem_num(ctx, n)?;
-        let digits = elem_num(ctx, digits)? as i32;
+        let digits = elem_num(ctx, digits)?.trunc();
+        if let Some(n) = rounded_past_double(n, digits) {
+            return Ok(LiteralValue::Number(n));
+        }
+        let digits = digits as i32;
         let f = 10f64.powi(digits.abs());
         let out = if digits >= 0 {
             crate::coercion::to_excel_precision(n * f).trunc() / f
@@ -569,7 +601,15 @@ fn roundup_element(
 ) -> LiteralValue {
     let compute = || -> Result<LiteralValue, ExcelError> {
         let n = elem_num(ctx, n)?;
-        let digits = elem_num(ctx, digits)? as i32;
+        let digits = elem_num(ctx, digits)?.trunc();
+        if let Some(rounded) = rounded_past_double(n, digits) {
+            // Away from 0 there is no 0 to round to, only a number too large to hold.
+            return Ok(match digits < 0.0 && n != 0.0 {
+                true => LiteralValue::Error(ExcelError::new_num()),
+                false => LiteralValue::Number(rounded),
+            });
+        }
+        let digits = digits as i32;
         let f = 10f64.powi(digits.abs());
         let mut scaled =
             crate::coercion::to_excel_precision(if digits >= 0 { n * f } else { n / f });
@@ -1622,8 +1662,8 @@ fn quotient_element(
     d: &LiteralValue,
 ) -> LiteralValue {
     let compute = || -> Result<LiteralValue, ExcelError> {
-        let n = elem_num(ctx, n)?;
-        let d = elem_num(ctx, d)?;
+        let n = toolpak_elem_num(ctx, n)?;
+        let d = toolpak_elem_num(ctx, d)?;
         if d == 0.0 {
             return Ok(LiteralValue::Error(ExcelError::new_div()));
         }
@@ -1835,7 +1875,7 @@ impl Function for SqrtPiFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        lift_elementwise(args, ctx, |elems| match elem_num(ctx, elems[0]) {
+        lift_elementwise(args, ctx, |elems| match toolpak_elem_num(ctx, elems[0]) {
             Ok(n) if n < 0.0 => LiteralValue::Error(ExcelError::new_num()),
             Ok(n) => LiteralValue::Number((n * std::f64::consts::PI).sqrt()),
             Err(e) => LiteralValue::Error(e),
@@ -1910,7 +1950,7 @@ impl Function for MultinomialFn {
                     LiteralValue::Error(e) => {
                         return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                     }
-                    other => coerce_num_in(ctx, &other)?.trunc() as i64,
+                    other => toolpak_elem_num(ctx, &other)?.trunc() as i64,
                 };
                 if n < 0 {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -2024,19 +2064,19 @@ impl Function for SeriesSumFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num_in(ctx, &other)?,
+            other => toolpak_elem_num(ctx, &other)?,
         };
         let n = match args[1].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num_in(ctx, &other)?,
+            other => toolpak_elem_num(ctx, &other)?,
         };
         let m = match args[2].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num_in(ctx, &other)?,
+            other => toolpak_elem_num(ctx, &other)?,
         };
 
         // The coefficients that are not blank, with their places: a blank one is a 0.
@@ -2155,45 +2195,39 @@ impl Function for SumsqFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let mut total = 0.0;
         for arg in args {
-            if let Ok(view) = arg.range_view() {
-                view.for_each_filled_cell(&mut |cell| {
-                    match cell {
-                        LiteralValue::Error(e) => return Err(e.clone()),
-                        LiteralValue::Number(n) => total += n * n,
-                        LiteralValue::Int(i) => {
-                            let n = *i as f64;
-                            total += n * n;
+            match arg.list_argument()? {
+                ListArgument::Cells(view) | ListArgument::Array(view) => view
+                    .for_each_filled_cell(&mut |cell| {
+                        match cell {
+                            LiteralValue::Error(e) => return Err(e.clone()),
+                            LiteralValue::Number(n) => total += n * n,
+                            LiteralValue::Int(i) => {
+                                let n = *i as f64;
+                                total += n * n;
+                            }
+                            LiteralValue::Date(d) => {
+                                let n = crate::builtins::datetime::date_to_serial(d);
+                                total += n * n;
+                            }
+                            LiteralValue::DateTime(dt) => {
+                                let n = crate::builtins::datetime::datetime_to_serial(dt);
+                                total += n * n;
+                            }
+                            LiteralValue::Time(t) => {
+                                let n = crate::builtins::datetime::time_to_fraction(t);
+                                total += n * n;
+                            }
+                            LiteralValue::Duration(d) => {
+                                let n = d.num_seconds() as f64 / 86_400.0;
+                                total += n * n;
+                            }
+                            _ => {}
                         }
-                        LiteralValue::Date(d) => {
-                            let n = crate::builtins::datetime::date_to_serial(d);
-                            total += n * n;
-                        }
-                        LiteralValue::DateTime(dt) => {
-                            let n = crate::builtins::datetime::datetime_to_serial(dt);
-                            total += n * n;
-                        }
-                        LiteralValue::Time(t) => {
-                            let n = crate::builtins::datetime::time_to_fraction(t);
-                            total += n * n;
-                        }
-                        LiteralValue::Duration(d) => {
-                            let n = d.num_seconds() as f64 / 86_400.0;
-                            total += n * n;
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                })?;
-            } else {
-                let v = arg.value()?.into_literal();
-                match v {
-                    LiteralValue::Error(e) => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                    }
-                    other => {
-                        let n = coerce_num_in(ctx, &other)?;
-                        total += n * n;
-                    }
+                        Ok(())
+                    })?,
+                ListArgument::Value(v) => {
+                    let n = coerce_num_for(arg, &v)?;
+                    total += n * n;
                 }
             }
         }
@@ -2271,8 +2305,8 @@ fn mround_element(
     multiple: &LiteralValue,
 ) -> LiteralValue {
     let compute = || -> Result<LiteralValue, ExcelError> {
-        let number = elem_num(ctx, number)?;
-        let multiple = elem_num(ctx, multiple)?;
+        let number = toolpak_elem_num(ctx, number)?;
+        let multiple = toolpak_elem_num(ctx, multiple)?;
 
         if multiple == 0.0 {
             return Ok(LiteralValue::Number(0.0));
@@ -2439,10 +2473,7 @@ fn roman_element(
                 LiteralValue::Number(n) => n.trunc() as i64,
                 LiteralValue::Int(i) => *i,
                 LiteralValue::Empty => 0,
-                LiteralValue::Error(e) => return Err(e.clone()),
-                _ => {
-                    return Ok(LiteralValue::Error(ExcelError::new_value()));
-                }
+                other => elem_num(ctx, other)?.trunc() as i64,
             },
             None => 0,
         };
@@ -2774,14 +2805,16 @@ fn decimal_element(
             LiteralValue::Text(s) => s.clone(),
             LiteralValue::Number(n) => format!("{}", n.trunc() as i64),
             LiteralValue::Int(i) => i.to_string(),
+            LiteralValue::Empty => String::new(),
             LiteralValue::Error(e) => return Err(e.clone()),
-            _ => {
-                return Ok(LiteralValue::Error(ExcelError::new_value()));
-            }
+            _ => return Err(ExcelError::new_num()),
         };
         let radix = elem_num(ctx, radix)?.trunc() as u32;
         if !(2..=36).contains(&radix) {
             return Ok(LiteralValue::Error(ExcelError::new_num()));
+        }
+        if text.is_empty() {
+            return Ok(LiteralValue::Number(0.0));
         }
         Ok(match i64::from_str_radix(text.trim(), radix) {
             Ok(v) => LiteralValue::Number(v as f64),

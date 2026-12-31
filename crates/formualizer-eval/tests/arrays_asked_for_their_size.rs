@@ -107,8 +107,6 @@ fn an_array_too_large_to_build_is_an_error_at_once() {
         "=ROWS(VSTACK(#,1))",
         "=ROWS(HSTACK(#,1))",
         "=ROWS(TOCOL(#))",
-        "=ROWS(TAKE(#,1000000))",
-        "=ROWS(DROP(#,1))",
         "=SUM(CHOOSEROWS(#,1)*#)",
         "=ROWS(EXPAND(1,1048576,16384))",
         "=ROWS(WRAPROWS({1,2,3},999999999))",
@@ -140,6 +138,9 @@ fn an_array_that_can_be_built_is_as_before() {
         ("=SUM(IF(Data!A1:C200=1,Data!C1:C200,0))", 2.0 * 229.0),
         ("=SUM(TRANSPOSE(Data!A1:A20000))", 598.0),
         ("=SUM(2-Data!B1:C3)", 3.0),
+        // A part of a range is a range, which is not built.
+        ("=ROWS(TAKE(Data!A1:XFD1048576,1000000))", 1_000_000.0),
+        ("=ROWS(DROP(Data!A1:XFD1048576,1))", 1_048_575.0),
     ] {
         assert_eq!(answer_at(&mut e, 3, 3, f), num(expected), "{f}");
     }

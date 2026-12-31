@@ -1,7 +1,7 @@
 //! rowsncolumns/spreadsheet#546 U17b follow-up — misc math / logical Excel parity pinned at the
 //! engine level: AND/OR/XOR ignore text and blanks inside references and are `#VALUE!` when a
-//! reference leaves nothing to test; IF/NOT coerce text booleans only in direct arguments (a
-//! cell that *says* "TRUE" is `#VALUE!`); CEILING/FLOOR families round the 15-digit quotient
+//! reference leaves nothing to test; IF/NOT read the text TRUE and FALSE, typed or in a cell, and
+//! no other text (Excel for Mac 16.118.1); CEILING/FLOOR families round the 15-digit quotient
 //! (`CEILING(0.3,0.1)` is exactly 0.3) and a zero significance is 0 for the CEILING family;
 //! POWER overflow is `#NUM!`; PRODUCT of a direct non-numeric text literal is `#VALUE!`.
 
@@ -80,22 +80,22 @@ fn and_or_ignore_blanks_and_text_inside_references() {
 }
 
 #[test]
-fn direct_text_arguments_still_coerce_or_fail() {
+fn typed_text_is_a_logical_or_is_passed_over() {
     assert_bool("=AND(\"TRUE\")", true);
     assert_bool("=OR(\"FALSE\",\"true\")", true);
     assert_bool("=XOR(\"TRUE\")", true);
-    assert_error("=AND(TRUE,\"a\")", ExcelErrorKind::Value);
-    assert_error("=OR(FALSE,\"a\")", ExcelErrorKind::Value);
+    assert_bool("=AND(TRUE,\"a\")", true);
+    assert_bool("=OR(FALSE,\"a\")", false);
     assert_error("=AND(\"1\")", ExcelErrorKind::Value);
 }
 
 #[test]
-fn if_and_not_reject_text_booleans_read_through_a_reference() {
-    assert_error("=IF(B1,1,2)", ExcelErrorKind::Value);
+fn if_and_not_read_the_text_true_typed_or_in_a_cell() {
+    assert_number("=IF(B1,1,2)", 1.0);
     assert_error("=IF(B3,1,2)", ExcelErrorKind::Value);
-    assert_error("=NOT(B1)", ExcelErrorKind::Value);
+    assert_error("=IF(\"1\",1,2)", ExcelErrorKind::Value);
+    assert_bool("=NOT(B1)", false);
     assert_error("=NOT(B3)", ExcelErrorKind::Value);
-    // Direct text booleans and real logicals/numbers in cells are unaffected.
     assert_number("=IF(\"TRUE\",1,2)", 1.0);
     assert_bool("=NOT(\"TRUE\")", false);
     assert_number("=IF(A3,1,2)", 1.0);

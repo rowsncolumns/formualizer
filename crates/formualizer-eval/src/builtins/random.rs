@@ -1,5 +1,6 @@
 //! Volatile functions like RAND, RANDBETWEEN.
 use crate::args::ArgSchema;
+use crate::builtins::utils::coerce_num_for;
 use crate::function::Function;
 use crate::rng::next_draw_salt;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -222,23 +223,20 @@ impl Function for RandBetweenFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        // Evaluate bounds as integers
-        let lo_v = args[0].value()?.into_literal();
-        let hi_v = args[1].value()?.into_literal();
-        let lo = match lo_v {
-            LiteralValue::Int(n) => n,
-            LiteralValue::Number(n) => n as i64,
-            _ => 0,
+        let bound = |arg: &ArgumentHandle| match arg.value()?.into_literal() {
+            // Excel takes no logical here.
+            LiteralValue::Boolean(_) => Err(ExcelError::new_value()),
+            v => coerce_num_for(arg, &v),
         };
-        let hi = match hi_v {
-            LiteralValue::Int(n) => n,
-            LiteralValue::Number(n) => n as i64,
-            _ => 0,
-        };
-        if hi < lo {
+        let (bottom, top) = (bound(&args[0])?, bound(&args[1])?);
+        if top < bottom {
             return Err(ExcelError::new(formualizer_common::ExcelErrorKind::Num)
                 .with_message("RANDBETWEEN: hi < lo".to_string()));
         }
+        // The whole numbers between the bounds, or the one above both when there is none:
+        // `RANDBETWEEN(1.2,1.8)` is 2.
+        let lo = bottom.ceil() as i64;
+        let hi = (top.floor() as i64).max(lo);
         let mut rng = ctx.rng_for_current(next_draw_salt(self.function_salt()));
         let n = if (hi - lo) as u64 == u64::MAX {
             lo

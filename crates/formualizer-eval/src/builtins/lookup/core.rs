@@ -10,6 +10,7 @@
 
 use super::lookup_utils::{blank_needle_as_zero, find_exact_index};
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::builtins::utils::{coerce_num_for, logical_arg, whole_number_arg};
 use crate::engine::lookup_index_cache::LookupAxis;
 use crate::engine::range_view::RangeView;
 use crate::engine::searched_line::{Line, SearchedLine};
@@ -172,16 +173,7 @@ impl Function for MatchFn {
             if let LiteralValue::Error(e) = mt_val {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            match mt_val {
-                LiteralValue::Number(n) => match_type = n,
-                LiteralValue::Int(i) => match_type = i as f64,
-                LiteralValue::Text(s) => {
-                    if let Ok(n) = s.parse::<f64>() {
-                        match_type = n;
-                    }
-                }
-                _ => {}
-            }
+            match_type = coerce_num_for(&args[2], &mt_val)?;
         }
         let mt = if match_type > 0.0 {
             1
@@ -319,18 +311,12 @@ impl Function for MatchFn {
 /// OMITTED (`VLOOKUP(v,tbl,c)`) is `TRUE` — approximate match. A slot that is PRESENT but EMPTY
 /// (`VLOOKUP(v,tbl,c,)`, or a reference to a blank cell) evaluates to `0` in Excel and is therefore
 /// `FALSE` — exact match. Numbers follow the usual logical coercion (`0` → exact, anything else →
-/// approximate); booleans are taken as-is.
+/// approximate); booleans are taken as-is, and so is the text `TRUE` or `FALSE`.
 fn range_lookup_flag(arg: Option<&ArgumentHandle<'_, '_>>) -> Result<bool, ExcelError> {
     let Some(arg) = arg else {
         return Ok(true);
     };
-    Ok(match arg.value()?.into_literal() {
-        LiteralValue::Boolean(b) => b,
-        LiteralValue::Empty => false,
-        LiteralValue::Int(i) => i != 0,
-        LiteralValue::Number(n) => n != 0.0,
-        _ => true,
-    })
+    logical_arg(arg)
 }
 
 #[derive(Debug)]
@@ -435,7 +421,7 @@ impl Function for VLookupFn {
                     required: true,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberStrict,
+                    coercion: CoercionPolicy::NumberLenientText,
                     max: None,
                     repeating: None,
                     default: None,
@@ -472,15 +458,7 @@ impl Function for VLookupFn {
 
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
-        let col_index = match args[2].value()?.into_literal() {
-            LiteralValue::Int(i) => i,
-            LiteralValue::Number(n) => n as i64,
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-        };
+        let col_index = whole_number_arg(&args[2])?;
         if col_index < 1 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
@@ -688,7 +666,7 @@ impl Function for HLookupFn {
                     required: true,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberStrict,
+                    coercion: CoercionPolicy::NumberLenientText,
                     max: None,
                     repeating: None,
                     default: None,
@@ -725,15 +703,7 @@ impl Function for HLookupFn {
 
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
-        let row_index = match args[2].value()?.into_literal() {
-            LiteralValue::Int(i) => i,
-            LiteralValue::Number(n) => n as i64,
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-        };
+        let row_index = whole_number_arg(&args[2])?;
         if row_index < 1 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),

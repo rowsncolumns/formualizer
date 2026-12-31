@@ -230,8 +230,8 @@ fn n_reduces_an_array_to_its_top_left_element() {
     assert_eq!(num(&eval("=N({7,8,9})")), 7.0);
     assert_eq!(num(&eval("=N({TRUE;2})")), 1.0);
     assert_eq!(num(&eval("=N({\"a\",1})")), 0.0);
-    // A multi-cell range from the formula's own row intersects implicitly (E2 → A2).
-    assert_eq!(num(&eval("=N(A1:A3)")), 20.0);
+    // A range too, wherever the formula stands: a file that means the cell of its own row writes `@`.
+    assert_eq!(num(&eval("=N(A1:A3)")), 10.0);
     assert_eq!(num(&eval("=N(A1)")), 10.0);
     assert_eq!(num(&eval("=N(\"5\")")), 0.0);
 }

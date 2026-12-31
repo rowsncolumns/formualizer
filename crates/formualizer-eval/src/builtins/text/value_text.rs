@@ -200,7 +200,10 @@ impl Function for NumberValueFn {
             Some(argument) => to_text(argument).map(|text| text.chars().next()),
             None => Ok(Some(default)),
         };
-        let number = match (separator(1, '.')?, separator(2, ',')?) {
+        // A call that names the comma as its decimal separator leaves the point to the groups.
+        let decimal = separator(1, '.')?;
+        let group = separator(2, if decimal == Some(',') { '.' } else { ',' })?;
+        let number = match (decimal, group) {
             (Some(decimal), Some(group)) => crate::coercion::parse_number_value(
                 &text,
                 decimal,

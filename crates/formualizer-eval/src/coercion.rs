@@ -210,13 +210,13 @@ fn parse_date_time_text_lazy(
 /// Logical coercion.
 /// - Accepts Boolean
 /// - Numbers: nonzero → true, zero → false
-/// - Text: "TRUE"/"FALSE" (ASCII case-insensitive)
+/// - Text: "TRUE"/"FALSE" (ASCII case-insensitive, spaces around it passed over)
 pub fn to_logical(value: &LiteralValue) -> Result<bool, ExcelError> {
     match value {
         LiteralValue::Boolean(b) => Ok(*b),
         LiteralValue::Number(n) => Ok(*n != 0.0),
         LiteralValue::Int(i) => Ok(*i != 0),
-        LiteralValue::Text(s) => match s.to_ascii_lowercase().as_str() {
+        LiteralValue::Text(s) => match s.trim_matches(' ').to_ascii_lowercase().as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
             _ => Err(ExcelError::new(ExcelErrorKind::Value)
@@ -394,7 +394,9 @@ mod tests {
         assert!(!to_logical(&LiteralValue::Number(0.0)).unwrap());
         assert!(to_logical(&LiteralValue::Text("TRUE".into())).unwrap());
         assert!(to_logical(&LiteralValue::Text("true".into())).unwrap());
-        assert!(to_logical(&LiteralValue::Text(" True ".into())).is_err());
+        assert!(to_logical(&LiteralValue::Text(" True ".into())).unwrap());
+        assert!(to_logical(&LiteralValue::Text("1".into())).is_err());
+        assert!(to_logical(&LiteralValue::Text("".into())).is_err());
     }
 
     #[test]

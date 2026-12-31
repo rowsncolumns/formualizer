@@ -1,4 +1,4 @@
-use super::super::utils::ARG_ANY_ONE;
+use super::super::utils::{ARG_ANY_ONE, logical_arg};
 use crate::args::ArgSchema;
 use crate::filled_cells::{FilledCells, JoinedTexts};
 use crate::function::Function;
@@ -562,17 +562,7 @@ impl Function for TextJoinFn {
         let delimiter = to_text(&args[0])?;
 
         // Get ignore_empty flag
-        let ignore_empty = match scalar_like_value(&args[1])? {
-            LiteralValue::Boolean(b) => b,
-            LiteralValue::Int(i) => i != 0,
-            LiteralValue::Number(f) => f != 0.0,
-            LiteralValue::Text(t) => t.to_uppercase() == "TRUE",
-            LiteralValue::Empty => false,
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            _ => false,
-        };
+        let ignore_empty = logical_arg(&args[1])?;
 
         // Ranges and arrays contribute every cell, not just their top-left.
         let delimiters = [delimiter];

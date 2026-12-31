@@ -1,4 +1,4 @@
-use super::super::utils::ARG_ANY_ONE;
+use super::super::utils::{ARG_ANY_ONE, whole_number_for};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -81,8 +81,8 @@ impl Function for MidFn {
             )));
         }
         let s = to_text(&args[0])?;
-        let start = number_like(&args[1])?;
-        let count = number_like(&args[2])?;
+        let start = whole_number_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let count = whole_number_for(&args[2], &scalar_like_value(&args[2])?)?;
         if start < 1 || count < 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
@@ -94,7 +94,7 @@ impl Function for MidFn {
                 String::new(),
             )));
         }
-        let end = ((start - 1) + count) as usize;
+        let end = (start - 1).saturating_add(count) as usize;
         let end = min(end, chars.len());
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
             chars[(start as usize - 1)..end].iter().collect(),
@@ -179,8 +179,10 @@ impl Function for SubstituteFn {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(text)));
         }
         if args.len() == 4 {
-            let instance = number_like(&args[3])?;
-            if instance <= 0 {
+            let which = scalar_like_value(&args[3])?;
+            let instance = whole_number_for(&args[3], &which)?;
+            // Excel takes no logical here.
+            if instance <= 0 || matches!(which, LiteralValue::Boolean(_)) {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new_value(),
                 )));
@@ -277,8 +279,8 @@ impl Function for ReplaceFn {
             )));
         }
         let text = to_text(&args[0])?;
-        let start = number_like(&args[1])?;
-        let num = number_like(&args[2])?;
+        let start = whole_number_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let num = whole_number_for(&args[2], &scalar_like_value(&args[2])?)?;
         let new = to_text(&args[3])?;
         if start < 1 || num < 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -291,7 +293,7 @@ impl Function for ReplaceFn {
         if start_idx > len {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(text)));
         }
-        let end_idx = (start_idx + num as usize).min(len);
+        let end_idx = start_idx.saturating_add(num as usize).min(len);
         chars.splice(start_idx..end_idx, new.chars());
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
             chars.into_iter().collect(),
@@ -317,25 +319,6 @@ fn to_text<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Result<String, ExcelError> {
         other => other.to_string(),
     })
 }
-fn number_like<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Result<i64, ExcelError> {
-    let v = scalar_like_value(arg)?;
-    Ok(match v {
-        LiteralValue::Int(i) => i,
-        LiteralValue::Number(f) => f as i64,
-        LiteralValue::Text(t) => t.parse::<i64>().unwrap_or(0),
-        LiteralValue::Boolean(b) => {
-            if b {
-                1
-            } else {
-                0
-            }
-        }
-        LiteralValue::Empty => 0,
-        LiteralValue::Error(e) => return Err(e),
-        other => other.to_string().parse::<i64>().unwrap_or(0),
-    })
-}
-
 use std::cmp::min;
 
 pub fn register_builtins() {

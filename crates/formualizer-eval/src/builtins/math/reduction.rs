@@ -2,7 +2,7 @@ use super::super::utils::{ARG_RANGE_NUM_LENIENT_ONE, coerce_num_for};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::function_contract::FunctionDependencyContract;
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, FunctionContext, ListArgument};
 use arrow_array::Array;
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
@@ -90,44 +90,42 @@ impl Function for MinFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let mut mv: Option<f64> = None;
         for a in args {
-            if let Ok(view) = a.range_view() {
-                // Propagate errors from range first
-                for res in view.errors_slices() {
-                    let (_, _, err_cols) = res?;
-                    for col in err_cols {
-                        if col.null_count() < col.len() {
-                            for i in 0..col.len() {
-                                if !col.is_null(i) {
-                                    return Ok(crate::traits::CalcValue::Scalar(
-                                        LiteralValue::Error(ExcelError::new(
-                                            crate::arrow_store::unmap_error_code(col.value(i)),
-                                        )),
-                                    ));
+            let argument = match a.list_argument() {
+                Ok(argument) => argument,
+                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+            };
+            match argument {
+                ListArgument::Cells(view) | ListArgument::Array(view) => {
+                    // Propagate errors from range first
+                    for res in view.errors_slices() {
+                        let (_, _, err_cols) = res?;
+                        for col in err_cols {
+                            if col.null_count() < col.len() {
+                                for i in 0..col.len() {
+                                    if !col.is_null(i) {
+                                        return Ok(crate::traits::CalcValue::Scalar(
+                                            LiteralValue::Error(ExcelError::new(
+                                                crate::arrow_store::unmap_error_code(col.value(i)),
+                                            )),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                for res in view.numbers_slices() {
-                    let (_, _, num_cols) = res?;
-                    for col in num_cols {
-                        if let Some(n) = arrow::compute::kernels::aggregate::min(col.as_ref()) {
-                            mv = Some(mv.map(|m| m.min(n)).unwrap_or(n));
+                    for res in view.numbers_slices() {
+                        let (_, _, num_cols) = res?;
+                        for col in num_cols {
+                            if let Some(n) = arrow::compute::kernels::aggregate::min(col.as_ref()) {
+                                mv = Some(mv.map(|m| m.min(n)).unwrap_or(n));
+                            }
                         }
                     }
                 }
-            } else {
-                let v = a.value()?.into_literal();
-                match v {
-                    LiteralValue::Error(e) => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                    }
-                    other => {
-                        if let Ok(n) = coerce_num_for(a, &other) {
-                            mv = Some(mv.map(|m| m.min(n)).unwrap_or(n));
-                        }
-                    }
+                ListArgument::Value(v) => {
+                    let n = coerce_num_for(a, &v)?;
+                    mv = Some(mv.map(|m| m.min(n)).unwrap_or(n));
                 }
             }
         }
@@ -220,44 +218,42 @@ impl Function for MaxFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let mut mv: Option<f64> = None;
         for a in args {
-            if let Ok(view) = a.range_view() {
-                // Propagate errors from range first
-                for res in view.errors_slices() {
-                    let (_, _, err_cols) = res?;
-                    for col in err_cols {
-                        if col.null_count() < col.len() {
-                            for i in 0..col.len() {
-                                if !col.is_null(i) {
-                                    return Ok(crate::traits::CalcValue::Scalar(
-                                        LiteralValue::Error(ExcelError::new(
-                                            crate::arrow_store::unmap_error_code(col.value(i)),
-                                        )),
-                                    ));
+            let argument = match a.list_argument() {
+                Ok(argument) => argument,
+                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+            };
+            match argument {
+                ListArgument::Cells(view) | ListArgument::Array(view) => {
+                    // Propagate errors from range first
+                    for res in view.errors_slices() {
+                        let (_, _, err_cols) = res?;
+                        for col in err_cols {
+                            if col.null_count() < col.len() {
+                                for i in 0..col.len() {
+                                    if !col.is_null(i) {
+                                        return Ok(crate::traits::CalcValue::Scalar(
+                                            LiteralValue::Error(ExcelError::new(
+                                                crate::arrow_store::unmap_error_code(col.value(i)),
+                                            )),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                for res in view.numbers_slices() {
-                    let (_, _, num_cols) = res?;
-                    for col in num_cols {
-                        if let Some(n) = arrow::compute::kernels::aggregate::max(col.as_ref()) {
-                            mv = Some(mv.map(|m| m.max(n)).unwrap_or(n));
+                    for res in view.numbers_slices() {
+                        let (_, _, num_cols) = res?;
+                        for col in num_cols {
+                            if let Some(n) = arrow::compute::kernels::aggregate::max(col.as_ref()) {
+                                mv = Some(mv.map(|m| m.max(n)).unwrap_or(n));
+                            }
                         }
                     }
                 }
-            } else {
-                let v = a.value()?.into_literal();
-                match v {
-                    LiteralValue::Error(e) => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                    }
-                    other => {
-                        if let Ok(n) = coerce_num_for(a, &other) {
-                            mv = Some(mv.map(|m| m.max(n)).unwrap_or(n));
-                        }
-                    }
+                ListArgument::Value(v) => {
+                    let n = coerce_num_for(a, &v)?;
+                    mv = Some(mv.map(|m| m.max(n)).unwrap_or(n));
                 }
             }
         }

@@ -1,4 +1,5 @@
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::builtins::utils::{logical_arg, whole_number_arg};
 use crate::function::{FnCaps, Function};
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
@@ -10,7 +11,7 @@ fn number_strict_scalar() -> ArgSchema {
         required: true,
         by_ref: false,
         shape: ShapeKind::Scalar,
-        coercion: CoercionPolicy::NumberStrict,
+        coercion: CoercionPolicy::NumberLenientText,
         max: None,
         repeating: None,
         default: None,
@@ -37,7 +38,7 @@ fn arg_byref_array() -> Vec<ArgSchema> {
             required: false,
             by_ref: false,
             shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberStrict,
+            coercion: CoercionPolicy::NumberLenientText,
             max: None,
             repeating: None,
             default: None,
@@ -48,7 +49,7 @@ fn arg_byref_array() -> Vec<ArgSchema> {
             required: false,
             by_ref: false,
             shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberStrict,
+            coercion: CoercionPolicy::NumberLenientText,
             max: None,
             repeating: None,
             default: None,
@@ -65,12 +66,7 @@ fn index_area<'a>(
     let area_num = match area_arg {
         None => 1,
         Some(a) if is_skipped_arg(a) => 1,
-        Some(a) => match a.value()?.into_literal() {
-            LiteralValue::Number(n) => n as i64,
-            LiteralValue::Int(i) => i,
-            LiteralValue::Error(e) => return Err(e),
-            _ => return Err(ExcelError::new(ExcelErrorKind::Value)),
-        },
+        Some(a) => whole_number_arg(a)?,
     };
     if area_num < 1 || area_num as usize > areas.len() {
         return Err(ExcelError::new(ExcelErrorKind::Ref));
@@ -98,7 +94,7 @@ fn arg_byref_reference() -> Vec<ArgSchema> {
             required: false,
             by_ref: false,
             shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberStrict,
+            coercion: CoercionPolicy::NumberLenientText,
             max: None,
             repeating: None,
             default: None,
@@ -109,7 +105,7 @@ fn arg_byref_reference() -> Vec<ArgSchema> {
             required: false,
             by_ref: false,
             shape: ShapeKind::Scalar,
-            coercion: CoercionPolicy::NumberStrict,
+            coercion: CoercionPolicy::NumberLenientText,
             max: None,
             repeating: None,
             default: None,
@@ -292,12 +288,8 @@ impl Function for IndexFn {
         let position = if is_skipped_arg(&args[1]) {
             0
         } else {
-            match args[1].value() {
-                Ok(cv) => match cv.into_literal() {
-                    LiteralValue::Number(n) => n as i64,
-                    LiteralValue::Int(i) => i,
-                    _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-                },
+            match whole_number_arg(&args[1]) {
+                Ok(n) => n,
                 Err(e) => return Some(Err(e)),
             }
         };
@@ -305,12 +297,8 @@ impl Function for IndexFn {
             Some(if is_skipped_arg(&args[2]) {
                 0
             } else {
-                match args[2].value() {
-                    Ok(cv) => match cv.into_literal() {
-                        LiteralValue::Number(n) => n as i64,
-                        LiteralValue::Int(i) => i,
-                        _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-                    },
+                match whole_number_arg(&args[2]) {
+                    Ok(n) => n,
                     Err(e) => return Some(Err(e)),
                 }
             })
@@ -356,9 +344,9 @@ impl Function for IndexFn {
 
         // 1-based indexing per Excel. A 0 means "the entire row" (column_num == 0)
         // or "the entire column" (row_num == 0); 0 for both yields the whole range.
-        // Negative indices are #REF!.
+        // Negative indices are #VALUE!.
         if row < 0 || col < 0 {
-            return Some(Err(ExcelError::new(ExcelErrorKind::Ref)));
+            return Some(Err(ExcelError::new(ExcelErrorKind::Value)));
         }
         let range_ref = |sheet, sr, sc, er, ec| ReferenceType::Range {
             sheet,
@@ -448,12 +436,7 @@ impl Function for IndexFn {
             if let Some(area_arg) = args.get(3)
                 && !is_skipped_arg(area_arg)
             {
-                let area_num = match area_arg.value()?.into_literal() {
-                    LiteralValue::Number(n) => n as i64,
-                    LiteralValue::Int(i) => i,
-                    LiteralValue::Error(e) => return Err(e),
-                    _ => return Err(ExcelError::new(ExcelErrorKind::Value)),
-                };
+                let area_num = whole_number_arg(area_arg)?;
                 if area_num != 1 {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                         ExcelError::new(ExcelErrorKind::Ref),
@@ -463,31 +446,20 @@ impl Function for IndexFn {
             let v = args[0].value()?.into_literal();
             let table: Vec<Vec<LiteralValue>> = match v {
                 LiteralValue::Array(rows) => rows,
+                LiteralValue::Error(e) => return Err(e),
                 other => vec![vec![other]],
             };
             // A skipped slot is 0, the whole column or row, as on the reference path.
-            let index = match args[1].value()?.into_literal() {
-                _ if is_skipped_arg(&args[1]) => 0,
-                LiteralValue::Number(n) => n as i64,
-                LiteralValue::Int(i) => i,
-                _ => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::new(ExcelErrorKind::Value),
-                    )));
-                }
+            let index = match &args[1] {
+                skipped if is_skipped_arg(skipped) => 0,
+                given => whole_number_arg(given)?,
             };
 
             // Optional explicit column_num (third argument).
             let explicit_col = if args.len() >= 3 {
-                Some(match args[2].value()?.into_literal() {
-                    _ if is_skipped_arg(&args[2]) => 0,
-                    LiteralValue::Number(n) => n as i64,
-                    LiteralValue::Int(i) => i,
-                    _ => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new(ExcelErrorKind::Value),
-                        )));
-                    }
+                Some(match &args[2] {
+                    skipped if is_skipped_arg(skipped) => 0,
+                    given => whole_number_arg(given)?,
                 })
             } else {
                 None
@@ -506,7 +478,7 @@ impl Function for IndexFn {
                 None => (index, 1),
             };
 
-            // Negative indices are #REF!. A 0 selects the entire row (column_num == 0)
+            // Negative indices are #VALUE!. A 0 selects the entire row (column_num == 0)
             // or entire column (row_num == 0); 0 for both yields the whole array.
             // This mirrors the reference path so the two don't drift apart.
             let ref_err = || {
@@ -515,7 +487,7 @@ impl Function for IndexFn {
                 )))
             };
             if row < 0 || col < 0 {
-                return Ok(ref_err());
+                return Err(ExcelError::new(ExcelErrorKind::Value));
             }
 
             // Wrap a multi-cell array result in a RangeView so aggregations
@@ -688,14 +660,7 @@ impl Function for OffsetFn {
             if is_skipped_arg(arg) {
                 return Ok(default);
             }
-            match arg.value() {
-                Ok(cv) => match cv.into_literal() {
-                    LiteralValue::Number(n) => Ok(n as i64),
-                    LiteralValue::Int(i) => Ok(i),
-                    _ => Err(ExcelError::new(ExcelErrorKind::Value)),
-                },
-                Err(e) => Err(e),
-            }
+            whole_number_arg(arg)
         };
         let dr = match scalar_or(&args[1], 0) {
             Ok(v) => v,
@@ -1045,13 +1010,8 @@ impl Function for IndirectFn {
         };
 
         let a1_style = if args.len() >= 2 {
-            match args[1].value() {
-                Ok(cv) => match cv.into_literal() {
-                    LiteralValue::Boolean(b) => b,
-                    LiteralValue::Int(i) => i != 0,
-                    LiteralValue::Number(n) => n != 0.0,
-                    _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-                },
+            match logical_arg(&args[1]) {
+                Ok(a1) => a1,
                 Err(e) => return Some(Err(e)),
             }
         } else {
@@ -1663,15 +1623,15 @@ mod tests {
     }
 
     #[test]
-    fn index_negative_index_is_ref() {
+    fn index_negative_index_is_value() {
         let wb = TestWorkbook::new()
             .with_cell_a1("Sheet1", "A1", LiteralValue::Int(10))
             .with_function(std::sync::Arc::new(IndexFn));
 
         let value = evaluate_formula("=INDEX(A1:C3,-1,2)", &wb).unwrap();
         match value {
-            LiteralValue::Error(err) => assert_eq!(err.kind, ExcelErrorKind::Ref),
-            other => panic!("expected #REF!, got {other:?}"),
+            LiteralValue::Error(err) => assert_eq!(err.kind, ExcelErrorKind::Value),
+            other => panic!("expected #VALUE!, got {other:?}"),
         }
     }
 
@@ -1732,13 +1692,13 @@ mod tests {
     }
 
     #[test]
-    fn index_array_constant_negative_is_ref() {
+    fn index_array_constant_negative_is_value() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(IndexFn));
 
         let value = evaluate_formula("=INDEX({1,2,3},-1)", &wb).unwrap();
         match value {
-            LiteralValue::Error(err) => assert_eq!(err.kind, ExcelErrorKind::Ref),
-            other => panic!("expected #REF!, got {other:?}"),
+            LiteralValue::Error(err) => assert_eq!(err.kind, ExcelErrorKind::Value),
+            other => panic!("expected #VALUE!, got {other:?}"),
         }
     }
 

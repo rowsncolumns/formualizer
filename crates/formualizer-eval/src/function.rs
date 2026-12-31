@@ -205,6 +205,15 @@ pub trait Function: Send + Sync + 'static {
             return self.eval(args, ctx);
         }
 
+        // One value taken where a list or several cells stand: gone through as Excel does,
+        // before the arguments are checked one by one (a list is no number).
+        if args.len() >= self.min_args()
+            && let Some(kinds) = crate::lift::places(self.name())
+            && let Some(lifted) = crate::lift::lift_places(self, kinds, args, ctx)?
+        {
+            return Ok(lifted);
+        }
+
         // Central argument validation (includes min-arity check)
         {
             use crate::args::{ValidationOptions, validate_and_prepare};

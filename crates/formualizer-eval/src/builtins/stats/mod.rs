@@ -20,13 +20,14 @@
 //!   out of range, #DIV/0! for STDEV/VAR sample with n < 2, etc.).
 
 mod forecast_ets;
+mod regression;
 
-use super::super::builtins::utils::{ARG_RANGE_NUM_LENIENT_ONE, coerce_num, coerce_num_for};
+use super::super::builtins::utils::{ARG_RANGE_NUM_LENIENT_ONE, coerce_num_for, logical_arg};
 use crate::args::ArgSchema;
 use crate::filled_cells::FilledCells;
 use crate::function::Function;
 use crate::function_contract::FunctionDependencyContract;
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, FunctionContext, ListArgument};
 use formualizer_common::{ExcelError, LiteralValue};
 // use std::collections::BTreeMap; // removed unused import
 use formualizer_macros::func_caps;
@@ -42,69 +43,54 @@ fn scalar_like_value(arg: &ArgumentHandle<'_, '_>) -> Result<LiteralValue, Excel
     })
 }
 
-/// Collect numeric inputs applying Excel statistical semantics:
-/// - Range references: include only numeric cells; skip text, logical, blank. Errors propagate.
-/// - Direct scalar arguments: attempt numeric coercion (so TRUE/FALSE, numeric text are included if
-///   coerce_num succeeds). Non-numeric text is ignored (Excel would treat a direct non-numeric text
-///   argument as #VALUE! in some contexts; covered by TODO for finer parity).
+/// The numbers a statistic is worked out over, as Excel picks them: among the cells of a reference
+/// or an array only the numbers, and an argument of the formula's own read as a number, `#VALUE!`
+/// where it is none ([`ArgumentHandle::list_argument`]). The first error is the answer.
 fn collect_numeric_stats(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError> {
-    collect_numeric_stats_with(args, false)
+    collect_list(args, |arg, v| coerce_num_for(arg, v).map(Some))
 }
 
-/// `collect_numeric_stats` with `strict_direct_text`: a direct scalar argument that cannot be
-/// coerced to a number (`PRODUCT("x")`) is `#VALUE!` instead of being ignored. Text inside
-/// references and arrays is still skipped.
-fn collect_numeric_stats_with(
+/// [`collect_numeric_stats`] for the modes, which pass over an argument that is not a number of its
+/// own: `MODE("4",4)` counts one 4.
+fn collect_numeric_mode(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError> {
+    collect_list(args, |arg, v| match v {
+        LiteralValue::Text(_) | LiteralValue::Boolean(_) => Ok(None),
+        v => coerce_num_for(arg, v).map(Some),
+    })
+}
+
+fn collect_list(
     args: &[ArgumentHandle],
-    strict_direct_text: bool,
+    own_value: impl Fn(&ArgumentHandle, &LiteralValue) -> Result<Option<f64>, ExcelError>,
 ) -> Result<Vec<f64>, ExcelError> {
     let mut out = Vec::new();
-    for a in args {
-        // Special-case: inline array literal argument should be treated like a list of direct scalar
-        // arguments (not a by-ref range). This allows boolean/text coercion per element akin to
-        // passing multiple scalars to the function.
-        if let Some(arr) = a.inline_array_literal()? {
-            for row in arr.into_iter() {
-                for cell in row.into_iter() {
-                    match cell {
-                        LiteralValue::Error(e) => return Err(e),
-                        other => {
-                            if let Ok(n) = coerce_num_for(a, &other) {
-                                out.push(n);
-                            }
-                        }
+    for arg in args {
+        match arg.list_argument()? {
+            ListArgument::Value(v) => out.extend(own_value(arg, &v)?),
+            ListArgument::Cells(view) | ListArgument::Array(view) => {
+                view.for_each_filled_cell(&mut |v| {
+                    match v {
+                        LiteralValue::Error(e) => return Err(e.clone()),
+                        LiteralValue::Number(n) => out.push(*n),
+                        LiteralValue::Int(i) => out.push(*i as f64),
+                        _ => {}
                     }
-                }
-            }
-            continue;
-        }
-
-        if let Ok(view) = a.range_view() {
-            view.for_each_filled_cell(&mut |v| {
-                match v {
-                    LiteralValue::Error(e) => return Err(e.clone()),
-                    LiteralValue::Number(n) => out.push(*n),
-                    LiteralValue::Int(i) => out.push(*i as f64),
-                    _ => {}
-                }
-                Ok(())
-            })?;
-        } else {
-            let v = scalar_like_value(a)?;
-            match v {
-                LiteralValue::Error(e) => return Err(e),
-                other => match coerce_num_for(a, &other) {
-                    Ok(n) => out.push(n),
-                    Err(_) if strict_direct_text && matches!(other, LiteralValue::Text(_)) => {
-                        return Err(ExcelError::new_value()
-                            .with_message("Direct text argument is not numeric"));
-                    }
-                    Err(_) => {}
-                },
+                    Ok(())
+                })?
             }
         }
     }
     Ok(out)
+}
+
+/// The place `LARGE` and `SMALL` look at in `count` numbers, from 1: `LARGE` rounds a broken one up
+/// and `SMALL` cuts it, and one past the last number is past it before it is cut.
+pub(crate) fn nth_place(k: f64, count: usize, largest: bool) -> Result<usize, ExcelError> {
+    let place = if largest { k.ceil() } else { k };
+    if k < 1.0 || !(place <= count as f64) {
+        return Err(ExcelError::new_num());
+    }
+    Ok(place as usize)
 }
 
 /* ─────────────── order-statistic selection (quickselect) ───────────────
@@ -275,7 +261,7 @@ impl Function for RankEqFn {
                 ExcelError::new_na(),
             )));
         }
-        let target = match coerce_num(&args[0].value()?.into_literal()) {
+        let target = match coerce_num_for(&args[0], &args[0].value()?.into_literal()) {
             Ok(n) => n,
             Err(_) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -284,11 +270,7 @@ impl Function for RankEqFn {
             }
         };
         // optional order arg at end if 3 args
-        let order = if args.len() >= 3 {
-            coerce_num(&args[2].value()?.into_literal()).unwrap_or(0.0)
-        } else {
-            0.0
-        };
+        let ascending = args.len() >= 3 && logical_arg(&args[2])?;
         let nums = collect_numeric_stats(&args[1..2])?; // only one ref range per Excel spec
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -296,7 +278,7 @@ impl Function for RankEqFn {
             )));
         }
         let mut sorted = nums; // copy
-        if order.abs() < 1e-12 {
+        if !ascending {
             // descending
             sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
         } else {
@@ -392,7 +374,7 @@ impl Function for RankAvgFn {
             )));
         }
         let t0 = scalar_like_value(&args[0])?;
-        let target = match coerce_num(&t0) {
+        let target = match coerce_num_for(&args[0], &t0) {
             Ok(n) => n,
             Err(_) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -400,12 +382,7 @@ impl Function for RankAvgFn {
                 )));
             }
         };
-        let order = if args.len() >= 3 {
-            let ord = scalar_like_value(&args[2])?;
-            coerce_num(&ord).unwrap_or(0.0)
-        } else {
-            0.0
-        };
+        let ascending = args.len() >= 3 && logical_arg(&args[2])?;
         let nums = collect_numeric_stats(&args[1..2])?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -413,7 +390,7 @@ impl Function for RankAvgFn {
             )));
         }
         let mut sorted = nums;
-        if order.abs() < 1e-12 {
+        if !ascending {
             sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
         } else {
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -508,28 +485,12 @@ impl Function for LARGE {
                 ExcelError::new_num(),
             )));
         }
-        let k = match coerce_num(&args.last().unwrap().value()?.into_literal()) {
-            Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
-        };
-        let k = k as i64;
-        if k < 1 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
-            )));
-        }
-        let mut nums = collect_numeric_stats(&args[..args.len() - 1])?;
-        if nums.is_empty() || k as usize > nums.len() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
-            )));
-        }
-        // k-th largest == (n-k)-th smallest: quickselect instead of full sort.
-        let idx = nums.len() - k as usize;
+        let last = args.len() - 1;
+        let k = coerce_num_for(&args[last], &args[last].value()?.into_literal())?;
+        let mut nums = collect_numeric_stats(&args[..last])?;
+        let place = nth_place(k, nums.len(), true)?;
+        // A quickselect in place of a full sort.
+        let idx = nums.len() - place;
         let v = nth_smallest(&mut nums, idx);
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(v)))
     }
@@ -608,28 +569,13 @@ impl Function for SMALL {
                 ExcelError::new_num(),
             )));
         }
-        let k = match coerce_num(&args.last().unwrap().value()?.into_literal()) {
-            Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
-        };
-        let k = k as i64;
-        if k < 1 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
-            )));
-        }
-        let mut nums = collect_numeric_stats(&args[..args.len() - 1])?;
-        if nums.is_empty() || k as usize > nums.len() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
-            )));
-        }
-        // k-th smallest: quickselect instead of full sort.
-        let v = nth_smallest(&mut nums, k as usize - 1);
+        let last = args.len() - 1;
+        let k = coerce_num_for(&args[last], &args[last].value()?.into_literal())?;
+        let mut nums = collect_numeric_stats(&args[..last])?;
+        let place = nth_place(k, nums.len(), false)?;
+        // A quickselect in place of a full sort.
+        let idx = place - 1;
+        let v = nth_smallest(&mut nums, idx);
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(v)))
     }
 }
@@ -1150,7 +1096,7 @@ impl Function for ModeSingleFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let mut nums = collect_numeric_stats(args)?;
+        let mut nums = collect_numeric_mode(args)?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_na(),
@@ -1260,7 +1206,7 @@ impl Function for ModeMultiFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let mut nums = collect_numeric_stats(args)?;
+        let mut nums = collect_numeric_mode(args)?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_na(),
@@ -1373,13 +1319,9 @@ impl Function for PercentileInc {
             )));
         }
         let pv = scalar_like_value(args.last().unwrap())?;
-        let p = match coerce_num(&pv) {
+        let p = match coerce_num_for(args.last().unwrap(), &pv) {
             Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
         let mut nums = collect_numeric_stats(&args[..args.len() - 1])?;
         if nums.is_empty() {
@@ -1469,13 +1411,9 @@ impl Function for PercentileExc {
             )));
         }
         let pv = scalar_like_value(args.last().unwrap())?;
-        let p = match coerce_num(&pv) {
+        let p = match coerce_num_for(args.last().unwrap(), &pv) {
             Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
         let mut nums = collect_numeric_stats(&args[..args.len() - 1])?;
         if nums.is_empty() {
@@ -1568,13 +1506,9 @@ impl Function for QuartileInc {
             )));
         }
         let qv = scalar_like_value(args.last().unwrap())?;
-        let q = match coerce_num(&qv) {
+        let q = match coerce_num_for(args.last().unwrap(), &qv) {
             Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
         let q_i = q as i64;
         if !(0..=4).contains(&q_i) {
@@ -1693,13 +1627,9 @@ impl Function for QuartileExc {
             )));
         }
         let qv = scalar_like_value(args.last().unwrap())?;
-        let q = match coerce_num(&qv) {
+        let q = match coerce_num_for(args.last().unwrap(), &qv) {
             Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
         let q_i = q as i64;
         if !(1..=3).contains(&q_i) {
@@ -1801,8 +1731,12 @@ impl Function for ProductFn {
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         // Excel: a direct non-numeric text literal is #VALUE!; text inside a
-        // reference is ignored, and a range with nothing numeric multiplies to 0.
-        let nums = collect_numeric_stats_with(args, true)?;
+        // reference is ignored, and a range with nothing numeric multiplies to 0. An argument
+        // left out multiplies by nothing.
+        let mut nums = Vec::new();
+        for arg in args.iter().filter(|arg| !arg.is_skipped()) {
+            nums.extend(collect_numeric_stats(std::slice::from_ref(arg))?);
+        }
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
         }
@@ -2332,7 +2266,7 @@ fn eval_maxminifs<'a, 'b>(
                 }
             }
             if all_match {
-                return match coerce_num(&target_val) {
+                return match coerce_num_for(&args[0], &target_val) {
                     Ok(n) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(n))),
                     Err(_) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0))),
                 };
@@ -2506,19 +2440,19 @@ impl Function for TrimmeanFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let percent = match args[1].value()?.into_literal() {
+            LiteralValue::Error(e) => {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+            }
+            other => coerce_num_for(&args[1], &other)?,
+        };
+
         let mut nums = collect_numeric_stats(&args[0..1])?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
             )));
         }
-
-        let percent = match args[1].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => coerce_num(&other)?,
-        };
 
         // Percent must be between 0 and 1 (exclusive of 1)
         if !(0.0..1.0).contains(&percent) {
@@ -2920,24 +2854,9 @@ impl Function for DevsqFn {
 STATISTICAL DISTRIBUTION FUNCTIONS
 ═══════════════════════════════════════════════════════════════════════════ */
 
-/// Helper: Standard normal CDF using error function approximation
+/// Helper: Standard normal CDF, to the last digits in both tails.
 fn std_norm_cdf(z: f64) -> f64 {
-    // Use the complementary error function: Φ(z) = 0.5 * erfc(-z / sqrt(2))
-    // Approximation using Abramowitz and Stegun formula 7.1.26
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-    let p = 0.3275911;
-
-    let sign = if z < 0.0 { -1.0 } else { 1.0 };
-    let z_abs = z.abs() / std::f64::consts::SQRT_2;
-
-    let t = 1.0 / (1.0 + p * z_abs);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-z_abs * z_abs).exp();
-
-    0.5 * (1.0 + sign * y)
+    0.5 * super::engineering::erfc_direct(-z / std::f64::consts::SQRT_2)
 }
 
 /// Helper: Standard normal PDF
@@ -2946,10 +2865,17 @@ fn std_norm_pdf(z: f64) -> f64 {
     inv_sqrt_2pi * (-0.5 * z * z).exp()
 }
 
-/// Helper: Inverse standard normal CDF (probit function)
-/// Uses Rational approximation from Abramowitz and Stegun
-#[allow(clippy::excessive_precision)]
+/// Helper: Inverse standard normal CDF (probit function).
 fn std_norm_inv(p: f64) -> Option<f64> {
+    let z = std_norm_inv_near(p)?;
+    // One step of Halley's method takes the nine digits of the approximation to all of them.
+    let off = (std_norm_cdf(z) - p) / std_norm_pdf(z);
+    Some(z - off / (1.0 + z * off / 2.0))
+}
+
+/// Acklam's rational approximation of [`std_norm_inv`].
+#[allow(clippy::excessive_precision)]
+fn std_norm_inv_near(p: f64) -> Option<f64> {
     if p <= 0.0 || p >= 1.0 {
         return None;
     }
@@ -3057,12 +2983,8 @@ impl Function for NormSDistFn {
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
         use std::sync::LazyLock;
-        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
-            vec![
-                ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
-            ]
-        });
+        static SCHEMA: LazyLock<Vec<ArgSchema>> =
+            LazyLock::new(|| vec![ArgSchema::number_lenient_scalar(), ArgSchema::any()]);
         &SCHEMA[..]
     }
     fn eval<'a, 'b, 'c>(
@@ -3070,8 +2992,8 @@ impl Function for NormSDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let z = coerce_num(&scalar_like_value(&args[0])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[1])?)? != 0.0;
+        let z = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let cumulative = logical_arg(&args[1])?;
 
         let result = if cumulative {
             std_norm_cdf(z)
@@ -3108,7 +3030,7 @@ impl Function for NormSDistLegacyFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let z = coerce_num(&scalar_like_value(&args[0])?)?;
+        let z = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             std_norm_cdf(z),
         )))
@@ -3173,7 +3095,7 @@ impl Function for NormSInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
 
         match std_norm_inv(p) {
             Some(z) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(z))),
@@ -3238,7 +3160,7 @@ impl Function for NormDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -3248,10 +3170,10 @@ impl Function for NormDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let mean = coerce_num(&scalar_like_value(&args[1])?)?;
-        let std_dev = coerce_num(&scalar_like_value(&args[2])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let mean = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let std_dev = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
+        let cumulative = logical_arg(&args[3])?;
 
         if std_dev <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -3334,9 +3256,9 @@ impl Function for NormInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let mean = coerce_num(&scalar_like_value(&args[1])?)?;
-        let std_dev = coerce_num(&scalar_like_value(&args[2])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let mean = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let std_dev = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
 
         if std_dev <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -3405,7 +3327,7 @@ impl Function for LognormDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -3415,10 +3337,10 @@ impl Function for LognormDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let mean = coerce_num(&scalar_like_value(&args[1])?)?;
-        let std_dev = coerce_num(&scalar_like_value(&args[2])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let mean = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let std_dev = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
+        let cumulative = logical_arg(&args[3])?;
         Ok(scalar_result(lognorm_dist(x, mean, std_dev, cumulative)))
     }
 }
@@ -3470,9 +3392,9 @@ impl Function for LognormdistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let mean = coerce_num(&scalar_like_value(&args[1])?)?;
-        let std_dev = coerce_num(&scalar_like_value(&args[2])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let mean = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let std_dev = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
         Ok(scalar_result(lognorm_dist(x, mean, std_dev, true)))
     }
 }
@@ -3539,9 +3461,9 @@ impl Function for LognormInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let mean = coerce_num(&scalar_like_value(&args[1])?)?;
-        let std_dev = coerce_num(&scalar_like_value(&args[2])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let mean = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let std_dev = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
 
         if std_dev <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -3615,7 +3537,7 @@ impl Function for PhiFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let z = coerce_num(&scalar_like_value(&args[0])?)?;
+        let z = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             std_norm_pdf(z),
         )))
@@ -3676,7 +3598,7 @@ impl Function for GaussFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let z = coerce_num(&scalar_like_value(&args[0])?)?;
+        let z = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
         // GAUSS(z) = Φ(z) - 0.5
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             std_norm_cdf(z) - 0.5,
@@ -3687,6 +3609,9 @@ impl Function for GaussFn {
 /// Helper: Log-gamma function
 #[allow(clippy::excessive_precision)]
 fn ln_gamma(x: f64) -> f64 {
+    if x == 1.0 || x == 2.0 {
+        return 0.0;
+    }
     // Lanczos approximation
     const G: f64 = 7.0;
     const C: [f64; 9] = [
@@ -4050,7 +3975,7 @@ impl Function for TDistFn {
             vec![
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -4060,9 +3985,9 @@ impl Function for TDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[2])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let cumulative = logical_arg(&args[2])?;
 
         if df < 1.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4139,8 +4064,8 @@ impl Function for TInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
 
         if df < 1.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4208,7 +4133,7 @@ impl Function for ChisqDistFn {
             vec![
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -4218,9 +4143,9 @@ impl Function for ChisqDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[2])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let cumulative = logical_arg(&args[2])?;
 
         if df < 1.0 || x < 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4297,8 +4222,8 @@ impl Function for ChisqInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
 
         if df < 1.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4367,7 +4292,7 @@ impl Function for FDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -4377,10 +4302,10 @@ impl Function for FDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let d1 = coerce_num(&scalar_like_value(&args[1])?)?;
-        let d2 = coerce_num(&scalar_like_value(&args[2])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let d1 = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let d2 = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
+        let cumulative = logical_arg(&args[3])?;
 
         if d1 < 1.0 || d2 < 1.0 || x < 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4458,9 +4383,9 @@ impl Function for FInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let d1 = coerce_num(&scalar_like_value(&args[1])?)?;
-        let d2 = coerce_num(&scalar_like_value(&args[2])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let d1 = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let d2 = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
 
         if d1 < 1.0 || d2 < 1.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4538,9 +4463,9 @@ impl Function for StandardizeFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let mean = coerce_num(&scalar_like_value(&args[1])?)?;
-        let std_dev = coerce_num(&scalar_like_value(&args[2])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let mean = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let std_dev = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
 
         if std_dev <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4638,7 +4563,7 @@ impl Function for BinomDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -4648,10 +4573,10 @@ impl Function for BinomDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let k = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
-        let n = coerce_num(&scalar_like_value(&args[1])?)?.trunc() as i64;
-        let p = coerce_num(&scalar_like_value(&args[2])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
+        let k = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?.trunc() as i64;
+        let n = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?.trunc() as i64;
+        let p = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
+        let cumulative = logical_arg(&args[3])?;
 
         if n < 0 || k < 0 || k > n || !(0.0..=1.0).contains(&p) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4732,7 +4657,7 @@ impl Function for PoissonDistFn {
             vec![
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -4742,9 +4667,9 @@ impl Function for PoissonDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let k = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
-        let lambda = coerce_num(&scalar_like_value(&args[1])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[2])?)? != 0.0;
+        let k = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?.trunc() as i64;
+        let lambda = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let cumulative = logical_arg(&args[2])?;
 
         if k < 0 || lambda < 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4821,7 +4746,7 @@ impl Function for ExponDistFn {
             vec![
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -4831,9 +4756,9 @@ impl Function for ExponDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let lambda = coerce_num(&scalar_like_value(&args[1])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[2])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let lambda = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let cumulative = logical_arg(&args[2])?;
 
         if x < 0.0 || lambda <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4908,7 +4833,7 @@ impl Function for GammaDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -4918,10 +4843,10 @@ impl Function for GammaDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let alpha = coerce_num(&scalar_like_value(&args[1])?)?; // shape
-        let beta = coerce_num(&scalar_like_value(&args[2])?)?; // scale
-        let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let alpha = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?; // shape
+        let beta = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?; // scale
+        let cumulative = logical_arg(&args[3])?;
 
         if x < 0.0 || alpha <= 0.0 || beta <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -4997,7 +4922,7 @@ impl Function for WeibullDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -5007,10 +4932,10 @@ impl Function for WeibullDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let alpha = coerce_num(&scalar_like_value(&args[1])?)?; // shape
-        let beta = coerce_num(&scalar_like_value(&args[2])?)?; // scale
-        let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let alpha = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?; // shape
+        let beta = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?; // scale
+        let cumulative = logical_arg(&args[3])?;
 
         if x < 0.0 || alpha <= 0.0 || beta <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -5096,7 +5021,7 @@ impl Function for BetaDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
             ]
@@ -5108,19 +5033,19 @@ impl Function for BetaDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let alpha = coerce_num(&scalar_like_value(&args[1])?)?;
-        let beta_param = coerce_num(&scalar_like_value(&args[2])?)?;
-        let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let alpha = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let beta_param = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
+        let cumulative = logical_arg(&args[3])?;
 
         // Optional bounds A and B (default 0 and 1)
         let a = if args.len() > 4 {
-            coerce_num(&scalar_like_value(&args[4])?)?
+            coerce_num_for(&args[4], &scalar_like_value(&args[4])?)?
         } else {
             0.0
         };
         let b = if args.len() > 5 {
-            coerce_num(&scalar_like_value(&args[5])?)?
+            coerce_num_for(&args[5], &scalar_like_value(&args[5])?)?
         } else {
             1.0
         };
@@ -5212,16 +5137,16 @@ impl Function for BetadistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let alpha = coerce_num(&scalar_like_value(&args[1])?)?;
-        let beta_param = coerce_num(&scalar_like_value(&args[2])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let alpha = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let beta_param = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
         let a = if args.len() > 3 {
-            coerce_num(&scalar_like_value(&args[3])?)?
+            coerce_num_for(&args[3], &scalar_like_value(&args[3])?)?
         } else {
             0.0
         };
         let b = if args.len() > 4 {
-            coerce_num(&scalar_like_value(&args[4])?)?
+            coerce_num_for(&args[4], &scalar_like_value(&args[4])?)?
         } else {
             1.0
         };
@@ -5279,7 +5204,7 @@ impl Function for NegbinomDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -5289,10 +5214,10 @@ impl Function for NegbinomDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let number_f = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64; // number of failures
-        let number_s = coerce_num(&scalar_like_value(&args[1])?)?.trunc() as i64; // number of successes
-        let prob_s = coerce_num(&scalar_like_value(&args[2])?)?; // probability of success
-        let cumulative = coerce_num(&scalar_like_value(&args[3])?)? != 0.0;
+        let number_f = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?.trunc() as i64; // number of failures
+        let number_s = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?.trunc() as i64; // number of successes
+        let prob_s = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?; // probability of success
+        let cumulative = logical_arg(&args[3])?;
         Ok(scalar_result(negbinom_dist(
             number_f, number_s, prob_s, cumulative,
         )))
@@ -5351,9 +5276,9 @@ impl Function for NegbinomdistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let number_f = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
-        let number_s = coerce_num(&scalar_like_value(&args[1])?)?.trunc() as i64;
-        let prob_s = coerce_num(&scalar_like_value(&args[2])?)?;
+        let number_f = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?.trunc() as i64;
+        let number_s = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?.trunc() as i64;
+        let prob_s = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
         Ok(scalar_result(negbinom_dist(
             number_f, number_s, prob_s, false,
         )))
@@ -5411,7 +5336,7 @@ impl Function for HypgeomDistFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -5421,11 +5346,11 @@ impl Function for HypgeomDistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let sample_s = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64; // successes in sample
-        let number_sample = coerce_num(&scalar_like_value(&args[1])?)?.trunc() as i64; // sample size
-        let population_s = coerce_num(&scalar_like_value(&args[2])?)?.trunc() as i64; // successes in population
-        let number_pop = coerce_num(&scalar_like_value(&args[3])?)?.trunc() as i64; // population size
-        let cumulative = coerce_num(&scalar_like_value(&args[4])?)? != 0.0;
+        let sample_s = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?.trunc() as i64; // successes in sample
+        let number_sample = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?.trunc() as i64; // sample size
+        let population_s = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?.trunc() as i64; // successes in population
+        let number_pop = coerce_num_for(&args[3], &scalar_like_value(&args[3])?)?.trunc() as i64; // population size
+        let cumulative = logical_arg(&args[4])?;
         Ok(scalar_result(hypgeom_dist(
             sample_s,
             number_sample,
@@ -5507,10 +5432,10 @@ impl Function for HypgeomdistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let sample_s = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
-        let number_sample = coerce_num(&scalar_like_value(&args[1])?)?.trunc() as i64;
-        let population_s = coerce_num(&scalar_like_value(&args[2])?)?.trunc() as i64;
-        let number_pop = coerce_num(&scalar_like_value(&args[3])?)?.trunc() as i64;
+        let sample_s = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?.trunc() as i64;
+        let number_sample = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?.trunc() as i64;
+        let population_s = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?.trunc() as i64;
+        let number_pop = coerce_num_for(&args[3], &scalar_like_value(&args[3])?)?.trunc() as i64;
         Ok(scalar_result(hypgeom_dist(
             sample_s,
             number_sample,
@@ -6211,7 +6136,7 @@ impl Function for FisherFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
 
         // FISHER requires -1 < x < 1
         if x <= -1.0 || x >= 1.0 {
@@ -6281,7 +6206,7 @@ impl Function for FisherInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let y = coerce_num(&scalar_like_value(&args[0])?)?;
+        let y = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
 
         // Inverse Fisher transformation: (e^(2y) - 1) / (e^(2y) + 1)
         let e2y = (2.0 * y).exp();
@@ -6351,7 +6276,7 @@ impl Function for ForecastLinearFn {
         // args[0] = x value to forecast
         // args[1] = known_y's
         // args[2] = known_x's
-        let x = match coerce_num(&scalar_like_value(&args[0])?) {
+        let x = match coerce_num_for(&args[0], &scalar_like_value(&args[0])?) {
             Ok(n) => n,
             Err(_) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -6404,9 +6329,12 @@ impl Function for ForecastLinearFn {
 ///
 /// # Remarks
 /// - `known_y` is required; `known_x` defaults to `1..n` when omitted.
+/// - Beside a column of y values each column of `known_x` is a variable, beside a row each row. Their
+///   slopes come last variable first, the intercept after them.
+/// - A variable that says nothing the others do not has the slope 0.
 /// - `const` controls whether an intercept is fitted (`TRUE` by default).
-/// - `stats=TRUE` returns a `5x2` result block; otherwise it returns `1x2`.
-/// - Returns spreadsheet errors for mismatched lengths, empty data, or degenerate x-values.
+/// - `stats=TRUE` returns five rows (`#N/A` where a row has nothing more to say); otherwise one.
+/// - Arrays that do not fit each other are `#REF!`; a cell that is not a number is `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -6454,199 +6382,7 @@ impl Function for LinestFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        // args[0] = known_y's (required)
-        // args[1] = known_x's (optional, defaults to {1,2,3,...})
-        // args[2] = const (optional, default TRUE - whether to compute intercept)
-        // args[3] = stats (optional, default FALSE - whether to return additional statistics)
-
-        let y_vals = collect_numeric_stats(&args[0..1])?;
-
-        if y_vals.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-
-        // Get known_x's or generate default {1, 2, 3, ...}
-        let x_vals = if args.len() >= 2 {
-            collect_numeric_stats(&args[1..2])?
-        } else {
-            (1..=y_vals.len()).map(|i| i as f64).collect()
-        };
-
-        // Arrays must have same length
-        if y_vals.len() != x_vals.len() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_ref(),
-            )));
-        }
-
-        // Parse const argument (default TRUE)
-        let use_const = if args.len() >= 3 {
-            match scalar_like_value(&args[2])? {
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                _ => true,
-            }
-        } else {
-            true
-        };
-
-        // Parse stats argument (default FALSE)
-        let return_stats = if args.len() >= 4 {
-            match scalar_like_value(&args[3])? {
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                _ => false,
-            }
-        } else {
-            false
-        };
-
-        let n = x_vals.len() as f64;
-
-        // Calculate regression coefficients
-        let (slope, intercept) = if use_const {
-            // Normal linear regression with intercept
-            let mean_x = x_vals.iter().sum::<f64>() / n;
-            let mean_y = y_vals.iter().sum::<f64>() / n;
-
-            let mut sum_xy = 0.0;
-            let mut sum_x2 = 0.0;
-
-            for i in 0..x_vals.len() {
-                let dx = x_vals[i] - mean_x;
-                let dy = y_vals[i] - mean_y;
-                sum_xy += dx * dy;
-                sum_x2 += dx * dx;
-            }
-
-            if sum_x2 == 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_div(),
-                )));
-            }
-
-            let slope = sum_xy / sum_x2;
-            let intercept = mean_y - slope * mean_x;
-            (slope, intercept)
-        } else {
-            // Regression through origin (intercept = 0)
-            let mut sum_xy = 0.0;
-            let mut sum_x2 = 0.0;
-
-            for i in 0..x_vals.len() {
-                sum_xy += x_vals[i] * y_vals[i];
-                sum_x2 += x_vals[i] * x_vals[i];
-            }
-
-            if sum_x2 == 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_div(),
-                )));
-            }
-
-            let slope = sum_xy / sum_x2;
-            (slope, 0.0)
-        };
-
-        if !return_stats {
-            // Return just slope and intercept as 1x2 array: [[slope, intercept]]
-            let row = vec![LiteralValue::Number(slope), LiteralValue::Number(intercept)];
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(vec![
-                row,
-            ])));
-        }
-
-        // Calculate additional statistics for stats=TRUE
-        // Row 1: [slope, intercept]
-        // Row 2: [se_slope, se_intercept]
-        // Row 3: [r_squared, se_y]
-        // Row 4: [F_statistic, df]
-        // Row 5: [ss_reg, ss_resid]
-
-        let mean_y = y_vals.iter().sum::<f64>() / n;
-
-        // Calculate residuals and sums of squares
-        let mut ss_resid = 0.0; // Sum of squared residuals
-        let mut ss_tot = 0.0; // Total sum of squares
-
-        for i in 0..x_vals.len() {
-            let y_pred = slope * x_vals[i] + intercept;
-            let residual = y_vals[i] - y_pred;
-            ss_resid += residual * residual;
-            let dy_tot = y_vals[i] - mean_y;
-            ss_tot += dy_tot * dy_tot;
-        }
-
-        let ss_reg = ss_tot - ss_resid; // Regression sum of squares
-
-        // R-squared
-        let r_squared = if ss_tot == 0.0 {
-            1.0 // Perfect fit or all y values are the same
-        } else {
-            1.0 - (ss_resid / ss_tot)
-        };
-
-        // Degrees of freedom
-        let df = if use_const {
-            (n as i64 - 2).max(1) as f64 // n - k - 1 where k=1 (one predictor)
-        } else {
-            (n as i64 - 1).max(1) as f64 // n - k when no intercept
-        };
-
-        // Standard error of y estimate
-        let se_y = if df > 0.0 {
-            (ss_resid / df).sqrt()
-        } else {
-            0.0
-        };
-
-        // Standard errors of coefficients
-        let mean_x = x_vals.iter().sum::<f64>() / n;
-        let mut sum_x2_centered = 0.0;
-        let mut sum_x2_raw = 0.0;
-        for &xi in &x_vals {
-            sum_x2_centered += (xi - mean_x).powi(2);
-            sum_x2_raw += xi * xi;
-        }
-
-        let se_slope = if sum_x2_centered > 0.0 && df > 0.0 {
-            se_y / sum_x2_centered.sqrt()
-        } else {
-            f64::NAN
-        };
-
-        let se_intercept = if use_const && sum_x2_centered > 0.0 && df > 0.0 {
-            se_y * (sum_x2_raw / (n * sum_x2_centered)).sqrt()
-        } else {
-            f64::NAN
-        };
-
-        // F-statistic
-        let f_stat = if ss_resid > 0.0 && df > 0.0 {
-            (ss_reg / 1.0) / (ss_resid / df) // MSR / MSE
-        } else if ss_resid == 0.0 {
-            f64::INFINITY // Perfect fit
-        } else {
-            f64::NAN
-        };
-
-        // Build 5x2 result array
-        let rows = vec![
-            vec![LiteralValue::Number(slope), LiteralValue::Number(intercept)],
-            vec![
-                LiteralValue::Number(se_slope),
-                LiteralValue::Number(se_intercept),
-            ],
-            vec![LiteralValue::Number(r_squared), LiteralValue::Number(se_y)],
-            vec![LiteralValue::Number(f_stat), LiteralValue::Number(df)],
-            vec![LiteralValue::Number(ss_reg), LiteralValue::Number(ss_resid)],
-        ];
-
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)))
+        regression::linest(args)
     }
 }
 
@@ -6714,9 +6450,9 @@ impl Function for ConfidenceNormFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let alpha = coerce_num(&scalar_like_value(&args[0])?)?;
-        let std_dev = coerce_num(&scalar_like_value(&args[1])?)?;
-        let size = coerce_num(&scalar_like_value(&args[2])?)?;
+        let alpha = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let std_dev = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let size = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?.trunc();
 
         // Validate inputs
         if alpha <= 0.0 || alpha >= 1.0 {
@@ -6814,9 +6550,9 @@ impl Function for ConfidenceTFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let alpha = coerce_num(&scalar_like_value(&args[0])?)?;
-        let std_dev = coerce_num(&scalar_like_value(&args[1])?)?;
-        let size = coerce_num(&scalar_like_value(&args[2])?)?;
+        let alpha = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let std_dev = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let size = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?.trunc();
 
         // Validate inputs - size must be >= 2 for t-distribution (df = size - 1 >= 1)
         if alpha <= 0.0 || alpha >= 1.0 {
@@ -6935,14 +6671,14 @@ impl Function for ZTestFn {
             )));
         }
 
-        let x = coerce_num(&scalar_like_value(&args[1])?)?;
+        let x = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
 
         let n = data.len() as f64;
         let mean: f64 = data.iter().sum::<f64>() / n;
 
         // Calculate sigma: use provided value or compute population std dev
         let sigma = if args.len() > 2 {
-            let s = coerce_num(&scalar_like_value(&args[2])?)?;
+            let s = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
             if s <= 0.0 {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new_num(),
@@ -6988,7 +6724,8 @@ impl Function for ZTestFn {
 /// - `known_y` is required; `known_x` defaults to `1..n` when omitted.
 /// - `new_x` defaults to `known_x` when omitted.
 /// - `const` defaults to `TRUE`; set to `FALSE` to force a zero intercept.
-/// - Returns spreadsheet errors for empty data, mismatched lengths, or degenerate x-variance.
+/// - `known_x` may hold several variables, as in `LINEST`; `new_x` then has as many.
+/// - Arrays that do not fit each other are `#REF!`; a cell that is not a number is `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -7008,33 +6745,6 @@ impl Function for ZTestFn {
 #[derive(Debug)]
 pub struct TrendFn;
 
-/// Excel spills `TREND` / `GROWTH` in the orientation of `new_x` — or of `known_y` when `new_x`
-/// is omitted: a single-column input spills DOWN, anything else across (rowsncolumns/spreadsheet#939
-/// G-09). A 1×1 input is a scalar either way.
-fn regression_output_is_column(arg: &ArgumentHandle<'_, '_>) -> bool {
-    match arg.value() {
-        Ok(crate::traits::CalcValue::Range(rv)) => {
-            let (rows, cols) = rv.dims();
-            rows > 1 && cols == 1
-        }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(rows))) => {
-            rows.len() > 1 && rows.iter().all(|r| r.len() == 1)
-        }
-        _ => false,
-    }
-}
-
-fn regression_output(
-    predicted: Vec<LiteralValue>,
-    column: bool,
-) -> crate::traits::CalcValue<'static> {
-    let rows = if column {
-        predicted.into_iter().map(|v| vec![v]).collect()
-    } else {
-        vec![predicted]
-    };
-    crate::traits::CalcValue::Scalar(LiteralValue::Array(rows))
-}
 /// [formualizer-docgen:schema:start]
 /// Name: TREND
 /// Type: TrendFn
@@ -7064,128 +6774,7 @@ impl Function for TrendFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        // TREND: args[0] = known_y's (required)
-        // args[1] = known_x's (optional, defaults to {1,2,3,...})
-        // args[2] = new_x's (optional, defaults to known_x's)
-        // args[3] = const (optional, default TRUE - whether to compute intercept)
-
-        let y_vals = collect_numeric_stats(&args[0..1])?;
-
-        if y_vals.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-
-        // Helper to check if argument is empty/omitted
-        // Note: Empty arguments are represented as empty text strings by the parser
-        fn is_arg_empty(arg: &ArgumentHandle) -> bool {
-            match scalar_like_value(arg) {
-                Ok(LiteralValue::Empty) => true,
-                Ok(LiteralValue::Text(s)) if s.is_empty() => true,
-                _ => false,
-            }
-        }
-
-        // Get known_x's or generate default {1, 2, 3, ...}
-        let x_vals = if args.len() >= 2 && !is_arg_empty(&args[1]) {
-            collect_numeric_stats(&args[1..2])?
-        } else {
-            (1..=y_vals.len()).map(|i| i as f64).collect()
-        };
-
-        // Arrays must have same length
-        if y_vals.len() != x_vals.len() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_ref(),
-            )));
-        }
-
-        // Get new_x's or use known_x's - check if argument is empty/omitted
-        let has_new_x = args.len() >= 3 && !is_arg_empty(&args[2]);
-        let new_x_vals = if has_new_x {
-            collect_numeric_stats(&args[2..3])?
-        } else {
-            x_vals.clone()
-        };
-
-        if new_x_vals.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-
-        // Parse const argument (default TRUE)
-        let use_const = if args.len() >= 4 {
-            match scalar_like_value(&args[3])? {
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                LiteralValue::Empty => true, // empty defaults to TRUE
-                _ => true,
-            }
-        } else {
-            true
-        };
-
-        let n = x_vals.len() as f64;
-
-        // Calculate regression coefficients
-        let (slope, intercept) = if use_const {
-            // Normal linear regression with intercept
-            let mean_x = x_vals.iter().sum::<f64>() / n;
-            let mean_y = y_vals.iter().sum::<f64>() / n;
-
-            let mut sum_xy = 0.0;
-            let mut sum_x2 = 0.0;
-
-            for i in 0..x_vals.len() {
-                let dx = x_vals[i] - mean_x;
-                let dy = y_vals[i] - mean_y;
-                sum_xy += dx * dy;
-                sum_x2 += dx * dx;
-            }
-
-            if sum_x2 == 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_div(),
-                )));
-            }
-
-            let slope = sum_xy / sum_x2;
-            let intercept = mean_y - slope * mean_x;
-            (slope, intercept)
-        } else {
-            // Regression through origin (intercept = 0)
-            let mut sum_xy = 0.0;
-            let mut sum_x2 = 0.0;
-
-            for i in 0..x_vals.len() {
-                sum_xy += x_vals[i] * y_vals[i];
-                sum_x2 += x_vals[i] * x_vals[i];
-            }
-
-            if sum_x2 == 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_div(),
-                )));
-            }
-
-            let slope = sum_xy / sum_x2;
-            (slope, 0.0)
-        };
-
-        // Calculate predicted y values for new_x's
-        let predicted: Vec<LiteralValue> = new_x_vals
-            .iter()
-            .map(|&x| LiteralValue::Number(slope * x + intercept))
-            .collect();
-
-        let shape_arg = if has_new_x { &args[2] } else { &args[0] };
-        Ok(regression_output(
-            predicted,
-            regression_output_is_column(shape_arg),
-        ))
+        regression::trend(args)
     }
 }
 
@@ -7199,7 +6788,8 @@ impl Function for TrendFn {
 /// - All known y-values must be strictly greater than `0`.
 /// - `known_x` defaults to `1..n`; `new_x` defaults to `known_x`.
 /// - `const` defaults to `TRUE`; set to `FALSE` to force `b = 1`.
-/// - Returns spreadsheet errors for invalid domains, mismatched lengths, or degenerate x-variance.
+/// - `known_x` may hold several variables, as in `LINEST`; `new_x` then has as many.
+/// - Arrays that do not fit each other are `#REF!`; a cell that is not a number is `#VALUE!`.
 ///
 /// # Examples
 ///
@@ -7247,145 +6837,7 @@ impl Function for GrowthFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        // GROWTH: args[0] = known_y's (required)
-        // args[1] = known_x's (optional, defaults to {1,2,3,...})
-        // args[2] = new_x's (optional, defaults to known_x's)
-        // args[3] = const (optional, default TRUE - whether to compute intercept)
-
-        let y_vals = collect_numeric_stats(&args[0..1])?;
-
-        if y_vals.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-
-        // Check that all y values are positive (required for log transformation)
-        for &y in &y_vals {
-            if y <= 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
-        }
-
-        // Helper to check if argument is empty/omitted
-        // Note: Empty arguments are represented as empty text strings by the parser
-        fn is_arg_empty(arg: &ArgumentHandle) -> bool {
-            match scalar_like_value(arg) {
-                Ok(LiteralValue::Empty) => true,
-                Ok(LiteralValue::Text(s)) if s.is_empty() => true,
-                _ => false,
-            }
-        }
-
-        // Get known_x's or generate default {1, 2, 3, ...}
-        let x_vals = if args.len() >= 2 && !is_arg_empty(&args[1]) {
-            collect_numeric_stats(&args[1..2])?
-        } else {
-            (1..=y_vals.len()).map(|i| i as f64).collect()
-        };
-
-        // Arrays must have same length
-        if y_vals.len() != x_vals.len() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_ref(),
-            )));
-        }
-
-        // Get new_x's or use known_x's - check if argument is empty/omitted
-        let has_new_x = args.len() >= 3 && !is_arg_empty(&args[2]);
-        let new_x_vals = if has_new_x {
-            collect_numeric_stats(&args[2..3])?
-        } else {
-            x_vals.clone()
-        };
-
-        if new_x_vals.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-
-        // Parse const argument (default TRUE)
-        let use_const = if args.len() >= 4 {
-            match scalar_like_value(&args[3])? {
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                LiteralValue::Empty => true, // empty defaults to TRUE
-                _ => true,
-            }
-        } else {
-            true
-        };
-
-        // Transform to log space: ln(y) = ln(b) + x*ln(m)
-        // This is linear regression on log-transformed y values
-        let ln_y_vals: Vec<f64> = y_vals.iter().map(|&y| y.ln()).collect();
-
-        let n = x_vals.len() as f64;
-
-        // Calculate regression coefficients in log space
-        let (ln_m, ln_b) = if use_const {
-            // Normal linear regression with intercept
-            let mean_x = x_vals.iter().sum::<f64>() / n;
-            let mean_ln_y = ln_y_vals.iter().sum::<f64>() / n;
-
-            let mut sum_xy = 0.0;
-            let mut sum_x2 = 0.0;
-
-            for i in 0..x_vals.len() {
-                let dx = x_vals[i] - mean_x;
-                let dy = ln_y_vals[i] - mean_ln_y;
-                sum_xy += dx * dy;
-                sum_x2 += dx * dx;
-            }
-
-            if sum_x2 == 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_div(),
-                )));
-            }
-
-            let ln_m = sum_xy / sum_x2;
-            let ln_b = mean_ln_y - ln_m * mean_x;
-            (ln_m, ln_b)
-        } else {
-            // Regression through origin in log space (ln_b = 0, so b = 1)
-            let mut sum_xy = 0.0;
-            let mut sum_x2 = 0.0;
-
-            for i in 0..x_vals.len() {
-                sum_xy += x_vals[i] * ln_y_vals[i];
-                sum_x2 += x_vals[i] * x_vals[i];
-            }
-
-            if sum_x2 == 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_div(),
-                )));
-            }
-
-            let ln_m = sum_xy / sum_x2;
-            (ln_m, 0.0)
-        };
-
-        // Convert back from log space: m = e^ln_m, b = e^ln_b
-        let m = ln_m.exp();
-        let b = ln_b.exp();
-
-        // Calculate predicted y values: y = b * m^x
-        let predicted: Vec<LiteralValue> = new_x_vals
-            .iter()
-            .map(|&x| LiteralValue::Number(b * m.powf(x)))
-            .collect();
-
-        let shape_arg = if has_new_x { &args[2] } else { &args[0] };
-        Ok(regression_output(
-            predicted,
-            regression_output_is_column(shape_arg),
-        ))
+        regression::growth(args)
     }
 }
 
@@ -7399,7 +6851,8 @@ impl Function for GrowthFn {
 /// - All known y-values must be strictly greater than `0`.
 /// - `known_x` defaults to `1..n` when omitted.
 /// - `const` controls whether `b` is fitted (`TRUE` by default).
-/// - `stats=TRUE` returns a `5x2` statistics block; otherwise returns `1x2`.
+/// - `known_x` may hold several variables, and `stats=TRUE` returns five rows, both as in `LINEST`.
+/// - The errors and the sums of squares are those of the logarithms.
 ///
 /// # Examples
 ///
@@ -7447,221 +6900,7 @@ impl Function for LogestFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        // args[0] = known_y's (required)
-        // args[1] = known_x's (optional, defaults to {1,2,3,...})
-        // args[2] = const (optional, default TRUE - whether to compute b)
-        // args[3] = stats (optional, default FALSE - whether to return additional statistics)
-
-        let y_vals = collect_numeric_stats(&args[0..1])?;
-
-        if y_vals.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-
-        // Check that all y values are positive (required for log transformation)
-        for &y in &y_vals {
-            if y <= 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
-        }
-
-        // Get known_x's or generate default {1, 2, 3, ...}
-        let x_vals = if args.len() >= 2 {
-            collect_numeric_stats(&args[1..2])?
-        } else {
-            (1..=y_vals.len()).map(|i| i as f64).collect()
-        };
-
-        // Arrays must have same length
-        if y_vals.len() != x_vals.len() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_ref(),
-            )));
-        }
-
-        // Parse const argument (default TRUE)
-        let use_const = if args.len() >= 3 {
-            match scalar_like_value(&args[2])? {
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                _ => true,
-            }
-        } else {
-            true
-        };
-
-        // Parse stats argument (default FALSE)
-        let return_stats = if args.len() >= 4 {
-            match scalar_like_value(&args[3])? {
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                _ => false,
-            }
-        } else {
-            false
-        };
-
-        // Transform to log space: ln(y) = ln(b) + x*ln(m)
-        let ln_y_vals: Vec<f64> = y_vals.iter().map(|&y| y.ln()).collect();
-
-        let n = x_vals.len() as f64;
-
-        // Calculate regression coefficients in log space
-        let (ln_m, ln_b) = if use_const {
-            // Normal linear regression with intercept
-            let mean_x = x_vals.iter().sum::<f64>() / n;
-            let mean_ln_y = ln_y_vals.iter().sum::<f64>() / n;
-
-            let mut sum_xy = 0.0;
-            let mut sum_x2 = 0.0;
-
-            for i in 0..x_vals.len() {
-                let dx = x_vals[i] - mean_x;
-                let dy = ln_y_vals[i] - mean_ln_y;
-                sum_xy += dx * dy;
-                sum_x2 += dx * dx;
-            }
-
-            if sum_x2 == 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_div(),
-                )));
-            }
-
-            let ln_m = sum_xy / sum_x2;
-            let ln_b = mean_ln_y - ln_m * mean_x;
-            (ln_m, ln_b)
-        } else {
-            // Regression through origin in log space (ln_b = 0, so b = 1)
-            let mut sum_xy = 0.0;
-            let mut sum_x2 = 0.0;
-
-            for i in 0..x_vals.len() {
-                sum_xy += x_vals[i] * ln_y_vals[i];
-                sum_x2 += x_vals[i] * x_vals[i];
-            }
-
-            if sum_x2 == 0.0 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_div(),
-                )));
-            }
-
-            let ln_m = sum_xy / sum_x2;
-            (ln_m, 0.0)
-        };
-
-        // Convert from log space to get m and b
-        let m = ln_m.exp();
-        let b = ln_b.exp();
-
-        if !return_stats {
-            // Return just m and b as 1x2 array: [[m, b]]
-            let row = vec![LiteralValue::Number(m), LiteralValue::Number(b)];
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(vec![
-                row,
-            ])));
-        }
-
-        // Calculate additional statistics for stats=TRUE
-        // Statistics are computed in log space, then converted
-        // Row 1: [m, b]
-        // Row 2: [se_m, se_b] - standard errors (converted from log space)
-        // Row 3: [r_squared, se_y] - R-squared and standard error of y estimate
-        // Row 4: [F_statistic, df] - F-statistic and degrees of freedom
-        // Row 5: [ss_reg, ss_resid] - regression sum of squares and residual sum of squares
-
-        let mean_ln_y = ln_y_vals.iter().sum::<f64>() / n;
-
-        // Calculate residuals and sums of squares in log space
-        let mut ss_resid = 0.0;
-        let mut ss_tot = 0.0;
-
-        for i in 0..x_vals.len() {
-            let ln_y_pred = ln_m * x_vals[i] + ln_b;
-            let residual = ln_y_vals[i] - ln_y_pred;
-            ss_resid += residual * residual;
-            let dy_tot = ln_y_vals[i] - mean_ln_y;
-            ss_tot += dy_tot * dy_tot;
-        }
-
-        let ss_reg = ss_tot - ss_resid;
-
-        // R-squared (same in both spaces for transformed regression)
-        let r_squared = if ss_tot == 0.0 {
-            1.0
-        } else {
-            1.0 - (ss_resid / ss_tot)
-        };
-
-        // Degrees of freedom
-        let df = if use_const {
-            (n as i64 - 2).max(1) as f64
-        } else {
-            (n as i64 - 1).max(1) as f64
-        };
-
-        // Standard error of y estimate (in log space)
-        let se_ln_y = if df > 0.0 {
-            (ss_resid / df).sqrt()
-        } else {
-            0.0
-        };
-
-        // Standard errors of coefficients in log space
-        let mean_x = x_vals.iter().sum::<f64>() / n;
-        let mut sum_x2_centered = 0.0;
-        let mut sum_x2_raw = 0.0;
-        for &xi in &x_vals {
-            sum_x2_centered += (xi - mean_x).powi(2);
-            sum_x2_raw += xi * xi;
-        }
-
-        let se_ln_m = if sum_x2_centered > 0.0 && df > 0.0 {
-            se_ln_y / sum_x2_centered.sqrt()
-        } else {
-            f64::NAN
-        };
-
-        let se_ln_b = if use_const && sum_x2_centered > 0.0 && df > 0.0 {
-            se_ln_y * (sum_x2_raw / (n * sum_x2_centered)).sqrt()
-        } else {
-            f64::NAN
-        };
-
-        // Convert standard errors: se_m = m * se_ln_m (delta method approximation)
-        let se_m = m * se_ln_m;
-        let se_b = b * se_ln_b;
-
-        // Standard error of y estimate - convert from log space
-        // This is an approximation; for exponential models, se_y in original space varies with x
-        let se_y = se_ln_y;
-
-        // F-statistic
-        let f_stat = if ss_resid > 0.0 && df > 0.0 {
-            (ss_reg / 1.0) / (ss_resid / df)
-        } else if ss_resid == 0.0 {
-            f64::INFINITY
-        } else {
-            f64::NAN
-        };
-
-        // Build 5x2 result array
-        let rows = vec![
-            vec![LiteralValue::Number(m), LiteralValue::Number(b)],
-            vec![LiteralValue::Number(se_m), LiteralValue::Number(se_b)],
-            vec![LiteralValue::Number(r_squared), LiteralValue::Number(se_y)],
-            vec![LiteralValue::Number(f_stat), LiteralValue::Number(df)],
-            vec![LiteralValue::Number(ss_reg), LiteralValue::Number(ss_resid)],
-        ];
-
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)))
+        regression::logest(args)
     }
 }
 
@@ -7731,18 +6970,14 @@ impl Function for PercentRankIncFn {
         }
 
         // Get x value (the value to find the rank of)
-        let x = match coerce_num(&scalar_like_value(&args[1])?) {
+        let x = match coerce_num_for(&args[1], &scalar_like_value(&args[1])?) {
             Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
         // Get optional significance (default 3)
-        let significance = if args.len() > 2 {
-            match coerce_num(&scalar_like_value(&args[2])?) {
+        let significance = if args.len() > 2 && !args[2].is_skipped() {
+            match coerce_num_for(&args[2], &scalar_like_value(&args[2])?) {
                 Ok(n) => {
                     let s = n as i32;
                     if s < 1 {
@@ -7752,7 +6987,7 @@ impl Function for PercentRankIncFn {
                     }
                     s as u32
                 }
-                Err(_) => 3,
+                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             }
         } else {
             3
@@ -7762,7 +6997,7 @@ impl Function for PercentRankIncFn {
         let mut nums = collect_numeric_stats(&args[0..1])?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
+                ExcelError::new_na(),
             )));
         }
         nums.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -7873,18 +7108,14 @@ impl Function for PercentRankExcFn {
         }
 
         // Get x value (the value to find the rank of)
-        let x = match coerce_num(&scalar_like_value(&args[1])?) {
+        let x = match coerce_num_for(&args[1], &scalar_like_value(&args[1])?) {
             Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_num(),
-                )));
-            }
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
         // Get optional significance (default 3)
-        let significance = if args.len() > 2 {
-            match coerce_num(&scalar_like_value(&args[2])?) {
+        let significance = if args.len() > 2 && !args[2].is_skipped() {
+            match coerce_num_for(&args[2], &scalar_like_value(&args[2])?) {
                 Ok(n) => {
                     let s = n as i32;
                     if s < 1 {
@@ -7894,7 +7125,7 @@ impl Function for PercentRankExcFn {
                     }
                     s as u32
                 }
-                Err(_) => 3,
+                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             }
         } else {
             3
@@ -7904,7 +7135,7 @@ impl Function for PercentRankExcFn {
         let mut nums = collect_numeric_stats(&args[0..1])?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
+                ExcelError::new_na(),
             )));
         }
         nums.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -8132,8 +7363,8 @@ impl Function for TDist2TFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
 
         // x must be non-negative for T.DIST.2T, df must be >= 1
         if x < 0.0 || df < 1.0 {
@@ -8176,9 +7407,9 @@ impl Function for TdistFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?.trunc();
-        let tails = coerce_num(&scalar_like_value(&args[2])?)?.trunc();
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?.trunc();
+        let tails = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?.trunc();
         if x < 0.0 || df < 1.0 || (tails != 1.0 && tails != 2.0) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -8252,8 +7483,8 @@ impl Function for TInv2TFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
 
         // probability must be in (0, 1], df >= 1
         if p <= 0.0 || p > 1.0 || df < 1.0 {
@@ -8354,8 +7585,8 @@ impl Function for TTestFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let array1 = collect_numeric_stats(&args[0..1])?;
         let array2 = collect_numeric_stats(&args[1..2])?;
-        let tails = coerce_num(&scalar_like_value(&args[2])?)? as i32;
-        let test_type = coerce_num(&scalar_like_value(&args[3])?)? as i32;
+        let tails = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)? as i32;
+        let test_type = coerce_num_for(&args[3], &scalar_like_value(&args[3])?)? as i32;
 
         // Validate tails (1 or 2) and type (1, 2, or 3)
         if !(1..=2).contains(&tails) || !(1..=3).contains(&test_type) {
@@ -8727,52 +7958,34 @@ impl Function for ChisqTestFn {
    GAMMALN, GAMMALN.PRECISE
 ═══════════════════════════════════════════════════════════════════════════ */
 
-/// Collect numeric inputs applying Excel "A"-variant semantics:
-/// - Range references: include numbers as-is, booleans as 0/1, text as 0. Errors propagate.
-///   Blank cells are skipped.
-/// - Direct scalar arguments: same coercion as standard collect_numeric_stats.
-fn collect_numeric_a(args: &[ArgumentHandle]) -> Result<Vec<f64>, ExcelError> {
+/// The numbers an "A" variant is worked out over: in a reference a logical is 1 or 0 and text 0,
+/// in an array neither counts, and an argument of the formula's own is read as a number, `#VALUE!`
+/// where it is none. `AVERAGEA` alone counts an array's text, as 0.
+fn collect_numeric_a(
+    args: &[ArgumentHandle],
+    array_text_counts: bool,
+) -> Result<Vec<f64>, ExcelError> {
     let mut out = Vec::new();
-    for a in args {
-        if let Some(arr) = a.inline_array_literal()? {
-            for row in arr.into_iter() {
-                for cell in row.into_iter() {
-                    match cell {
-                        LiteralValue::Error(e) => return Err(e),
-                        LiteralValue::Number(n) => out.push(n),
-                        LiteralValue::Int(i) => out.push(i as f64),
-                        LiteralValue::Boolean(b) => out.push(if b { 1.0 } else { 0.0 }),
-                        LiteralValue::Text(_) => out.push(0.0),
-                        _ => {}
-                    }
-                }
+    for arg in args {
+        let (view, of_cells) = match arg.list_argument()? {
+            ListArgument::Value(v) => {
+                out.push(coerce_num_for(arg, &v)?);
+                continue;
             }
-            continue;
-        }
-
-        if let Ok(view) = a.range_view() {
-            view.for_each_filled_cell(&mut |v| {
-                match v {
-                    LiteralValue::Error(e) => return Err(e.clone()),
-                    LiteralValue::Number(n) => out.push(*n),
-                    LiteralValue::Int(i) => out.push(*i as f64),
-                    LiteralValue::Boolean(b) => out.push(if *b { 1.0 } else { 0.0 }),
-                    LiteralValue::Text(_) => out.push(0.0),
-                    _ => {}
-                }
-                Ok(())
-            })?;
-        } else {
-            let v = scalar_like_value(a)?;
+            ListArgument::Cells(view) => (view, true),
+            ListArgument::Array(view) => (view, false),
+        };
+        view.for_each_filled_cell(&mut |v| {
             match v {
-                LiteralValue::Error(e) => return Err(e),
-                other => {
-                    if let Ok(n) = coerce_num_for(a, &other) {
-                        out.push(n);
-                    }
-                }
+                LiteralValue::Error(e) => return Err(e.clone()),
+                LiteralValue::Number(n) => out.push(*n),
+                LiteralValue::Int(i) => out.push(*i as f64),
+                LiteralValue::Boolean(b) if of_cells => out.push(f64::from(u8::from(*b))),
+                LiteralValue::Text(_) if of_cells || array_text_counts => out.push(0.0),
+                _ => {}
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(out)
 }
@@ -8917,7 +8130,7 @@ impl Function for AverageAFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let nums = collect_numeric_a(args)?;
+        let nums = collect_numeric_a(args, true)?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_div(),
@@ -8984,7 +8197,7 @@ impl Function for MaxAFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let nums = collect_numeric_a(args)?;
+        let nums = collect_numeric_a(args, false)?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
         }
@@ -9049,7 +8262,7 @@ impl Function for MinAFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let nums = collect_numeric_a(args)?;
+        let nums = collect_numeric_a(args, false)?;
         if nums.is_empty() {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(0.0)));
         }
@@ -9114,7 +8327,7 @@ impl Function for StdevAFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let nums = collect_numeric_a(args)?;
+        let nums = collect_numeric_a(args, false)?;
         let n = nums.len();
         if n < 2 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -9185,7 +8398,7 @@ impl Function for StdevPAFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let nums = collect_numeric_a(args)?;
+        let nums = collect_numeric_a(args, false)?;
         let n = nums.len();
         if n == 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -9256,7 +8469,7 @@ impl Function for VarAFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let nums = collect_numeric_a(args)?;
+        let nums = collect_numeric_a(args, false)?;
         let n = nums.len();
         if n < 2 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -9327,7 +8540,7 @@ impl Function for VarPAFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let nums = collect_numeric_a(args)?;
+        let nums = collect_numeric_a(args, false)?;
         let n = nums.len();
         if n == 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -9487,8 +8700,8 @@ impl Function for TDistRtFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
         if df < 1.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -9564,8 +8777,8 @@ impl Function for ChisqDistRtFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
         if df < 1.0 || x < 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -9641,8 +8854,8 @@ impl Function for ChisqInvRtFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let df = coerce_num(&scalar_like_value(&args[1])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let df = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
         if df < 1.0 || !(0.0..=1.0).contains(&p) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -9729,9 +8942,9 @@ impl Function for FDistRtFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
-        let d1 = coerce_num(&scalar_like_value(&args[1])?)?;
-        let d2 = coerce_num(&scalar_like_value(&args[2])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let d1 = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let d2 = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
         if d1 < 1.0 || d2 < 1.0 || x < 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -9808,9 +9021,9 @@ impl Function for FInvRtFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let d1 = coerce_num(&scalar_like_value(&args[1])?)?;
-        let d2 = coerce_num(&scalar_like_value(&args[2])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let d1 = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let d2 = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
         if d1 < 1.0 || d2 < 1.0 || !(0.0..=1.0).contains(&p) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -9906,16 +9119,16 @@ impl Function for BetaInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let alpha = coerce_num(&scalar_like_value(&args[1])?)?;
-        let beta_param = coerce_num(&scalar_like_value(&args[2])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let alpha = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let beta_param = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
         let a_bound = if args.len() > 3 {
-            coerce_num(&scalar_like_value(&args[3])?)?
+            coerce_num_for(&args[3], &scalar_like_value(&args[3])?)?
         } else {
             0.0
         };
         let b_bound = if args.len() > 4 {
-            coerce_num(&scalar_like_value(&args[4])?)?
+            coerce_num_for(&args[4], &scalar_like_value(&args[4])?)?
         } else {
             1.0
         };
@@ -10005,11 +9218,11 @@ impl Function for BinomDistRangeFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let n = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
-        let p = coerce_num(&scalar_like_value(&args[1])?)?;
-        let s = coerce_num(&scalar_like_value(&args[2])?)?.trunc() as i64;
+        let n = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?.trunc() as i64;
+        let p = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let s = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?.trunc() as i64;
         let s2 = if args.len() > 3 {
-            coerce_num(&scalar_like_value(&args[3])?)?.trunc() as i64
+            coerce_num_for(&args[3], &scalar_like_value(&args[3])?)?.trunc() as i64
         } else {
             s
         };
@@ -10093,9 +9306,9 @@ impl Function for BinomInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let n = coerce_num(&scalar_like_value(&args[0])?)?.trunc() as i64;
-        let p = coerce_num(&scalar_like_value(&args[1])?)?;
-        let alpha = coerce_num(&scalar_like_value(&args[2])?)?;
+        let n = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?.trunc() as i64;
+        let p = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let alpha = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
 
         if n < 0 || !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&alpha) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -10176,7 +9389,7 @@ impl Function for GammaFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
         // GAMMA(0) and negative integers are #NUM!
         if x == 0.0 || (x < 0.0 && x == x.trunc()) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -10259,9 +9472,9 @@ impl Function for GammaInvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let p = coerce_num(&scalar_like_value(&args[0])?)?;
-        let alpha = coerce_num(&scalar_like_value(&args[1])?)?;
-        let beta = coerce_num(&scalar_like_value(&args[2])?)?;
+        let p = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
+        let alpha = coerce_num_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let beta = coerce_num_for(&args[2], &scalar_like_value(&args[2])?)?;
 
         if alpha <= 0.0 || beta <= 0.0 || !(0.0..=1.0).contains(&p) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -10336,7 +9549,7 @@ impl Function for GammaLnFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
         if x <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -10404,7 +9617,7 @@ impl Function for GammaLnPreciseFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let x = coerce_num(&scalar_like_value(&args[0])?)?;
+        let x = coerce_num_for(&args[0], &scalar_like_value(&args[0])?)?;
         if x <= 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_num(),
@@ -11330,11 +10543,10 @@ mod tests_basic_stats {
             )
             .unwrap()
             .into_literal();
-        // NOTE: Inline array literal is treated as a direct scalar argument (not a range reference),
-        // so boolean TRUE is coerced to 1. Dataset becomes {1,1,4}; population stdev = sqrt(6/3)=sqrt(2).
+        // Text and logicals in an array are passed over, as in cells: {1,4}.
         match out {
             LiteralValue::Number(v) => {
-                assert!((v - 2f64.sqrt()).abs() < 1e-12, "expected sqrt(2) got {v}")
+                assert!((v - 1.5).abs() < 1e-12, "expected 1.5 got {v}")
             }
             other => panic!("unexpected {other:?}"),
         }

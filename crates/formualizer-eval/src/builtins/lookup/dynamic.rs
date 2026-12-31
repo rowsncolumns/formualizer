@@ -19,7 +19,7 @@
 //! - PERFORMANCE: streaming FILTER without full materialization; UNIQUE using smallvec for tiny sets.
 
 use super::super::reference_fns::resolve_reference_bounds;
-use super::super::utils::collapse_if_scalar;
+use super::super::utils::{coerce_num_for, collapse_if_scalar, logical_arg, whole_number_arg};
 use super::lookup_utils::{
     PreparedLookupMatcher, blank_for_zero, cmp_for_approx_lookup, find_exact_index_in_view,
     sort_ordering,
@@ -485,23 +485,19 @@ fn locate<'b>(
     }
 
     let match_mode = if args.len() >= 5 {
-        match args[4].value()?.into_literal() {
-            LiteralValue::Int(i) => i,
-            LiteralValue::Number(n) => n as i64,
-            _ => 0,
-        }
+        mode_arg(&args[4], 0)?
     } else {
         0
     };
     let search_mode = if args.len() >= 6 {
-        match args[5].value()?.into_literal() {
-            LiteralValue::Int(i) => i,
-            LiteralValue::Number(n) => n as i64,
-            _ => 1,
-        }
+        mode_arg(&args[5], 1)?
     } else {
         1
     };
+
+    if !known_modes(match_mode, search_mode) {
+        return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
+    }
 
     let wildcard = match_mode == 2;
 
@@ -757,23 +753,19 @@ impl Function for XMatchFn {
         }
 
         let match_mode = if args.len() >= 3 {
-            match args[2].value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
-            }
+            mode_arg(&args[2], 0)?
         } else {
             0
         };
         let search_mode = if args.len() >= 4 {
-            match args[3].value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 1,
-            }
+            mode_arg(&args[3], 1)?
         } else {
             1
         };
+
+        if !known_modes(match_mode, search_mode) {
+            return Err(ExcelError::new(ExcelErrorKind::Value));
+        }
 
         let wildcard = match_mode == 2;
         let needle = lookup_value;
@@ -919,34 +911,46 @@ fn nearest_item<'b>(
     Ok(best.map(|(at, _)| at))
 }
 
+/// `XLOOKUP`'s and `XMATCH`'s `match_mode` / `search_mode`; one that is left out is `default`.
+fn mode_arg(arg: &ArgumentHandle<'_, '_>, default: i64) -> Result<i64, ExcelError> {
+    if arg.is_skipped() {
+        return Ok(default);
+    }
+    whole_number_arg(arg)
+}
+
+/// Whether Excel has both modes: exact (0), the next smaller (-1) or larger (1), wildcards (2) and
+/// regular expressions (3), searched from the first (1) or the last (-1) or by halves (2, -2).
+fn known_modes(match_mode: i64, search_mode: i64) -> bool {
+    (-1..=3).contains(&match_mode) && matches!(search_mode, -2 | -1 | 1 | 2)
+}
+
 /// A numeric argument that may be a scalar or an array/range of numbers (`SORT`'s
 /// `sort_index` / `sort_order`). `Ok(None)` when the argument is blank.
 fn int_list_arg<'b>(arg: &ArgumentHandle<'_, 'b>) -> Result<Option<Vec<i64>>, ExcelError> {
-    fn to_int(v: &LiteralValue) -> Result<Option<i64>, ExcelError> {
-        Ok(match v {
-            LiteralValue::Empty => None,
-            LiteralValue::Int(i) => Some(*i),
-            LiteralValue::Number(n) => Some(n.trunc() as i64),
-            LiteralValue::Boolean(b) => Some(*b as i64),
-            LiteralValue::Error(e) => return Err(e.clone()),
-            other => Some(crate::coercion::to_number_lenient(other)?.trunc() as i64),
-        })
+    if arg.is_skipped() {
+        return Ok(None);
     }
+    let to_int = |v: &LiteralValue| sort_number(arg, v);
     let collect = |rows: Vec<Vec<LiteralValue>>| -> Result<Option<Vec<i64>>, ExcelError> {
-        let mut out = Vec::new();
-        for v in rows.into_iter().flatten() {
-            if let Some(i) = to_int(&v)? {
-                out.push(i);
-            }
-        }
-        Ok(Some(out))
+        rows.iter()
+            .flatten()
+            .map(to_int)
+            .collect::<Result<_, _>>()
+            .map(Some)
     };
     match arg.value()? {
         crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)) => collect(rows),
-        crate::traits::CalcValue::Scalar(v) => Ok(to_int(&v)?.map(|i| vec![i])),
+        crate::traits::CalcValue::Scalar(v) => Ok(Some(vec![to_int(&v)?])),
         crate::traits::CalcValue::Range(rv) => collect(rv.owned_rows()?),
         crate::traits::CalcValue::Callable(_) => Err(ExcelError::new(ExcelErrorKind::Value)),
     }
+}
+
+/// An index or an order of `SORT` and `SORTBY`: a broken number is taken down, so an order of 1.5 is
+/// 1 and one of -1.5 is no order.
+fn sort_number(arg: &ArgumentHandle<'_, '_>, value: &LiteralValue) -> Result<i64, ExcelError> {
+    Ok(coerce_num_for(arg, value)?.floor() as i64)
 }
 
 /* ───────────────────────── SORT() ───────────────────────── */
@@ -1127,7 +1131,7 @@ impl Function for SortFn {
         }
 
         let by_col = if args.len() >= 4 {
-            matches!(args[3].value()?.into_literal(), LiteralValue::Boolean(true))
+            logical_arg(&args[3])?
         } else {
             false
         };
@@ -1364,42 +1368,35 @@ impl Function for SortByFn {
 
             arg_idx += 1;
 
-            // sort_order (optional): a scalar number is an order for the key just read; anything
-            // else (range, array) is the next by_array and is left for the next iteration.
-            let ascending = if arg_idx < args.len() {
-                match args[arg_idx].value()? {
-                    crate::traits::CalcValue::Scalar(LiteralValue::Int(i)) => {
-                        arg_idx += 1;
-                        match i {
+            // sort_order (optional): one value is the order of the key just read, 1 when it is
+            // left out; a range or an array of more is the next by_array, left for the next
+            // iteration.
+            let mut ascending = true;
+            if let Some(arg) = args.get(arg_idx) {
+                let order = match arg.value()? {
+                    crate::traits::CalcValue::Scalar(LiteralValue::Array(rows)) => {
+                        match rows.as_slice() {
+                            [row] if row.len() == 1 => Some(row[0].clone()),
+                            _ => None,
+                        }
+                    }
+                    crate::traits::CalcValue::Scalar(order) => Some(order),
+                    crate::traits::CalcValue::Range(view) if view.dims() == (1, 1) => {
+                        Some(view.get_cell(0, 0))
+                    }
+                    _ => None,
+                };
+                if let Some(order) = order {
+                    arg_idx += 1;
+                    if !arg.is_skipped() {
+                        ascending = match sort_number(arg, &order)? {
                             1 => true,
                             -1 => false,
-                            _ => {
-                                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                    ExcelError::new(ExcelErrorKind::Value),
-                                )));
-                            }
-                        }
+                            _ => return Err(ExcelError::new_value()),
+                        };
                     }
-                    crate::traits::CalcValue::Scalar(LiteralValue::Number(n)) => {
-                        arg_idx += 1;
-                        if n == 1.0 {
-                            true
-                        } else if n == -1.0 {
-                            false
-                        } else {
-                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                ExcelError::new(ExcelErrorKind::Value),
-                            )));
-                        }
-                    }
-                    crate::traits::CalcValue::Scalar(LiteralValue::Error(e)) => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                    }
-                    _ => true,
                 }
-            } else {
-                true
-            };
+            }
 
             sort_criteria.push((by_values, ascending));
         }
@@ -1572,16 +1569,7 @@ impl Function for RandArrayFn {
         use rand::Rng;
 
         // Extract numbers (allow float but coerce to i64 for dimensions)
-        let num = |a: &ArgumentHandle| -> Result<f64, ExcelError> {
-            Ok(match a.value()?.into_literal() {
-                LiteralValue::Int(i) => i as f64,
-                LiteralValue::Number(n) => n,
-                LiteralValue::Error(e) => return Err(e),
-                _other => {
-                    return Err(ExcelError::new(ExcelErrorKind::Value));
-                }
-            })
-        };
+        let num = |a: &ArgumentHandle| coerce_num_for(a, &a.value()?.into_literal());
 
         let rows = if !args.is_empty() {
             num(&args[0])? as i64
@@ -1596,7 +1584,7 @@ impl Function for RandArrayFn {
         let min_val = if args.len() >= 3 { num(&args[2])? } else { 0.0 };
         let max_val = if args.len() >= 4 { num(&args[3])? } else { 1.0 };
         let whole_number = if args.len() >= 5 {
-            matches!(args[4].value()?.into_literal(), LiteralValue::Boolean(true))
+            logical_arg(&args[4])?
         } else {
             false
         };
@@ -1954,12 +1942,12 @@ impl Function for UniqueFn {
         }
 
         let by_col = if args.len() >= 2 {
-            matches!(args[1].value()?.into_literal(), LiteralValue::Boolean(true))
+            logical_arg(&args[1])?
         } else {
             false
         };
         let exactly_once = if args.len() >= 3 {
-            matches!(args[2].value()?.into_literal(), LiteralValue::Boolean(true))
+            logical_arg(&args[2])?
         } else {
             false
         };
@@ -2093,24 +2081,17 @@ impl Function for SequenceFn {
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         // Extract numbers (allow float but coerce to i64 for dimensions)
-        let num = |a: &ArgumentHandle| -> Result<f64, ExcelError> {
-            Ok(match a.value()?.into_literal() {
-                LiteralValue::Int(i) => i as f64,
-                LiteralValue::Number(n) => n,
-                _other => {
-                    return Err(ExcelError::new(ExcelErrorKind::Value));
-                }
-            })
-        };
+        let num = |a: &ArgumentHandle| coerce_num_for(a, &a.value()?.into_literal());
         let rows_f = num(&args[0])?;
         let rows = rows_f as i64;
-        let cols = if args.len() >= 2 {
-            num(&args[1])? as i64
+        let given = |at: usize| args.get(at).filter(|arg| !arg.is_skipped());
+        let cols = if let Some(cols) = given(1) {
+            num(cols)? as i64
         } else {
             1
         };
-        let start = if args.len() >= 3 { num(&args[2])? } else { 1.0 };
-        let step = if args.len() >= 4 { num(&args[3])? } else { 1.0 };
+        let start = given(2).map_or(Ok(1.0), num)?;
+        let step = given(3).map_or(Ok(1.0), num)?;
         // Excel: a zero-sized SEQUENCE is an empty array (#CALC!); negative dims are #VALUE!.
         if rows < 0 || cols < 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -2257,8 +2238,87 @@ impl Function for TransposeFn {
 
 /* ───────────────────────── TAKE() ───────────────────────── */
 
+/// The rows and columns of an array, from 0, that a function leaves of it.
+type Window = (std::ops::Range<usize>, std::ops::Range<usize>);
+
+/// Excel: `TAKE(rng,0)` / `DROP(rng,<every row>)` is `#CALC!` — there is no zero-sized array.
+fn filled_window(
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+) -> Result<Window, ExcelError> {
+    if rows.is_empty() || cols.is_empty() {
+        return Err(ExcelError::new(ExcelErrorKind::Calc).with_message("Empty array"));
+    }
+    Ok((rows, cols))
+}
+
+/// `args[index]`, a count of lines that a skipped slot (`TAKE(rng,,2)`) leaves out.
+fn line_count(args: &[ArgumentHandle<'_, '_>], index: usize) -> Result<Option<i64>, ExcelError> {
+    match args.get(index) {
+        Some(arg) if !arg.is_skipped() => whole_number_arg(arg).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// What `TAKE` keeps of an array of `size`: a count left out keeps every line.
+fn taken_window(
+    args: &[ArgumentHandle<'_, '_>],
+    size: (usize, usize),
+) -> Result<Window, ExcelError> {
+    let kept = |count: Option<i64>, length: usize| match count {
+        None => Ok(0..length),
+        Some(n) if n.unsigned_abs() > length as u64 => Err(ExcelError::new_value()),
+        Some(n) if n >= 0 => Ok(0..n as usize),
+        Some(n) => Ok(length - n.unsigned_abs() as usize..length),
+    };
+    let (rows, cols) = (line_count(args, 1)?, line_count(args, 2)?);
+    filled_window(kept(rows, size.0)?, kept(cols, size.1)?)
+}
+
+/// What `DROP` leaves of an array of `size`: a count left out drops no line.
+fn dropped_window(
+    args: &[ArgumentHandle<'_, '_>],
+    size: (usize, usize),
+) -> Result<Window, ExcelError> {
+    let left = |count: Option<i64>, length: usize| {
+        let n = count.unwrap_or(0);
+        let dropped = n.unsigned_abs().min(length as u64) as usize;
+        if n >= 0 {
+            dropped..length
+        } else {
+            0..length - dropped
+        }
+    };
+    let (rows, cols) = (line_count(args, 1)?, line_count(args, 2)?);
+    filled_window(left(rows, size.0), left(cols, size.1))
+}
+
+/// The cells a function leaves of the reference its first argument names (`D1:TAKE(D1:D9,3)`).
+fn part_of_reference<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    window: impl Fn((usize, usize)) -> Result<Window, ExcelError>,
+) -> Result<ReferenceType, ExcelError> {
+    let whole = args
+        .first()
+        .ok_or_else(ExcelError::new_value)?
+        .as_range_end()?;
+    let (sheet, start_row, start_col, end_row, end_col) = resolve_reference_bounds(ctx, &whole)?;
+    let (rows, cols) = window((
+        (end_row + 1).saturating_sub(start_row) as usize,
+        (end_col + 1).saturating_sub(start_col) as usize,
+    ))?;
+    Ok(ReferenceType::range(
+        sheet,
+        Some(start_row + rows.start as u32),
+        Some(start_col + cols.start as u32),
+        Some(start_row + rows.end as u32 - 1),
+        Some(start_col + cols.end as u32 - 1),
+    ))
+}
+
 /// Excel's `#CALC!` for a function whose array result has no rows or no columns (an "empty
-/// array"); TAKE / DROP return it instead of a `0×n` shape (rowsncolumns/spreadsheet#939 G-01).
+/// array"); there is no `0×n` shape.
 fn empty_array_calc_error<'b>() -> crate::traits::CalcValue<'b> {
     crate::traits::CalcValue::Scalar(LiteralValue::Error(
         ExcelError::new(ExcelErrorKind::Calc).with_message("Empty array"),
@@ -2371,85 +2431,35 @@ impl Function for TakeFn {
         });
         &SCHEMA
     }
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<ReferenceType, ExcelError>> {
+        Some(part_of_reference(args, ctx, |size| {
+            taken_window(args, size)
+        }))
+    }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let view = match args[0].range_view() {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
-        let (rows, cols) = view.dims();
-        if rows == 0 || cols == 0 {
-            return Ok(empty_array_calc_error());
-        }
-
-        let height = rows as i64;
-        let width = cols as i64;
-
-        let num = |a: &ArgumentHandle| -> Result<i64, ExcelError> {
-            Ok(match a.value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
-            })
+        let (rows, cols) = match taken_window(args, view.dims()) {
+            Ok(window) => window,
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
-        // `TAKE(rng,,2)`: a skipped rows slot keeps every row; a skipped cols slot keeps every column.
-        let take_rows = if args[1].is_skipped() {
-            height
-        } else {
-            num(&args[1])?
-        };
-        let take_cols = if args.len() >= 3 && !args[2].is_skipped() {
-            Some(num(&args[2])?)
-        } else {
-            None
-        };
+        crate::array_size::check_array_size(rows.len(), cols.len())?;
+        let out: Vec<Vec<LiteralValue>> = rows
+            .map(|r| cols.clone().map(|c| view.get_cell(r, c)).collect())
+            .collect();
 
-        if take_rows.abs() > height {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        }
-
-        let (row_start, row_end) = if take_rows >= 0 {
-            (0usize, take_rows as usize)
-        } else {
-            ((height + take_rows) as usize, height as usize)
-        };
-
-        let (col_start, col_end) = if let Some(tc) = take_cols {
-            if tc.abs() > width {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-            if tc >= 0 {
-                (0usize, tc as usize)
-            } else {
-                ((width + tc) as usize, width as usize)
-            }
-        } else {
-            (0usize, width as usize)
-        };
-
-        // Excel: TAKE(rng,0) / DROP(rng,<every row>) is `#CALC!` — there is no zero-sized array.
-        if row_start >= row_end || col_start >= col_end {
-            return Ok(empty_array_calc_error());
-        }
-
-        crate::array_size::check_array_size(row_end - row_start, col_end - col_start)?;
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
-        for r in row_start..row_end {
-            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
-            for c in col_start..col_end {
-                row_out.push(view.get_cell(r, c));
-            }
-            out.push(row_out);
-        }
-
-        Ok(collapse_if_scalar(out, _ctx.date_system()))
+        Ok(collapse_if_scalar(out, ctx.date_system()))
     }
 }
 
@@ -2464,7 +2474,7 @@ pub struct DropFn;
 /// # Remarks
 /// - Positive counts drop from the start; negative counts drop from the end.
 /// - `rows` is required; `columns` is optional.
-/// - Dropping all rows or columns yields an empty spill.
+/// - Dropping all rows or columns gives `#CALC!`: there is no empty array.
 /// - Invalid source references propagate errors.
 ///
 /// # Examples
@@ -2558,74 +2568,35 @@ impl Function for DropFn {
         });
         &SCHEMA
     }
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<ReferenceType, ExcelError>> {
+        Some(part_of_reference(args, ctx, |size| {
+            dropped_window(args, size)
+        }))
+    }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let view = match args[0].range_view() {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
-        let (rows, cols) = view.dims();
-        if rows == 0 || cols == 0 {
-            return Ok(empty_array_calc_error());
-        }
-
-        let height = rows as i64;
-        let width = cols as i64;
-
-        let num = |a: &ArgumentHandle| -> Result<i64, ExcelError> {
-            Ok(match a.value()?.into_literal() {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => 0,
-            })
+        let (rows, cols) = match dropped_window(args, view.dims()) {
+            Ok(window) => window,
+            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
-        // `DROP(rng,,-2)`: a skipped rows slot drops nothing.
-        let drop_rows = if args[1].is_skipped() {
-            0
-        } else {
-            num(&args[1])?
-        };
-        let drop_cols = if args.len() >= 3 && !args[2].is_skipped() {
-            Some(num(&args[2])?)
-        } else {
-            None
-        };
+        crate::array_size::check_array_size(rows.len(), cols.len())?;
+        let out: Vec<Vec<LiteralValue>> = rows
+            .map(|r| cols.clone().map(|c| view.get_cell(r, c)).collect())
+            .collect();
 
-        let (row_start, row_end) = if drop_rows >= 0 {
-            ((drop_rows as usize).min(height as usize), height as usize)
-        } else {
-            (0usize, (height + drop_rows).max(0) as usize)
-        };
-
-        let (col_start, col_end) = if let Some(dc) = drop_cols {
-            if dc >= 0 {
-                ((dc as usize).min(width as usize), width as usize)
-            } else {
-                (0usize, (width + dc).max(0) as usize)
-            }
-        } else {
-            (0usize, width as usize)
-        };
-
-        // Excel: TAKE(rng,0) / DROP(rng,<every row>) is `#CALC!` — there is no zero-sized array.
-        if row_start >= row_end || col_start >= col_end {
-            return Ok(empty_array_calc_error());
-        }
-
-        crate::array_size::check_array_size(row_end - row_start, col_end - col_start)?;
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(row_end - row_start);
-        for r in row_start..row_end {
-            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(col_end - col_start);
-            for c in col_start..col_end {
-                row_out.push(view.get_cell(r, c));
-            }
-            out.push(row_out);
-        }
-
-        Ok(collapse_if_scalar(out, _ctx.date_system()))
+        Ok(collapse_if_scalar(out, ctx.date_system()))
     }
 }
 
@@ -2728,6 +2699,18 @@ impl Function for TrimRangeFn {
         });
         &SCHEMA
     }
+    fn eval_range_end<'a, 'b, 'c>(
+        &self,
+        args: &'c [ArgumentHandle<'a, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Option<Result<ReferenceType, ExcelError>> {
+        let window = |_| {
+            let (trim_rows, trim_cols) = trim_modes(args)?;
+            trimmed_window(&args[0].range_view()?, trim_rows, trim_cols)
+        };
+        Some(part_of_reference(args, ctx, window))
+    }
+
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
@@ -2738,34 +2721,8 @@ impl Function for TrimRangeFn {
         if args.is_empty() || args.len() > 3 {
             return scalar_err(ExcelError::new_value());
         }
-        // Trim mode: 0 none, 1 leading, 2 trailing, 3 both (default). Only an omitted or
-        // skipped slot (`TRIMRANGE(rng,,2)`) is the default; a blank cell in the slot is a
-        // number argument like any other and coerces to 0 (keep every row / column).
-        let mode = |idx: usize| -> Result<u8, ExcelError> {
-            let Some(arg) = args.get(idx) else {
-                return Ok(3);
-            };
-            if arg.is_skipped() {
-                return Ok(3);
-            }
-            match arg.value()?.into_literal() {
-                LiteralValue::Error(e) => Err(e),
-                v => {
-                    let n = crate::builtins::utils::coerce_num_for(arg, &v)?.trunc();
-                    if (0.0..=3.0).contains(&n) {
-                        Ok(n as u8)
-                    } else {
-                        Err(ExcelError::new_value())
-                    }
-                }
-            }
-        };
-        let trim_rows = match mode(1) {
-            Ok(m) => m,
-            Err(e) => return scalar_err(e),
-        };
-        let trim_cols = match mode(2) {
-            Ok(m) => m,
+        let (trim_rows, trim_cols) = match trim_modes(args) {
+            Ok(modes) => modes,
             Err(e) => return scalar_err(e),
         };
         let view = match args[0].range_view() {
@@ -2776,7 +2733,62 @@ impl Function for TrimRangeFn {
     }
 }
 
-/// TRIMRANGE's core: drop blank leading (bit 1) / trailing (bit 2) rows and columns.
+/// How `TRIMRANGE` trims rows and columns: 0 none, 1 leading, 2 trailing, 3 both (default). Only
+/// an omitted or skipped slot (`TRIMRANGE(rng,,2)`) is the default; a blank cell in the slot is a
+/// number argument like any other and coerces to 0 (keep every row / column).
+fn trim_modes(args: &[ArgumentHandle<'_, '_>]) -> Result<(u8, u8), ExcelError> {
+    let mode = |index: usize| match line_count(args, index)? {
+        None => Ok(3),
+        Some(n @ 0..=3) => Ok(n as u8),
+        Some(_) => Err(ExcelError::new_value()),
+    };
+    Ok((mode(1)?, mode(2)?))
+}
+
+/// The rows and columns `TRIMRANGE` leaves: blank leading (bit 1) / trailing (bit 2) ones dropped.
+fn trimmed_window(
+    view: &crate::engine::range_view::RangeView<'_>,
+    trim_rows: u8,
+    trim_cols: u8,
+) -> Result<Window, ExcelError> {
+    let (rows, cols) = view.dims();
+    let blank_row =
+        |r: usize| (0..cols).all(|c| matches!(view.get_cell(r, c), LiteralValue::Empty));
+    let blank_col =
+        |c: usize| (0..rows).all(|r| matches!(view.get_cell(r, c), LiteralValue::Empty));
+
+    let (mut row_start, mut row_end) = (0usize, rows);
+    if trim_rows & 1 != 0 {
+        while row_start < row_end && blank_row(row_start) {
+            row_start += 1;
+        }
+    }
+    if trim_rows & 2 != 0 {
+        // Past the rows the sheet stores, every cell is blank.
+        row_end = row_end.min(view.stored_dims().0).max(row_start);
+        while row_end > row_start && blank_row(row_end - 1) {
+            row_end -= 1;
+        }
+    }
+    let (mut col_start, mut col_end) = (0usize, cols);
+    if trim_cols & 1 != 0 {
+        while col_start < col_end && blank_col(col_start) {
+            col_start += 1;
+        }
+    }
+    if trim_cols & 2 != 0 {
+        col_end = col_end.min(view.stored_dims().1).max(col_start);
+        while col_end > col_start && blank_col(col_end - 1) {
+            col_end -= 1;
+        }
+    }
+    if row_start >= row_end || col_start >= col_end {
+        return Err(ExcelError::new_ref());
+    }
+    Ok((row_start..row_end, col_start..col_end))
+}
+
+/// TRIMRANGE's core: the cells [`trimmed_window`] leaves, as an array.
 fn trim_view<'b>(
     view: &crate::engine::range_view::RangeView<'_>,
     trim_rows: u8,
@@ -2784,59 +2796,17 @@ fn trim_view<'b>(
     ctx: &dyn FunctionContext<'b>,
 ) -> crate::traits::CalcValue<'b> {
     let scalar_err = |e: ExcelError| crate::traits::CalcValue::Scalar(LiteralValue::Error(e));
-    {
-        let (rows, cols) = view.dims();
-        if rows == 0 || cols == 0 {
-            return scalar_err(ExcelError::new_ref());
-        }
-        let blank_row =
-            |r: usize| (0..cols).all(|c| matches!(view.get_cell(r, c), LiteralValue::Empty));
-        let blank_col =
-            |c: usize| (0..rows).all(|r| matches!(view.get_cell(r, c), LiteralValue::Empty));
-
-        let (mut row_start, mut row_end) = (0usize, rows);
-        if trim_rows & 1 != 0 {
-            while row_start < row_end && blank_row(row_start) {
-                row_start += 1;
-            }
-        }
-        if trim_rows & 2 != 0 {
-            // Past the rows the sheet stores, every cell is blank.
-            row_end = row_end.min(view.stored_dims().0).max(row_start);
-            while row_end > row_start && blank_row(row_end - 1) {
-                row_end -= 1;
-            }
-        }
-        let (mut col_start, mut col_end) = (0usize, cols);
-        if trim_cols & 1 != 0 {
-            while col_start < col_end && blank_col(col_start) {
-                col_start += 1;
-            }
-        }
-        if trim_cols & 2 != 0 {
-            col_end = col_end.min(view.stored_dims().1).max(col_start);
-            while col_end > col_start && blank_col(col_end - 1) {
-                col_end -= 1;
-            }
-        }
-        if row_start >= row_end || col_start >= col_end {
-            return scalar_err(ExcelError::new_ref());
-        }
-
-        let size = (row_end - row_start, col_end - col_start);
-        if let Err(e) = crate::array_size::check_array_size(size.0, size.1) {
-            return scalar_err(e);
-        }
-        let mut out: Vec<Vec<LiteralValue>> = Vec::with_capacity(size.0);
-        for r in row_start..row_end {
-            let mut row_out: Vec<LiteralValue> = Vec::with_capacity(size.1);
-            for c in col_start..col_end {
-                row_out.push(view.get_cell(r, c));
-            }
-            out.push(row_out);
-        }
-        collapse_if_scalar(out, ctx.date_system())
+    let (rows, cols) = match trimmed_window(view, trim_rows, trim_cols) {
+        Ok(window) => window,
+        Err(e) => return scalar_err(e),
+    };
+    if let Err(e) = crate::array_size::check_array_size(rows.len(), cols.len()) {
+        return scalar_err(e);
     }
+    let out: Vec<Vec<LiteralValue>> = rows
+        .map(|r| cols.clone().map(|c| view.get_cell(r, c)).collect())
+        .collect();
+    collapse_if_scalar(out, ctx.date_system())
 }
 
 /// The trim-reference operators `A1.:.A10`, `A1:.A10` and `A1.:A10`, which parse to these

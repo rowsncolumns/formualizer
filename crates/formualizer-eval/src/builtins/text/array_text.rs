@@ -4,7 +4,7 @@
 //! VALUETOTEXT: Converts a value to text representation
 //! ARRAYTOTEXT: Converts an array to text representation
 
-use super::super::utils::collapse_if_scalar;
+use super::super::utils::{coerce_num_for, collapse_if_scalar, logical_arg, whole_number_arg};
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -308,29 +308,20 @@ impl Function for TextSplitFn {
             vec![]
         };
 
-        // Get ignore_empty (default FALSE)
-        let ignore_empty = if args.len() > 3 {
-            match scalar_like_value(&args[3])? {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Boolean(b) => b,
-                LiteralValue::Number(n) => n != 0.0,
-                LiteralValue::Int(i) => i != 0,
-                _ => false,
-            }
-        } else {
-            false
+        // ignore_empty: a yes or no, FALSE when it is left out.
+        let ignore_empty = match args.get(3) {
+            Some(arg) => logical_arg(arg)?,
+            None => false,
         };
 
-        // Get match_mode (default 0 = case-sensitive)
-        let case_insensitive = if args.len() > 4 {
-            match scalar_like_value(&args[4])? {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Number(n) => n.trunc() as i32 == 1,
-                LiteralValue::Int(i) => i == 1,
-                _ => false,
-            }
-        } else {
-            false
+        // match_mode: 0 tells capitals apart, 1 does not, anything else is an error.
+        let case_insensitive = match args.get(4) {
+            Some(arg) => match whole_number_arg(arg)? {
+                0 => false,
+                1 => true,
+                _ => return Err(ExcelError::new_value()),
+            },
+            None => false,
         };
 
         // Get pad_with (default #N/A)
@@ -535,12 +526,7 @@ impl Function for ValueToTextFn {
 
         // Get format (0=concise, 1=strict)
         let format = if args.len() > 1 {
-            match scalar_like_value(&args[1])? {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Number(n) => n.trunc() as i32,
-                LiteralValue::Int(i) => i as i32,
-                _ => 0,
-            }
+            text_format(&args[1])?
         } else {
             0
         };
@@ -566,6 +552,16 @@ impl Function for ValueToTextFn {
 // ============================================================================
 // ARRAYTOTEXT - Convert array to text representation
 // ============================================================================
+
+/// The format `VALUETOTEXT` and `ARRAYTOTEXT` are asked for: 0 (concise) or 1 (strict), and
+/// `#VALUE!` for any other.
+fn text_format(arg: &ArgumentHandle<'_, '_>) -> Result<i32, ExcelError> {
+    match coerce_num_for(arg, &scalar_like_value(arg)?)?.trunc() {
+        0.0 => Ok(0),
+        1.0 => Ok(1),
+        _ => Err(ExcelError::new_value()),
+    }
+}
 
 fn arg_arraytotext() -> Vec<ArgSchema> {
     vec![
@@ -663,12 +659,7 @@ impl Function for ArrayToTextFn {
     ) -> Result<CalcValue<'b>, ExcelError> {
         // Get format (0=concise, 1=strict)
         let format = if args.len() > 1 {
-            match scalar_like_value(&args[1])? {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Number(n) => n.trunc() as i32,
-                LiteralValue::Int(i) => i as i32,
-                _ => 0,
-            }
+            text_format(&args[1])?
         } else {
             0
         };

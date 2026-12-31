@@ -27503,7 +27503,10 @@ impl<R: EvaluationContext> Engine<R> {
                 ) || self
                     .get_function("", name)
                     .is_some_and(|f| f.caps().contains(FnCaps::ELEMENTWISE));
-                by_cell && args.iter().any(|arg| self.shows_array(arg, rows, cols))
+                args.iter().enumerate().any(|(index, arg)| {
+                    (by_cell || crate::lift::goes_through(name, index))
+                        && self.shows_array(arg, rows, cols)
+                })
             }
             _ => false,
         }

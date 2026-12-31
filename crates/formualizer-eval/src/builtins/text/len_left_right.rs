@@ -1,4 +1,4 @@
-use super::super::utils::ARG_ANY_ONE;
+use super::super::utils::{ARG_ANY_ONE, whole_number_for};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -168,7 +168,7 @@ impl Function for LeftFn {
             other => other.to_string(),
         };
         let n: i64 = if args.len() == 2 {
-            number_like(&args[1])?
+            whole_number_for(&args[1], &scalar_like_value(&args[1])?)?
         } else {
             1
         };
@@ -263,7 +263,7 @@ impl Function for RightFn {
             other => other.to_string(),
         };
         let n: i64 = if args.len() == 2 {
-            number_like(&args[1])?
+            whole_number_for(&args[1], &scalar_like_value(&args[1])?)?
         } else {
             1
         };
@@ -279,25 +279,6 @@ impl Function for RightFn {
             chars[start..].iter().collect(),
         )))
     }
-}
-
-fn number_like<'a, 'b>(arg: &ArgumentHandle<'a, 'b>) -> Result<i64, ExcelError> {
-    let v = scalar_like_value(arg)?;
-    Ok(match v {
-        LiteralValue::Int(i) => i,
-        LiteralValue::Number(f) => f as i64,
-        LiteralValue::Empty => 0,
-        LiteralValue::Text(t) => t.parse::<i64>().unwrap_or(0),
-        LiteralValue::Boolean(b) => {
-            if b {
-                1
-            } else {
-                0
-            }
-        }
-        LiteralValue::Error(e) => return Err(e),
-        other => other.to_string().parse::<i64>().unwrap_or(0),
-    })
 }
 
 pub fn register_builtins() {

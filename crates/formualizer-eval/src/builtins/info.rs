@@ -635,7 +635,7 @@ impl Function for IsFormulaFn {
         if args.len() != 1 {
             return arity_error();
         }
-        let Ok(reference) = args[0].as_reference_or_eval() else {
+        let Ok(reference) = args[0].as_named_cells() else {
             return Ok(error_value(ExcelErrorKind::Value));
         };
         let Some(info) = ctx.inspect_reference(&reference)? else {
@@ -715,7 +715,7 @@ impl Function for IsRefFn {
         if args.len() != 1 {
             return arity_error();
         }
-        let Ok(reference) = args[0].as_reference_or_eval() else {
+        let Ok(reference) = args[0].as_named_cells() else {
             return Ok(scalar(LiteralValue::Boolean(false)));
         };
         let is_ref = match ctx.inspect_reference(&reference) {
@@ -797,7 +797,7 @@ impl Function for FormulaTextFn {
         if args.len() != 1 {
             return arity_error();
         }
-        let reference = match args[0].as_reference_or_eval() {
+        let reference = match args[0].as_named_cells() {
             Ok(reference) => reference,
             Err(_) => return na_result(),
         };
@@ -895,7 +895,7 @@ impl Function for SheetFn {
                 .unwrap_or_else(na_result);
         }
 
-        if let Ok(reference) = args[0].as_reference_or_eval() {
+        if let Ok(reference) = args[0].as_named_cells() {
             let Some(info) = ctx.inspect_reference(&reference)? else {
                 return na_result();
             };
@@ -998,7 +998,7 @@ impl Function for SheetsFn {
                 .map(Ok)
                 .unwrap_or_else(na_result);
         }
-        let reference = match args[0].as_reference_or_eval() {
+        let reference = match args[0].as_named_cells() {
             Ok(reference) => reference,
             Err(_) => return arity_error(),
         };
@@ -2105,7 +2105,7 @@ impl Function for CellFn {
         let (sheet, row, col, value): (Option<String>, u32, u32, LiteralValue) = match args.get(1) {
             Some(arg) if !arg.is_skipped() => {
                 let reference = arg
-                    .as_reference_or_eval()
+                    .as_named_cells()
                     .map_err(|_| ExcelError::new(ExcelErrorKind::Value))?;
                 let (sheet, row, col) = match &reference {
                     formualizer_parse::parser::ReferenceType::Cell {
@@ -2324,6 +2324,7 @@ impl Function for AreasFn {
             }
             // A parenthesised union `(A1,B2)` is one area per operand.
             Ok(areas) => Ok(scalar(LiteralValue::Int(areas.len() as i64))),
+            Err(_) if args[0].as_named_cells().is_ok() => Ok(scalar(LiteralValue::Int(1))),
             Err(_) => Ok(error_value(ExcelErrorKind::Value)),
         }
     }
