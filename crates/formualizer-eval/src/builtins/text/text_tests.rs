@@ -473,7 +473,7 @@ mod tests {
             LiteralValue::Text("3.14".into())
         );
 
-        // Locale-dependent numeric text should error (not silently become 0.00)
+        // Text of another locale is no number here: it comes back as it is, not as 0.00
         let comma_decimal = lit(LiteralValue::Text("1.234,56".into()));
         match f
             .dispatch(
@@ -486,8 +486,8 @@ mod tests {
             .unwrap()
             .into_literal()
         {
-            LiteralValue::Error(e) => assert_eq!(e.to_string(), "#VALUE!"),
-            other => panic!("Expected #VALUE! error, got {other:?}"),
+            LiteralValue::Text(text) => assert_eq!(text, "1.234,56"),
+            other => panic!("Expected the text, got {other:?}"),
         }
     }
 

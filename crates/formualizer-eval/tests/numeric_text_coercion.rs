@@ -292,3 +292,81 @@ fn datevalue_and_date_parts_accept_year_less_text() {
         }
     }
 }
+
+/// What Excel counts for a criterion written as currency, a percent, in parentheses or as a
+/// fraction, and for a number against texts that read as one.
+#[test]
+fn criteria_read_numeric_text_as_excel_does() {
+    use LiteralValue::{Number, Text};
+    let numbers = [
+        Number(5.0),
+        Number(-5.0),
+        Number(0.05),
+        Number(1.5),
+        Number(46024.0),
+        Text("5".into()),
+        Number(1234.0),
+        Number(123.0),
+        Number(25.0 / 24.0),
+        Number(11689.0),
+        Text("12,34".into()),
+        Text("1,2,3".into()),
+    ];
+    let texts = [
+        "5", "$5", "€5", "5 €", "(5)", "%5", "5%", "1 1/2", "1/2/2026", "(-5)", "5%%", "5\u{a0}",
+        "1,2,3", "12,34",
+    ];
+    let count = |formula: &str| {
+        let mut e = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        for (row, value) in (1..).zip(&numbers) {
+            e.set_cell_value("Sheet1", row, 4, value.clone()).unwrap();
+        }
+        for (row, text) in (1..).zip(texts) {
+            e.set_cell_value("Sheet1", row, 5, Text(text.into()))
+                .unwrap();
+        }
+        e.set_cell_formula("Sheet1", 1, 1, parse(formula).unwrap())
+            .unwrap();
+        e.evaluate_all().unwrap();
+        match e.get_cell_value("Sheet1", 1, 1) {
+            Some(Number(n)) => n,
+            Some(LiteralValue::Int(i)) => i as f64,
+            other => panic!("{formula}: {other:?}"),
+        }
+    };
+    for (criterion, expected) in [
+        ("\"5\"", 2.0),
+        ("\"$5\"", 2.0),
+        ("\"€5\"", 0.0),
+        ("\"(5)\"", 1.0),
+        ("\"5%\"", 1.0),
+        ("\"%5\"", 1.0),
+        ("\"1 1/2\"", 1.0),
+        ("\"1,2,3\"", 1.0),
+        ("\"12,34\"", 1.0),
+        ("\"1,234\"", 1.0),
+        ("\"25:00\"", 1.0),
+        ("\"1/32\"", 1.0),
+        ("\"1/2/2026\"", 1.0),
+        ("\" 5 \"", 2.0),
+        ("\"= 5\"", 2.0),
+        ("\">$5\"", 4.0),
+        ("\">(5)\"", 8.0),
+        ("\"5\"&UNICHAR(160)", 0.0),
+        ("123", 1.0),
+    ] {
+        let formula = format!("=COUNTIF(D1:D12,{criterion})");
+        assert_eq!(count(&formula), expected, "{formula}");
+    }
+    for (criterion, expected) in [
+        ("5", 4.0),
+        ("-5", 1.0),
+        ("0.05", 2.0),
+        ("1.5", 1.0),
+        ("46024", 1.0),
+        ("\"5\"", 4.0),
+    ] {
+        let formula = format!("=COUNTIF(E1:E14,{criterion})");
+        assert_eq!(count(&formula), expected, "{formula}");
+    }
+}

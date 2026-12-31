@@ -113,6 +113,10 @@ fn numbervalue_takes_its_separators_out_first() {
     assert_eq!(read("1%5", '%', ','), Some(1.5));
     assert_eq!(read("1$5", '$', ','), Some(1.5));
     assert_eq!(read("1-5", '.', '-'), Some(15.0));
+    assert_eq!(read("152", '5', ','), Some(1.2));
+    assert_eq!(read("5.5", ' ', ','), Some(5.5));
+    assert_eq!(read("5 5", ' ', ','), Some(55.0));
+    assert_eq!(read("5 5", '.', ' '), Some(55.0));
     assert_eq!(read("", '.', ','), Some(0.0));
     assert_eq!(read("", '.', '.'), None);
 }

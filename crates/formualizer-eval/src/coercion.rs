@@ -167,7 +167,11 @@ pub fn parse_number_value(
     }
     let mut cleaned = String::with_capacity(text.len());
     let mut past_decimal = false;
-    for c in text.chars() {
+    // White space goes first: a space given as a separator separates nothing.
+    for c in text
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r'))
+    {
         if c == decimal {
             if past_decimal {
                 return None;
@@ -178,7 +182,7 @@ pub fn parse_number_value(
             if past_decimal {
                 return None;
             }
-        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+        } else {
             cleaned.push(c);
         }
     }

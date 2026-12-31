@@ -191,10 +191,7 @@ pub fn parse_criteria_with(
                             _ => unreachable!(),
                         });
                     }
-                    if let Some(n) = crate::locale::Locale::invariant()
-                        .parse_number_invariant(rhs_trim)
-                        .or_else(|| date_text(rhs_trim))
-                    {
+                    if let Some(n) = criterion_number(rhs).or_else(|| date_text(rhs)) {
                         return Ok(match *op {
                             ">=" => CriteriaPredicate::Ge(n),
                             "<=" => CriteriaPredicate::Le(n),
@@ -254,10 +251,7 @@ pub fn parse_criteria_with(
             } else if lower == "false" {
                 return Ok(CriteriaPredicate::Eq(LiteralValue::Boolean(false)));
             }
-            if let Some(n) = crate::locale::Locale::invariant()
-                .parse_number_invariant(plain.trim())
-                .or_else(|| date_text(plain.trim()))
-            {
+            if let Some(n) = criterion_number(&plain).or_else(|| date_text(&plain)) {
                 return Ok(CriteriaPredicate::Eq(LiteralValue::Number(n)));
             }
             Ok(CriteriaPredicate::Eq(LiteralValue::Text(
@@ -281,6 +275,15 @@ pub fn parse_criteria_with(
         }
         other => Ok(CriteriaPredicate::Eq(other.clone())),
     }
+}
+
+/// The number the value part of a criterion reads as: what `VALUE` reads, but for a euro sign,
+/// which Excel leaves as text there (`COUNTIF(rng,"€5")` counts no 5, `"$5"` does).
+fn criterion_number(text: &str) -> Option<f64> {
+    if text.contains('€') {
+        return None;
+    }
+    crate::locale::Locale::invariant().parse_number_invariant(text)
 }
 
 /// `true` when `s` holds an unescaped `*` or `?` (a `~` escapes the next char).
