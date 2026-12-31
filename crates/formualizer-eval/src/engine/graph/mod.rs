@@ -4729,26 +4729,50 @@ impl DependencyGraph {
         }
     }
 
+    /// The formulas whose arrays fill a cell on the lines `shift` moves or takes out.
+    pub(crate) fn arrays_filling_moved_lines(&self, shift: &LineShift) -> Vec<VertexId> {
+        self.spill_anchor_to_cells
+            .iter()
+            .filter(|(_, cells)| {
+                cells
+                    .iter()
+                    .any(|cell| cell.sheet_id == shift.sheet && shift.line_of(cell) >= shift.at)
+            })
+            .map(|(&anchor, _)| anchor)
+            .collect()
+    }
+
+    /// Drop the record of the cells the array of `anchor` fills, their values left as they are.
+    pub(crate) fn forget_spill_region(&mut self, anchor: VertexId) {
+        for cell in self
+            .spill_anchor_to_cells
+            .remove(&anchor)
+            .into_iter()
+            .flatten()
+        {
+            // Another array may have been put on it since.
+            if self.spill_cell_to_anchor.get(&cell) != Some(&anchor) {
+                continue;
+            }
+            self.spill_cell_to_anchor.remove(&cell);
+            if let Some(by_place) = self.spill_cells_by_sheet.get_mut(&cell.sheet_id) {
+                by_place.remove(&(cell.coord.row(), cell.coord.col()));
+                if by_place.is_empty() {
+                    self.spill_cells_by_sheet.remove(&cell.sheet_id);
+                }
+            }
+        }
+    }
+
     /// Take the record of the cells each array fills along with the lines `shift` moves. Left
     /// behind, it names other cells after the edit, and the array's next answer empties them: a
     /// number typed right under an array read as nothing once a row above it was deleted. Each
     /// such array is to be evaluated again, one whose formula stands before the lines too: the
     /// edit takes the values it filled behind them.
     pub(crate) fn shift_spill_registry(&mut self, shift: &LineShift) {
-        let line = |cell: &CellRef| {
-            if shift.rows {
-                cell.coord.row()
-            } else {
-                cell.coord.col()
-            }
-        };
+        let line = |cell: &CellRef| shift.line_of(cell);
         let moves = |cell: &CellRef| cell.sheet_id == shift.sheet && line(cell) >= shift.at;
-        let anchors: Vec<VertexId> = self
-            .spill_anchor_to_cells
-            .iter()
-            .filter(|(_, cells)| cells.iter().any(moves))
-            .map(|(&anchor, _)| anchor)
-            .collect();
+        let anchors = self.arrays_filling_moved_lines(shift);
         if anchors.is_empty() {
             return;
         }

@@ -1462,8 +1462,10 @@ where
                 .demote_spans_preserving_computed_overlays(sheet_id, affected_region)?;
 
             // Graph structural insert (logged) - no snapshot bump.
+            let logged_before;
             let summary = {
                 let log = unsafe { &mut *log_ptr };
+                logged_before = log.len();
                 let mut out: Result<crate::engine::ShiftSummary, crate::engine::EditorError> =
                     Ok(crate::engine::ShiftSummary::default());
                 self.engine.edit_with_logger(log, |editor| {
@@ -1486,7 +1488,12 @@ where
                 .record_formula_plane_structural_change(StructuralScope::Region(affected_region));
             self.engine.mark_topology_edited();
             if let Some(undo_ptr) = self.arrow_undo {
-                unsafe { &mut *undo_ptr }.record_insert_rows(sheet_id, before0, count);
+                let undo = unsafe { &mut *undo_ptr };
+                // The values of the arrays the edit moves, by where they stood.
+                let new_events = &unsafe { (&*log_ptr).events() }[logged_before..];
+                self.engine
+                    .record_spill_ops_into_arrow_undo(undo, new_events);
+                undo.record_insert_rows(sheet_id, before0, count);
             }
             Ok(summary)
         } else {
@@ -1537,8 +1544,10 @@ where
             self.engine
                 .demote_spans_preserving_computed_overlays(sheet_id, affected_region)?;
 
+            let logged_before;
             let summary = {
                 let log = unsafe { &mut *log_ptr };
+                logged_before = log.len();
                 let mut out: Result<crate::engine::ShiftSummary, crate::engine::EditorError> =
                     Ok(crate::engine::ShiftSummary::default());
                 self.engine.edit_with_logger(log, |editor| {
@@ -1558,7 +1567,12 @@ where
                 .record_formula_plane_structural_change(StructuralScope::Region(affected_region));
             self.engine.mark_topology_edited();
             if let Some(undo_ptr) = self.arrow_undo {
-                unsafe { &mut *undo_ptr }.record_insert_cols(sheet_id, before0, count);
+                let undo = unsafe { &mut *undo_ptr };
+                // The values of the arrays the edit moves, by where they stood.
+                let new_events = &unsafe { (&*log_ptr).events() }[logged_before..];
+                self.engine
+                    .record_spill_ops_into_arrow_undo(undo, new_events);
+                undo.record_insert_cols(sheet_id, before0, count);
             }
             Ok(summary)
         } else {

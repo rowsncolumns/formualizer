@@ -536,7 +536,9 @@ impl<'g> VertexEditor<'g> {
                 }
             }
             ChangeEvent::SpillCleared { anchor, old } => {
-                // Re-commit the previous spill region.
+                // Re-commit the previous spill region. The one on record stands where a line
+                // edit had taken it; what is there now is not the array's.
+                self.graph.forget_spill_region(anchor);
                 self.graph
                     .commit_spill_region_atomic_with_fault(
                         anchor,
@@ -893,6 +895,14 @@ impl<'g> VertexEditor<'g> {
         let shift = LineShift::from(op);
         summary.results_kept =
             self.keep_results && !self.has_logger() && !self.graph.sheet_has_spills(shift.sheet);
+        if self.has_logger() {
+            // By these an undo finds the cells each array filled before the edit.
+            for anchor in self.graph.arrays_filling_moved_lines(&shift) {
+                if let Some(old) = self.snapshot_spill_for_anchor(anchor) {
+                    self.log_change(ChangeEvent::SpillCleared { anchor, old });
+                }
+            }
+        }
         if summary.results_kept {
             self.graph.shift_vertices(&vertices, &shift);
         } else {

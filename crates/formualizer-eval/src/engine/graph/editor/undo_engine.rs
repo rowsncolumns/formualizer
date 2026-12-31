@@ -195,6 +195,10 @@ impl UndoEngine {
                     }
                     ChangeEvent::SpillCleared { anchor, .. } => {
                         graph.clear_spill_region(anchor);
+                        // One that a line edit moved is to fill its cells anew.
+                        if graph.get_formula_id(anchor).is_some() {
+                            graph.mark_vertex_dirty(anchor);
+                        }
                     }
                     ChangeEvent::SetRowVisibility { .. } => {
                         // Engine-level sidecar metadata; applied by Engine undo/redo wrappers.

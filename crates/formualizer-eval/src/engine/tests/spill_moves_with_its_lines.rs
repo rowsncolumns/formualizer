@@ -5,7 +5,8 @@
 //! places, a number typed right under an array was emptied when a row above it was deleted, and
 //! one right above it when a row was inserted. `SUM` over the column then left the number out.
 
-use crate::engine::{EvalConfig, eval::Engine};
+use crate::engine::graph::editor::undo_engine::UndoEngine;
+use crate::engine::{EditorError, EvalConfig, eval::Engine};
 use crate::test_workbook::TestWorkbook;
 use formualizer_common::LiteralValue;
 use formualizer_parse::parser::parse;
@@ -99,5 +100,93 @@ fn what_stands_beside_an_array_stays_through_a_line_edit() {
         // There and back.
         assert_eq!(after(&[(true, 8), (false, 8)]), after(&[]));
         assert_eq!(after(&[(false, 8), (true, 8)]), after(&[]));
+    }
+}
+
+/// Two arrays one under the other and a number typed under the second: cells that one filled
+/// before the edit are the other's after it, and the number stands where the second reached.
+fn stacked_arrays() -> Engine<TestWorkbook> {
+    let config = EvalConfig {
+        enable_parallel: false,
+        ..Default::default()
+    };
+    let mut engine = Engine::new(TestWorkbook::new(), config);
+    for (row, col, formula) in [
+        (4, 1, "=SEQUENCE(3)"),
+        (7, 1, "=SEQUENCE(3,1,10)"),
+        (1, 3, "=SUM(A1:A12)"),
+    ] {
+        engine
+            .set_cell_formula(SHEET, row, col, parse(formula).unwrap())
+            .unwrap();
+    }
+    engine
+        .set_cell_value(SHEET, 10, 1, LiteralValue::Int(55))
+        .unwrap();
+    engine.evaluate_all().unwrap();
+    engine
+}
+
+/// What A2 to A13 and C1 show.
+fn stacked(engine: &Engine<TestWorkbook>) -> String {
+    (2..=13)
+        .map(|row| (row, 1))
+        .chain([(1, 3)])
+        .map(|(row, col)| match engine.get_cell_value(SHEET, row, col) {
+            Some(LiteralValue::Number(n)) => n.to_string(),
+            Some(LiteralValue::Int(i)) => i.to_string(),
+            Some(LiteralValue::Error(e)) => e.kind.to_string(),
+            _ => "-".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const STACKED: &str = "- - 1 2 3 10 11 12 55 - - - 94";
+
+/// The line `at` is inside the first array, before everything or inside the second.
+#[test]
+fn an_edit_that_fails_leaves_the_arrays_where_they_were() {
+    for at in [2, 5, 8, 10] {
+        let mut engine = stacked_arrays();
+        let failed = engine.action_atomic("insert", |edit| -> Result<(), EditorError> {
+            edit.insert_rows(SHEET, at, 1)?;
+            Err(EditorError::TransactionFailed {
+                reason: "on purpose".to_string(),
+            })
+        });
+        assert!(failed.is_err());
+        assert_eq!(stacked(&engine), STACKED, "line {at}");
+        engine.evaluate_all().unwrap();
+        assert_eq!(stacked(&engine), STACKED, "line {at}, answered anew");
+    }
+}
+
+#[test]
+fn arrays_go_back_and_forth_with_an_edit_undone_and_redone() {
+    for (at, inserted) in [
+        (2, "- - - 1 2 3 10 11 12 55 - - 94"),
+        (5, "- - 1 2 3 - 10 11 12 55 - - 94"),
+        (8, "- - 1 2 3 10 11 12 - 55 - - 94"),
+        (10, "- - 1 2 3 10 11 12 - 55 - - 94"),
+    ] {
+        let mut engine = stacked_arrays();
+        let mut undo = UndoEngine::new();
+        let ((), journal) = engine
+            .action_atomic_journal("insert".to_string(), |edit| {
+                edit.insert_rows(SHEET, at, 1).map(|_| ())
+            })
+            .unwrap();
+        undo.push_action(journal);
+        engine.evaluate_all().unwrap();
+        assert_eq!(stacked(&engine), inserted, "line {at}");
+        for _ in 0..2 {
+            engine.undo_action(&mut undo).unwrap();
+            engine.evaluate_all().unwrap();
+            assert_eq!(stacked(&engine), STACKED, "line {at}, undone");
+            engine.redo_action(&mut undo).unwrap();
+            engine.evaluate_all().unwrap();
+            assert_eq!(stacked(&engine), inserted, "line {at}, redone");
+        }
     }
 }
