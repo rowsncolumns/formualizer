@@ -1648,19 +1648,22 @@ impl<'a> Interpreter<'a> {
     /// date before 1904-01-01 has no serial there (`#VALUE!`, as Excel returns).
     pub(crate) fn lenient_number(&self, v: &LiteralValue) -> Result<f64, ExcelError> {
         let locale = self.context.locale();
-        let n = crate::coercion::to_number_lenient_with_clock(v, &locale, self.context.clock())?;
-        match (v, self.context.date_system()) {
-            (LiteralValue::Text(s), crate::engine::DateSystem::Excel1904)
-                if n >= 1.0 && locale.parse_number_invariant(s).is_none() =>
-            {
-                let serial = n - crate::builtins::datetime::EXCEL_1904_OFFSET_DAYS;
-                if serial < 0.0 {
-                    return Err(ExcelError::new_value());
-                }
-                Ok(serial)
-            }
-            _ => Ok(n),
-        }
+        let LiteralValue::Text(text) = v else {
+            return crate::coercion::to_number_lenient_with_clock(v, &locale, self.context.clock());
+        };
+        locale
+            .parse_number_invariant(text)
+            .or_else(|| {
+                crate::coercion::parse_date_time_text_in_system(
+                    text,
+                    self.context.clock(),
+                    self.context.date_system(),
+                )
+            })
+            .ok_or_else(|| {
+                ExcelError::new(ExcelErrorKind::Value)
+                    .with_message(format!("Cannot convert '{text}' to number"))
+            })
     }
 
     fn apply_number_unary<F>(&self, v: LiteralValue, f: F) -> Result<LiteralValue, ExcelError>

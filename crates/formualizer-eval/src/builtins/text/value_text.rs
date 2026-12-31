@@ -132,7 +132,8 @@ impl Function for ValueFn {
 /// # Remarks
 /// - The decimal separator defaults to `.`.
 /// - The group separator defaults to `,`.
-/// - Percent suffixes are supported and scale the result by 100 per suffix.
+/// - Each percent sign at the end divides the result by 100.
+/// - Spaces are ignored, empty text is 0, and what is left reads as `VALUE` reads it.
 ///
 /// ```yaml,sandbox
 /// title: "Parse with explicit separators"
@@ -185,7 +186,7 @@ impl Function for NumberValueFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if args.is_empty() || args.len() > 3 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -194,50 +195,26 @@ impl Function for NumberValueFn {
         }
 
         let text = to_text(&args[0])?;
-        let decimal_sep = if args.len() >= 2 {
-            to_text(&args[1])?
-        } else {
-            ".".to_string()
+        // Only the first character of a separator counts; an empty one is an error.
+        let separator = |index: usize, default: char| match args.get(index) {
+            Some(argument) => to_text(argument).map(|text| text.chars().next()),
+            None => Ok(Some(default)),
         };
-        let group_sep = if args.len() >= 3 {
-            to_text(&args[2])?
-        } else {
-            ",".to_string()
+        let number = match (separator(1, '.')?, separator(2, ',')?) {
+            (Some(decimal), Some(group)) => crate::coercion::parse_number_value(
+                &text,
+                decimal,
+                group,
+                ctx.clock(),
+                ctx.date_system(),
+            ),
+            _ => None,
         };
-
-        if decimal_sep.is_empty() || decimal_sep == group_sep {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let mut trimmed = text.trim();
-        let mut pct_count = 0u32;
-        while let Some(prefix) = trimmed.strip_suffix('%') {
-            trimmed = prefix.trim_end();
-            pct_count += 1;
-        }
-        if trimmed.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let cleaned = trimmed.replace(&group_sep, "").replace(&decimal_sep, ".");
-        if cleaned.matches('.').count() > 1 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let Ok(mut n) = cleaned.parse::<f64>() else {
+        let Some(n) = number else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
         };
-        for _ in 0..pct_count {
-            n /= 100.0;
-        }
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(n)))
     }

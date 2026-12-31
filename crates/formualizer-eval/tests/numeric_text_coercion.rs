@@ -76,7 +76,7 @@ fn non_numeric_text_stays_value_error() {
         "=\"1,000,\"+0",
         "=\"0x10\"+0",
         "=\"2/30/2024\"+0",
-        "=\"25:00\"+0",
+        "=\"25:60\"+0",
         "=-\"abc\"",
     ] {
         assert_value_error(f);
@@ -141,6 +141,9 @@ fn year_less_date_text_resolves_in_the_clock_year() {
         ("=\"1/2 6:00 PM\"+0", jan2_2026 + 0.75),
         ("=VALUE(\"1/2\")", jan2_2026),
         ("=--\"12/31\"", 46387.0),
+        // a number that is no day of the month is a year: January 1932, February 1930
+        ("=\"1/32\"+0", 11689.0),
+        ("=\"2/30\"+0", 10990.0),
         // month/year is the first of that month and needs no clock
         ("=\"1/2024\"+0", 45292.0),
         // the clock year is the same one TODAY() reports
@@ -160,8 +163,7 @@ fn year_less_date_text_resolves_in_the_clock_year() {
     // month > 12 / day out of range / ambiguous non-date forms stay #VALUE!
     for f in [
         "=\"13/2\"+0",
-        "=\"1/32\"+0",
-        "=\"2/30\"+0",
+        "=\"13/32\"+0",
         "=\"1/2/3/4\"+0",
         "=\"12 5\"+0",
     ] {
@@ -221,7 +223,7 @@ fn lenient_numeric_arguments_resolve_year_less_date_text_in_the_clock_year() {
         assert_num_on_2026_06_15(f, expected);
     }
     // ...and text that is not a date stays #VALUE! on the argument path too.
-    for f in ["=ABS(\"13/2\")", "=SUM(\"1/32\")", "=ROUND(\"abc\",0)"] {
+    for f in ["=ABS(\"13/2\")", "=SUM(\"13/32\")", "=ROUND(\"abc\",0)"] {
         match eval_on_2026_06_15(f) {
             LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Value, "{f}"),
             other => panic!("{f}: expected #VALUE!, got {other:?}"),
@@ -275,13 +277,14 @@ fn datevalue_and_date_parts_accept_year_less_text() {
         ("=DAY(\"1/2\")", 2.0),
         ("=WEEKDAY(\"1/2\")", 6.0),
         ("=EDATE(\"1/2\",1)", 46055.0),
+        ("=YEAR(\"2/30\")", 1930.0),
     ] {
         assert_num_on_2026_06_15(f, expected);
     }
     for f in [
         "=DATEVALUE(\"13/2\")",
         "=DATEVALUE(\"abc\")",
-        "=YEAR(\"2/30\")",
+        "=YEAR(\"13/30\")",
     ] {
         match eval_on_2026_06_15(f) {
             LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Value, "{f}"),

@@ -14,6 +14,7 @@ pub mod instant;
 pub mod interpreter;
 mod lift;
 pub mod locale;
+mod number_text;
 pub mod rng;
 pub mod stripes;
 pub mod structured;

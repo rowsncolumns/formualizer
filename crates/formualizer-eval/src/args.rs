@@ -191,7 +191,9 @@ pub fn parse_criteria_with(
                             _ => unreachable!(),
                         });
                     }
-                    if let Some(n) = parse_criteria_number(rhs_trim).or_else(|| date_text(rhs_trim))
+                    if let Some(n) = crate::locale::Locale::invariant()
+                        .parse_number_invariant(rhs_trim)
+                        .or_else(|| date_text(rhs_trim))
                     {
                         return Ok(match *op {
                             ">=" => CriteriaPredicate::Ge(n),
@@ -252,7 +254,9 @@ pub fn parse_criteria_with(
             } else if lower == "false" {
                 return Ok(CriteriaPredicate::Eq(LiteralValue::Boolean(false)));
             }
-            if let Some(n) = parse_criteria_number(plain.trim()).or_else(|| date_text(plain.trim()))
+            if let Some(n) = crate::locale::Locale::invariant()
+                .parse_number_invariant(plain.trim())
+                .or_else(|| date_text(plain.trim()))
             {
                 return Ok(CriteriaPredicate::Eq(LiteralValue::Number(n)));
             }
@@ -277,37 +281,6 @@ pub fn parse_criteria_with(
         }
         other => Ok(CriteriaPredicate::Eq(other.clone())),
     }
-}
-
-/// Number parsing for criteria text: plain numbers, `%` suffix and
-/// thousands-grouped digits (`"1,000"`) — the forms Excel accepts in a
-/// criterion.
-fn parse_criteria_number(s: &str) -> Option<f64> {
-    let loc = crate::locale::Locale::invariant();
-    if let Some(n) = loc.parse_number_invariant(s) {
-        return Some(n);
-    }
-    let t = s.trim();
-    if t.contains(',') {
-        let body = t.strip_prefix('-').unwrap_or(t);
-        let (int_part, frac_part) = match body.split_once('.') {
-            Some((i, f)) => (i, Some(f)),
-            None => (body, None),
-        };
-        let groups: Vec<&str> = int_part.split(',').collect();
-        let grouped_ok = groups.len() > 1
-            && !groups[0].is_empty()
-            && groups[0].len() <= 3
-            && groups[0].chars().all(|c| c.is_ascii_digit())
-            && groups[1..]
-                .iter()
-                .all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()))
-            && frac_part.is_none_or(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()));
-        if grouped_ok {
-            return t.replace(',', "").parse::<f64>().ok();
-        }
-    }
-    None
 }
 
 /// `true` when `s` holds an unescaped `*` or `?` (a `~` escapes the next char).
