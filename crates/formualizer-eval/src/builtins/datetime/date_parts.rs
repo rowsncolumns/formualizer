@@ -5,7 +5,7 @@ use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use chrono::{Datelike, NaiveDate, Timelike};
-use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
+use formualizer_common::{DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
 fn coerce_to_serial(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
@@ -21,6 +21,16 @@ fn coerce_to_serial(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
 fn coerce_to_date(arg: &ArgumentHandle) -> Result<NaiveDate, ExcelError> {
     let serial = coerce_to_serial(arg)?;
     serial_to_date_for(arg.date_system(), serial)
+}
+
+/// The ISO week of a serial whose day of the week Excel has a day early, because its calendar holds
+/// February 29, 1900: 1 is a Sunday there. `None` from March 1, 1900 on.
+pub fn iso_week_before_march_1900(serial: f64) -> Option<i64> {
+    match serial.floor() as i64 {
+        ..=1 => Some(52),
+        day @ 2..=60 => Some((day - 2) / 7 + 1),
+        _ => None,
+    }
 }
 
 fn days_in_year(year: i32) -> f64 {
@@ -95,7 +105,8 @@ fn days_360_between(start: NaiveDate, end: NaiveDate, european: bool) -> i64 {
             sd = 30;
         }
 
-        if ed == 31 || is_last_day_of_month(end) {
+        // Only a 31st is past the 30th: the 30th of April, or February's last day, stays.
+        if ed == 31 {
             if sd < 30 {
                 let (ny, nm) = next_month(ey, em);
                 ey = ny;
@@ -110,6 +121,27 @@ fn days_360_between(start: NaiveDate, end: NaiveDate, european: bool) -> i64 {
     360 * i64::from(ey - sy)
         + 30 * i64::from(em as i32 - sm as i32)
         + i64::from(ed as i32 - sd as i32)
+}
+
+/// The days from `start` to `end` as the US (NASD) 30/360 count of `YEARFRAC` and of the securities
+/// functions has them, which is not `DAYS360`'s: a 31st at the end is the 30th only after a start on
+/// the 30th or the 31st, and after February's last day it stays the 31st.
+pub fn days_30_360_us(start: NaiveDate, end: NaiveDate) -> i64 {
+    let ends_february = |date: NaiveDate| date.month() == 2 && is_last_day_of_month(date);
+    let from = if ends_february(start) {
+        30
+    } else {
+        start.day().min(30)
+    };
+    let to = if end.day() == 31 && start.day() >= 30 || ends_february(start) && ends_february(end) {
+        30
+    } else {
+        end.day()
+    };
+    360 * i64::from(end.year() - start.year())
+        + 30 * (i64::from(end.month()) - i64::from(start.month()))
+        + i64::from(to)
+        - i64::from(from)
 }
 
 /// Returns the number of whole days between two date serial values.
@@ -425,7 +457,7 @@ impl Function for YearFracFn {
 
         let actual_days = (e - s).num_days() as f64;
         let frac = match basis {
-            0 => days_360_between(s, e, false) as f64 / 360.0,
+            0 => days_30_360_us(s, e) as f64 / 360.0,
             1 => actual_days / actual_actual_year_length(s, e),
             2 => actual_days / 360.0,
             3 => actual_days / 365.0,
@@ -503,8 +535,12 @@ impl Function for IsoWeekNumFn {
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let d = coerce_to_date(&args[0])?;
+        let week = match args[0].date_system() {
+            DateSystem::Excel1900 => iso_week_before_march_1900(coerce_to_serial(&args[0])?),
+            DateSystem::Excel1904 => None,
+        };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
-            d.iso_week().week() as i64,
+            week.unwrap_or_else(|| d.iso_week().week() as i64),
         )))
     }
 }
@@ -1178,7 +1214,8 @@ mod tests {
             )
             .unwrap()
             .into_literal();
-        assert_eq!(us, LiteralValue::Number(30.0));
+        // 28 February stays the 28th, whichever count: only a 31st moves.
+        assert_eq!(us, LiteralValue::Number(28.0));
         assert_eq!(eu, LiteralValue::Number(28.0));
     }
 

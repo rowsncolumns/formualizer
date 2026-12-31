@@ -2,8 +2,8 @@
 //! family on top of U14's coupon schedule.
 //!
 //! - `ACCRINT` accrued `par × rate × YEARFRAC(issue, settlement)` and, for `calc_method = FALSE`,
-//!   from the previous coupon; Excel accrues per quasi-coupon period anchored on `first_interest`
-//!   (`Σ A_i / NL_i`) from `issue` whatever `calc_method` says.
+//!   from the previous coupon; Excel counts coupon periods from `issue` to `first_interest` and on
+//!   from there (`bonds_answer_as_excel.rs` holds its answers).
 //! - The actual/actual year fraction prorated across calendar years; Excel's YEARFRAC divides a
 //!   span of one year or less by 365/366 (366 when it straddles a Feb 29) and a longer span by the
 //!   average year length — this feeds ACCRINTM, DISC, PRICEDISC, YIELDDISC, INTRATE, RECEIVED,
@@ -80,14 +80,15 @@ fn accrint_accrues_per_quasi_coupon_period_from_issue() {
 }
 
 #[test]
-fn accrint_accrues_from_issue_whatever_calc_method_says() {
-    // Excel's own answer, though its documentation has FALSE start at first_interest.
-    for calc_method in ["TRUE", "FALSE"] {
+fn accrint_accrues_from_issue_to_first_interest_and_on_from_there() {
+    // Excel's own answers: 146 + 180 + 61 days of 180, or the 386 of the whole span with FALSE,
+    // though its documentation has FALSE start at first_interest.
+    for (calc_method, expected) in [("TRUE", 107.5), ("FALSE", 107.22222222222221)] {
         assert_close(
             &format!(
                 "=ACCRINT(DATE(2008,4,5), DATE(2008,8,31), DATE(2009,5,1), 0.1, 1000, 2, 0, {calc_method})"
             ),
-            107.22222222222221,
+            expected,
             1e-9,
         );
     }
@@ -159,10 +160,11 @@ fn actual_actual_year_fraction_follows_excel_yearfrac() {
 
 #[test]
 fn disc_counts_days_per_basis() {
-    // 28-Feb-2023 → 31-Aug-2023: NASD 180 days, European 182, actual 184.
+    // 28-Feb-2023 → 31-Aug-2023: NASD 181 days (a start on February's last day is the 30th, and the
+    // 31st stays after it), European 182, actual 184.
     assert_close(
         "=DISC(DATE(2023,2,28), DATE(2023,8,31), 97, 100, 0)",
-        0.03 / (180.0 / 360.0),
+        0.03 / (181.0 / 360.0),
         1e-12,
     );
     assert_close(
@@ -177,7 +179,7 @@ fn disc_counts_days_per_basis() {
     );
     assert_close(
         "=DISC(DATE(2023,2,28), DATE(2023,8,31), 97, 100)",
-        0.03 / (180.0 / 360.0),
+        0.03 / (181.0 / 360.0),
         1e-12,
     );
     assert_num_error("=DISC(DATE(2007,1,25), DATE(2007,6,15), 0, 100, 1)");
@@ -198,12 +200,12 @@ fn blank_optional_basis_slot_is_the_default() {
     );
     assert_close(
         "=DISC(DATE(2023,2,28), DATE(2023,8,31), 97, 100,)",
-        0.03 / (180.0 / 360.0),
+        0.03 / (181.0 / 360.0),
         1e-12,
     );
     assert_close(
         "=YEARFRAC(DATE(2023,2,28), DATE(2023,8,31),)",
-        180.0 / 360.0,
+        181.0 / 360.0,
         1e-12,
     );
     // An empty TEXT is not a blank slot: Excel coerces "" to a number and fails with #VALUE!.

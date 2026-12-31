@@ -5,8 +5,10 @@
 //! PRICEMAT, YIELDDISC, YIELDMAT, INTRATE, RECEIVED, ODDFPRICE, ODDFYIELD, ODDLPRICE, ODDLYIELD,
 //! AMORLINC, AMORDEGRC, TBILLEQ, TBILLPRICE, TBILLYIELD, ISPMT, PDURATION
 
+mod accrued_interest;
 mod bonds;
 mod depreciation;
+mod odd_period;
 mod tvm;
 
 pub use bonds::*;
