@@ -16,7 +16,12 @@ fn xlookup_whole_column_empty_lookup_matches_first_cell() {
     // Lookup column A has no used rows; XLOOKUP should still be able to resolve A:A without
     // materializing the entire million-row range.
     engine
-        .set_cell_formula("Sheet1", 1, 3, parse("=XLOOKUP(0,A:A,B:B,\"NF\")").unwrap())
+        .set_cell_formula(
+            "Sheet1",
+            1,
+            3,
+            parse("=XLOOKUP(D1,A:A,B:B,\"NF\")").unwrap(),
+        )
         .unwrap();
 
     engine.evaluate_all().unwrap();

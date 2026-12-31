@@ -7,7 +7,7 @@
 //! - Can return references, not just values
 
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
-use crate::builtins::utils::collapse_if_scalar;
+use crate::builtins::utils::{collapse_if_scalar, whole_number_arg, whole_number_for};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
@@ -88,7 +88,7 @@ impl Function for ChooseFn {
                     required: true,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberStrict,
+                    coercion: CoercionPolicy::NumberLenientText,
                     max: None,
                     repeating: None,
                     default: None,
@@ -114,13 +114,8 @@ impl Function for ChooseFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Option<Result<ReferenceType, ExcelError>> {
-        let index = match args.first()?.value() {
-            Ok(value) => match value.into_literal() {
-                LiteralValue::Number(n) => n as i64,
-                LiteralValue::Int(i) => i,
-                LiteralValue::Error(e) => return Some(Err(e)),
-                _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
-            },
+        let index = match whole_number_arg(args.first()?) {
+            Ok(index) => index,
             Err(e) => return Some(Err(e)),
         };
         Some(match usize::try_from(index) {
@@ -156,18 +151,7 @@ impl Function for ChooseFn {
             )));
         }
 
-        // NumberStrict index semantics (previously enforced by eager dispatch
-        // validation): only genuine numbers are accepted; numeric text,
-        // booleans, etc. yield #VALUE!.
-        let index = match index_val {
-            LiteralValue::Number(n) => n as i64,
-            LiteralValue::Int(i) => i,
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-        };
+        let index = whole_number_for(&args[0], &index_val)?;
 
         // Check bounds
         if index < 1 || index as usize > args.len() - 1 {
@@ -200,12 +184,7 @@ fn choose_elementwise<'a, 'b, 'c>(
         .map(|row| {
             row.iter()
                 .map(|idx| {
-                    let i = match idx {
-                        LiteralValue::Number(n) => *n as i64,
-                        LiteralValue::Int(i) => *i,
-                        LiteralValue::Error(e) => return Err(e.clone()),
-                        _ => return Err(ExcelError::new(ExcelErrorKind::Value)),
-                    };
+                    let i = whole_number_for(&args[0], idx)?;
                     if i < 1 || i as usize > choices {
                         return Err(ExcelError::new(ExcelErrorKind::Value));
                     }
@@ -403,15 +382,7 @@ impl Function for ChooseColsFn {
             if let LiteralValue::Error(e) = v {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            let raw = match v {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::new(ExcelErrorKind::Value),
-                    )));
-                }
-            };
+            let raw = whole_number_for(a, &v)?;
             if raw == 0 {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Value),
@@ -560,15 +531,7 @@ impl Function for ChooseRowsFn {
             if let LiteralValue::Error(e) = v {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            let raw = match v {
-                LiteralValue::Int(i) => i,
-                LiteralValue::Number(n) => n as i64,
-                _ => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                        ExcelError::new(ExcelErrorKind::Value),
-                    )));
-                }
-            };
+            let raw = whole_number_for(a, &v)?;
             if raw == 0 {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                     ExcelError::new(ExcelErrorKind::Value),
@@ -750,8 +713,7 @@ mod tests {
             .dispatch(&args, &ctx.function_context(None))
             .unwrap()
             .into_literal();
-        // Current engine uses NumberStrict coercion for index: numeric text not accepted -> #VALUE!
-        assert!(matches!(result, LiteralValue::Error(e) if e.kind == ExcelErrorKind::Value));
+        assert_eq!(result, LiteralValue::Text("B".into()));
     }
 
     #[test]

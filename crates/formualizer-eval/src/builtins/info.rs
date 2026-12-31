@@ -635,7 +635,7 @@ impl Function for IsFormulaFn {
         if args.len() != 1 {
             return arity_error();
         }
-        let Ok(reference) = args[0].as_reference_or_eval() else {
+        let Ok(reference) = args[0].as_named_cells() else {
             return Ok(error_value(ExcelErrorKind::Value));
         };
         let Some(info) = ctx.inspect_reference(&reference)? else {
@@ -715,7 +715,7 @@ impl Function for IsRefFn {
         if args.len() != 1 {
             return arity_error();
         }
-        let Ok(reference) = args[0].as_reference_or_eval() else {
+        let Ok(reference) = args[0].as_named_cells() else {
             return Ok(scalar(LiteralValue::Boolean(false)));
         };
         let is_ref = match ctx.inspect_reference(&reference) {
@@ -797,7 +797,7 @@ impl Function for FormulaTextFn {
         if args.len() != 1 {
             return arity_error();
         }
-        let reference = match args[0].as_reference_or_eval() {
+        let reference = match args[0].as_named_cells() {
             Ok(reference) => reference,
             Err(_) => return na_result(),
         };
@@ -895,7 +895,7 @@ impl Function for SheetFn {
                 .unwrap_or_else(na_result);
         }
 
-        if let Ok(reference) = args[0].as_reference_or_eval() {
+        if let Ok(reference) = args[0].as_named_cells() {
             let Some(info) = ctx.inspect_reference(&reference)? else {
                 return na_result();
             };
@@ -998,7 +998,7 @@ impl Function for SheetsFn {
                 .map(Ok)
                 .unwrap_or_else(na_result);
         }
-        let reference = match args[0].as_reference_or_eval() {
+        let reference = match args[0].as_named_cells() {
             Ok(reference) => reference,
             Err(_) => return arity_error(),
         };
@@ -1583,6 +1583,34 @@ impl Function for IsOddFn {
     }
 }
 
+/// The number Excel's `ERROR.TYPE` gives an error, which is also the order `XLOOKUP` and `XMATCH`
+/// have errors in. `None` for one that is not in Excel's table.
+pub(crate) fn error_type_number(kind: ExcelErrorKind) -> Option<i64> {
+    Some(match kind {
+        ExcelErrorKind::Null => 1,
+        ExcelErrorKind::Div => 2,
+        ExcelErrorKind::Value => 3,
+        ExcelErrorKind::Ref => 4,
+        ExcelErrorKind::Name => 5,
+        ExcelErrorKind::Num => 6,
+        ExcelErrorKind::Na => 7,
+        // Excel: #GETTING_DATA 8, #SPILL! 9, #CONNECT! 10, #BLOCKED! 11, #UNKNOWN! 12,
+        // #FIELD! 13, #CALC! 14.
+        ExcelErrorKind::Error => 8,
+        ExcelErrorKind::Spill => 9,
+        ExcelErrorKind::Connect => 10,
+        ExcelErrorKind::Blocked => 11,
+        ExcelErrorKind::Unknown => 12,
+        ExcelErrorKind::Field => 13,
+        ExcelErrorKind::Calc => 14,
+        ExcelErrorKind::Busy | ExcelErrorKind::Python => return None,
+        // Non-Excel kinds map onto #UNKNOWN! and codes past Excel's table.
+        ExcelErrorKind::NImpl => 12,
+        ExcelErrorKind::Circ => 15,
+        ExcelErrorKind::Cancelled => 16,
+    })
+}
+
 /// ERROR.TYPE(error_val) - Returns a number corresponding to an error type
 /// Returns:
 ///   1 = #NULL!
@@ -1662,33 +1690,10 @@ impl Function for ErrorTypeFn {
         let v = args[0].value()?.into_literal();
         match v {
             LiteralValue::Error(e) => {
-                let code = match e.kind {
-                    ExcelErrorKind::Null => 1,
-                    ExcelErrorKind::Div => 2,
-                    ExcelErrorKind::Value => 3,
-                    ExcelErrorKind::Ref => 4,
-                    ExcelErrorKind::Name => 5,
-                    ExcelErrorKind::Num => 6,
-                    ExcelErrorKind::Na => 7,
-                    ExcelErrorKind::Error => 8,
-                    // Excel: #GETTING_DATA 8, #SPILL! 9, #CONNECT! 10, #BLOCKED! 11,
-                    // #UNKNOWN! 12, #FIELD! 13, #CALC! 14.
-                    ExcelErrorKind::Spill => 9,
-                    ExcelErrorKind::Connect => 10,
-                    ExcelErrorKind::Blocked => 11,
-                    ExcelErrorKind::Unknown => 12,
-                    ExcelErrorKind::Field => 13,
-                    ExcelErrorKind::Calc => 14,
-                    // Not in Excel's ERROR.TYPE table ("anything else" is #N/A).
-                    ExcelErrorKind::Busy | ExcelErrorKind::Python => {
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                            ExcelError::new_na(),
-                        )));
-                    }
-                    // Non-Excel kinds map onto #UNKNOWN! and codes past Excel's table.
-                    ExcelErrorKind::NImpl => 12,
-                    ExcelErrorKind::Circ => 15,
-                    ExcelErrorKind::Cancelled => 16,
+                let Some(code) = error_type_number(e.kind) else {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                        ExcelError::new_na(),
+                    )));
                 };
                 Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(code)))
             }
@@ -2105,7 +2110,7 @@ impl Function for CellFn {
         let (sheet, row, col, value): (Option<String>, u32, u32, LiteralValue) = match args.get(1) {
             Some(arg) if !arg.is_skipped() => {
                 let reference = arg
-                    .as_reference_or_eval()
+                    .as_named_cells()
                     .map_err(|_| ExcelError::new(ExcelErrorKind::Value))?;
                 let (sheet, row, col) = match &reference {
                     formualizer_parse::parser::ReferenceType::Cell {
@@ -2324,6 +2329,7 @@ impl Function for AreasFn {
             }
             // A parenthesised union `(A1,B2)` is one area per operand.
             Ok(areas) => Ok(scalar(LiteralValue::Int(areas.len() as i64))),
+            Err(_) if args[0].as_named_cells().is_ok() => Ok(scalar(LiteralValue::Int(1))),
             Err(_) => Ok(error_value(ExcelErrorKind::Value)),
         }
     }

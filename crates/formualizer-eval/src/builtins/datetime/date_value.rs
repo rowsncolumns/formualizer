@@ -1,18 +1,16 @@
 //! DATEVALUE and TIMEVALUE functions for parsing date/time strings
 
-use super::serial::{date_to_serial, time_to_fraction};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
-use chrono::NaiveDate;
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
 /// Parses a date string and returns its date serial number.
 ///
 /// # Remarks
-/// - Accepted formats are a fixed supported subset (for example `YYYY-MM-DD`, `MM/DD/YYYY`, and month-name forms).
-/// - Parsing is not locale-driven; ambiguous text may parse differently than Excel locales.
+/// - The text is read as en-US Excel reads it (`2024-01-15`, `1/15/2024`, `Jan 15, 2024`, `15-Jan`, `1/15`).
+/// - Time in the text is dropped.
 /// - Output uses Excel 1900 serial mapping and does not currently switch to workbook `1904` mode.
 ///
 /// # Examples
@@ -97,35 +95,14 @@ impl Function for DateValueFn {
             )));
         }
 
-        // Legacy fallback formats the shared parser does not cover (day-first `15/01/2024`).
-        let formats = [
-            "%Y-%m-%d",  // 2024-01-15
-            "%m/%d/%Y",  // 01/15/2024
-            "%d/%m/%Y",  // 15/01/2024
-            "%Y/%m/%d",  // 2024/01/15
-            "%B %d, %Y", // January 15, 2024
-            "%b %d, %Y", // Jan 15, 2024
-            "%d-%b-%Y",  // 15-Jan-2024
-            "%d %B %Y",  // 15 January 2024
-        ];
-
-        for fmt in &formats {
-            if let Ok(date) = NaiveDate::parse_from_str(&date_text, fmt) {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                    date_to_serial(&date),
-                )));
-            }
-        }
-
-        Err(ExcelError::new_value()
-            .with_message("DATEVALUE could not parse date text in supported formats"))
+        Err(ExcelError::new_value().with_message("DATEVALUE: the text is not a date"))
     }
 }
 
 /// Parses a time string and returns its fractional-day serial value.
 ///
 /// # Remarks
-/// - Supported formats include 24-hour and AM/PM text forms with optional seconds.
+/// - The text is read as en-US Excel reads it (`14:30`, `2:30 PM`, `2 p`, `14:30:15.5`); a date in it is dropped.
 /// - Result is a fraction in the range `0.0..1.0` and does not include a date component.
 /// - Because only a time fraction is returned, workbook date-system choice does not affect output.
 ///
@@ -184,7 +161,7 @@ impl Function for TimeValueFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let time_text = match args[0].value()?.into_literal() {
             LiteralValue::Text(s) => s,
@@ -197,24 +174,17 @@ impl Function for TimeValueFn {
             }
         };
 
-        // Try common time formats
-        let formats = [
-            "%H:%M:%S",    // 14:30:00
-            "%H:%M",       // 14:30
-            "%I:%M:%S %p", // 02:30:00 PM
-            "%I:%M %p",    // 02:30 PM
-        ];
-
-        for fmt in &formats {
-            if let Ok(time) = chrono::NaiveTime::parse_from_str(&time_text, fmt) {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                    time_to_fraction(&time),
-                )));
-            }
+        // The time of day in what `VALUE` reads: `TIMEVALUE("25:00")` is 1:00 and a date in front
+        // is dropped.
+        if let Some(serial) =
+            crate::coercion::parse_date_time_text_with_clock(&time_text, ctx.clock())
+        {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+                serial.fract(),
+            )));
         }
 
-        Err(ExcelError::new_value()
-            .with_message("TIMEVALUE could not parse time text in supported formats"))
+        Err(ExcelError::new_value().with_message("TIMEVALUE: the text is not a time"))
     }
 }
 

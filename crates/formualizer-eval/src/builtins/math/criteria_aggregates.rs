@@ -1603,7 +1603,10 @@ impl Function for CountAFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let mut cnt = 0i64;
         for a in args {
-            if let Ok(view) = a.range_view() {
+            if a.is_skipped() {
+                // An argument left out is one more value.
+                cnt += 1;
+            } else if let Ok(view) = a.range_view() {
                 for res in view.type_tags_slices() {
                     let (row_start, row_len, tag_cols) = res?;
                     for (c, col) in tag_cols.into_iter().enumerate() {

@@ -39,7 +39,7 @@ impl Hash for LookupHashKey {
         match self {
             Self::Number(bits) => {
                 0u8.hash(state);
-                bits.hash(state);
+                well_spread(*bits).hash(state);
             }
             Self::Text(text) => {
                 1u8.hash(state);
@@ -54,6 +54,15 @@ impl Hash for LookupHashKey {
             }
         }
     }
+}
+
+/// A number's bits, all of which tell in its lowest ones too. The low bits of a whole number are
+/// zeros, and `FxHasher`, which only multiplies, hands them on: the map, which goes by the lowest
+/// bits of a hash, had a column of whole numbers in one place, and took the square of its cells to
+/// build. One round of MurmurHash3's finish: the high half onto the low, a product, and once more.
+fn well_spread(bits: u64) -> u64 {
+    let folded = (bits ^ (bits >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    folded ^ (folded >> 33)
 }
 
 impl LookupHashKey {
@@ -413,5 +422,36 @@ impl LookupIndexCache {
             bytes_in_cache: self.bytes_in_use.load(Ordering::Relaxed),
             entries_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustc_hash::{FxHashSet, FxHasher};
+
+    /// The places a map of `slots` puts these numbers in: it goes by the lowest bits of a hash.
+    fn places(numbers: impl Iterator<Item = f64>, slots: u64) -> usize {
+        numbers
+            .map(|n| {
+                let mut hasher = FxHasher::default();
+                LookupHashKey::from_literal(&LiteralValue::Number(n))
+                    .expect("a number has a key")
+                    .hash(&mut hasher);
+                hasher.finish() % slots
+            })
+            .collect::<FxHashSet<_>>()
+            .len()
+    }
+
+    #[test]
+    fn whole_numbers_stand_all_over_the_index() {
+        // 4,096 numbers thrown at 4,096 places by chance fall on some 2,590 of them.
+        for first in [1, 40_000, 5_000_000] {
+            let whole = (first..first + 4_096).map(f64::from);
+            assert!(places(whole, 4_096) > 2_000, "from {first}");
+        }
+        let halves = (0..4_096).map(|n| f64::from(n) * 0.5);
+        assert!(places(halves, 4_096) > 2_000);
     }
 }

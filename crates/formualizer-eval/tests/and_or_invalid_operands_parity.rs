@@ -41,13 +41,16 @@ fn assert_error(formula: &str, kind: ExcelErrorKind) {
 }
 
 #[test]
-fn a_direct_text_operand_that_is_not_a_boolean_is_value_error_beside_a_decisive_operand() {
-    assert_error("=AND(\"Test\", FALSE)", ExcelErrorKind::Value);
-    assert_error("=AND(FALSE, \"Test\")", ExcelErrorKind::Value);
-    assert_error("=AND(\"Test\", B2)", ExcelErrorKind::Value);
-    assert_error("=OR(\"Test\", TRUE)", ExcelErrorKind::Value);
-    assert_error("=OR(TRUE, \"Test\")", ExcelErrorKind::Value);
-    assert_error("=OR(\"Test\", A3)", ExcelErrorKind::Value);
+fn typed_text_that_is_no_logical_is_passed_over() {
+    // Excel for Mac 16.118.1. With nothing else to test the answer is #VALUE!.
+    assert_bool("=AND(\"Test\", FALSE)", false);
+    assert_bool("=AND(FALSE, \"Test\")", false);
+    assert_bool("=AND(\"Test\", TRUE)", true);
+    assert_bool("=OR(\"Test\", TRUE)", true);
+    assert_bool("=OR(TRUE, \"Test\")", true);
+    assert_bool("=OR(\"Test\", FALSE)", false);
+    assert_error("=AND(\"Test\")", ExcelErrorKind::Value);
+    assert_error("=OR(\"Test\", \"x\")", ExcelErrorKind::Value);
 }
 
 #[test]

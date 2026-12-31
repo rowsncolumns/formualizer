@@ -113,7 +113,9 @@ fn ipmt_and_ppmt_reconcile_with_the_cumulative_windows_for_both_timings() {
                 1e-12,
             );
             assert_close(
-                &format!("=PPMT(0.1,{per},3,100,0,{pay_type})-CUMPRINC(0.1,3,100,{per},{per},{pay_type})"),
+                &format!(
+                    "=PPMT(0.1,{per},3,100,0,{pay_type})-CUMPRINC(0.1,3,100,{per},{per},{pay_type})"
+                ),
                 0.0,
                 1e-12,
             );
@@ -122,19 +124,22 @@ fn ipmt_and_ppmt_reconcile_with_the_cumulative_windows_for_both_timings() {
 }
 
 #[test]
-fn cumulative_windows_truncate_fractional_periods() {
-    // Excel: nper, start_period, end_period and type are truncated to integers.
-    assert_close("=CUMIPMT(0.1,3,100,1.5,2,0)", -16.97885, 1e-5);
+fn cumulative_windows_hold_the_periods_wholly_in_them() {
+    // Excel 16.118: from 1.5 to 2.9 is the second period alone, and nper keeps its fraction.
+    assert_close("=CUMIPMT(0.1,3,100,1.5,2,0)", -6.97885196374623, 1e-9);
+    assert_close("=CUMIPMT(0.1,3,100,1.5,2.9,0)", -6.97885196374623, 1e-9);
     assert_close(
-        "=CUMIPMT(0.1,3,100,1.5,2.9,0)-CUMIPMT(0.1,3,100,1,2,0)",
-        0.0,
-        1e-12,
+        "=CUMPRINC(0.1,3.7,100,1.5,2.9,0)",
+        -26.015199232634572,
+        1e-9,
     );
-    assert_close(
-        "=CUMPRINC(0.1,3.7,100,1.5,2.9,0.4)-CUMPRINC(0.1,3,100,1,2,0)",
-        0.0,
-        1e-12,
-    );
+    assert_close("=CUMIPMT(0.1,5,100,2.5,2.9,0)", 0.0, 1e-12);
+    assert_num_error("=CUMPRINC(0.1,3.7,100,1.5,2.9,0.4)");
+    assert_num_error("=CUMIPMT(0.1,5,100,1,5.4,0)");
+    // One period's share is asked for up to where the one after the last would begin.
+    assert_close("=IPMT(0.1,5.4,5,100)", -1.4662315255146454, 1e-9);
+    assert_close("=PPMT(0.1,6,5.5,100)", -23.370627590523814, 1e-9);
+    assert_num_error("=IPMT(0.1,6,5,100)");
 }
 
 // ── DB / VDB / FVSCHEDULE (C-J18, A-16) ─────────────────────────────────────────────────────

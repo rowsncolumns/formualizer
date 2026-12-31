@@ -124,7 +124,7 @@ impl Function for RowFn {
         }
 
         // Get reference
-        let reference = match args[0].as_reference_or_eval() {
+        let reference = match args[0].as_named_cells() {
             Ok(r) => r,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -269,7 +269,7 @@ impl Function for RowsFn {
         }
 
         // Try to get reference first, fall back to array literal
-        if let Ok(reference) = args[0].as_reference_or_eval() {
+        if let Ok(reference) = args[0].as_named_cells() {
             // Calculate number of rows
             let rows = match &reference {
                 ReferenceType::Cell { .. } => 1,
@@ -432,7 +432,7 @@ impl Function for ColumnFn {
         }
 
         // Get reference
-        let reference = match args[0].as_reference_or_eval() {
+        let reference = match args[0].as_named_cells() {
             Ok(r) => r,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -579,7 +579,7 @@ impl Function for ColumnsFn {
         }
 
         // Try to get reference first, fall back to array literal
-        if let Ok(reference) = args[0].as_reference_or_eval() {
+        if let Ok(reference) = args[0].as_named_cells() {
             // Calculate number of columns
             let cols = match &reference {
                 ReferenceType::Cell { .. } => 1,

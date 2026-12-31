@@ -101,9 +101,9 @@ fn text_and_blank_elements_inside_an_array_are_ignored_like_inside_a_range() {
     assert_bool("=OR(IF(C1:C5>4,TRUE,\"x\"))", true);
     assert_bool("=AND({TRUE,\"x\"})", true);
     assert_bool("=AND(IF(C1:C5>2,FALSE,\"x\"))", false);
-    // A direct text argument beside an array is still #VALUE! (Excel never coerces "x").
-    assert_error("=AND(\"x\",C1:C5>0)", ExcelErrorKind::Value);
-    assert_error("=OR(C1:C5>0,\"x\")", ExcelErrorKind::Value);
+    // Typed text that is no logical is passed over too (Excel for Mac 16.118.1).
+    assert_bool("=AND(\"x\",C1:C5>0)", true);
+    assert_bool("=OR(C1:C5>0,\"x\")", true);
 }
 
 #[test]

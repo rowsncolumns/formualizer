@@ -1,7 +1,7 @@
 //! Engineering functions
 //! Bitwise: BITAND, BITOR, BITXOR, BITLSHIFT, BITRSHIFT
 
-use super::utils::{ARG_ANY_TWO, ARG_NUM_LENIENT_TWO, coerce_num};
+use super::utils::{ARG_ANY_TWO, ARG_NUM_LENIENT_TWO, coerce_num_for, toolpak_num_for};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -12,8 +12,8 @@ mod transcendental;
 
 /// Helper to convert to integer for bitwise operations
 /// Excel's bitwise functions only work with non-negative integers up to 2^48
-fn to_bitwise_int(v: &LiteralValue) -> Result<i64, ExcelError> {
-    let n = coerce_num(v)?;
+fn to_bitwise_int(arg: &ArgumentHandle<'_, '_>, v: &LiteralValue) -> Result<i64, ExcelError> {
+    let n = coerce_num_for(arg, v)?;
     if n < 0.0 || n != n.trunc() || n >= 281474976710656.0 {
         // 2^48
         return Err(ExcelError::new_num());
@@ -85,7 +85,7 @@ impl Function for BitAndFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => match to_bitwise_int(&other) {
+            other => match to_bitwise_int(&args[0], &other) {
                 Ok(n) => n,
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             },
@@ -94,7 +94,7 @@ impl Function for BitAndFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => match to_bitwise_int(&other) {
+            other => match to_bitwise_int(&args[1], &other) {
                 Ok(n) => n,
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             },
@@ -169,7 +169,7 @@ impl Function for BitOrFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => match to_bitwise_int(&other) {
+            other => match to_bitwise_int(&args[0], &other) {
                 Ok(n) => n,
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             },
@@ -178,7 +178,7 @@ impl Function for BitOrFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => match to_bitwise_int(&other) {
+            other => match to_bitwise_int(&args[1], &other) {
                 Ok(n) => n,
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             },
@@ -253,7 +253,7 @@ impl Function for BitXorFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => match to_bitwise_int(&other) {
+            other => match to_bitwise_int(&args[0], &other) {
                 Ok(n) => n,
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             },
@@ -262,7 +262,7 @@ impl Function for BitXorFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => match to_bitwise_int(&other) {
+            other => match to_bitwise_int(&args[1], &other) {
                 Ok(n) => n,
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             },
@@ -337,7 +337,7 @@ impl Function for BitLShiftFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => match to_bitwise_int(&other) {
+            other => match to_bitwise_int(&args[0], &other) {
                 Ok(n) => n,
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             },
@@ -346,7 +346,7 @@ impl Function for BitLShiftFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)? as i32,
+            other => coerce_num_for(&args[1], &other)? as i32,
         };
 
         // Negative shift means right shift
@@ -439,7 +439,7 @@ impl Function for BitRShiftFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => match to_bitwise_int(&other) {
+            other => match to_bitwise_int(&args[0], &other) {
                 Ok(n) => n,
                 Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
             },
@@ -448,7 +448,7 @@ impl Function for BitRShiftFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)? as i32,
+            other => coerce_num_for(&args[1], &other)? as i32,
         };
 
         // Negative shift means left shift
@@ -486,7 +486,9 @@ fn coerce_base_text(v: &LiteralValue) -> Result<String, ExcelError> {
     match v {
         LiteralValue::Text(s) => Ok(s.clone()),
         LiteralValue::Int(i) => Ok(i.to_string()),
-        LiteralValue::Number(n) => Ok((*n as i64).to_string()),
+        // A broken number is written with its point, which is no digit of any base.
+        LiteralValue::Number(n) => Ok(n.to_string()),
+        LiteralValue::Empty => Ok(String::new()),
         LiteralValue::Error(e) => Err(e.clone()),
         _ => Err(ExcelError::new_value()),
     }
@@ -643,11 +645,21 @@ impl Function for Dec2BinFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let n = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)? as i64,
+            other => toolpak_num_for(&args[0], &other)? as i64,
         };
 
         // Excel limits: -512 to 511
@@ -656,17 +668,6 @@ impl Function for Dec2BinFn {
                 ExcelError::new_num(),
             )));
         }
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
-        };
 
         let binary = if n >= 0 {
             format!("{:b}", n)
@@ -840,11 +841,21 @@ impl Function for Dec2HexFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let n = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)? as i64,
+            other => toolpak_num_for(&args[0], &other)? as i64,
         };
 
         // Excel limits
@@ -853,17 +864,6 @@ impl Function for Dec2HexFn {
                 ExcelError::new_num(),
             )));
         }
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
-        };
 
         let hex = if n >= 0 {
             format!("{:X}", n)
@@ -1037,11 +1037,21 @@ impl Function for Dec2OctFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let n = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)? as i64,
+            other => toolpak_num_for(&args[0], &other)? as i64,
         };
 
         // Excel limits: -536870912 to 536870911
@@ -1050,17 +1060,6 @@ impl Function for Dec2OctFn {
                 ExcelError::new_num(),
             )));
         }
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
-        };
 
         let octal = if n >= 0 {
             format!("{:o}", n)
@@ -1140,13 +1139,23 @@ impl Function for Bin2HexFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_NUM_LENIENT_TWO[..]
+        &ARG_ANY_TWO[..]
     }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let text = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -1169,17 +1178,6 @@ impl Function for Bin2HexFn {
             val - 1024
         } else {
             i64::from_str_radix(&text, 2).unwrap_or(0)
-        };
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
         };
 
         let hex = if dec >= 0 {
@@ -1264,6 +1262,16 @@ impl Function for Hex2BinFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let text = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -1294,17 +1302,6 @@ impl Function for Hex2BinFn {
                 ExcelError::new_num(),
             )));
         }
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
-        };
 
         let binary = if dec >= 0 {
             format!("{:b}", dec)
@@ -1381,13 +1378,23 @@ impl Function for Bin2OctFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_NUM_LENIENT_TWO[..]
+        &ARG_ANY_TWO[..]
     }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let text = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -1409,17 +1416,6 @@ impl Function for Bin2OctFn {
             val - 1024
         } else {
             i64::from_str_radix(&text, 2).unwrap_or(0)
-        };
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
         };
 
         let octal = if dec >= 0 {
@@ -1497,13 +1493,23 @@ impl Function for Oct2BinFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_NUM_LENIENT_TWO[..]
+        &ARG_ANY_TWO[..]
     }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let text = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -1533,17 +1539,6 @@ impl Function for Oct2BinFn {
                 ExcelError::new_num(),
             )));
         }
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
-        };
 
         let binary = if dec >= 0 {
             format!("{:b}", dec)
@@ -1627,6 +1622,16 @@ impl Function for Hex2OctFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let text = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -1656,17 +1661,6 @@ impl Function for Hex2OctFn {
                 ExcelError::new_num(),
             )));
         }
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
-        };
 
         let octal = if dec >= 0 {
             format!("{:o}", dec)
@@ -1743,13 +1737,23 @@ impl Function for Oct2HexFn {
         true
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
-        &ARG_NUM_LENIENT_TWO[..]
+        &ARG_ANY_TWO[..]
     }
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        let places = if args.len() > 1 && !args[1].is_skipped() {
+            match args[1].value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                other => Some(toolpak_num_for(&args[1], &other)? as usize),
+            }
+        } else {
+            None
+        };
         let text = match args[0].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -1771,17 +1775,6 @@ impl Function for Oct2HexFn {
             val - (1i64 << 30)
         } else {
             i64::from_str_radix(&text, 8).unwrap_or(0)
-        };
-
-        let places = if args.len() > 1 {
-            match args[1].value()?.into_literal() {
-                LiteralValue::Error(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                other => Some(coerce_num(&other)? as usize),
-            }
-        } else {
-            None
         };
 
         let hex = if dec >= 0 {
@@ -1870,14 +1863,14 @@ impl Function for DeltaFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
         let n2 = if args.len() > 1 {
             match args[1].value()?.into_literal() {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                other => coerce_num(&other)?,
+                other => toolpak_num_for(&args[1], &other)?,
             }
         } else {
             0.0
@@ -1953,14 +1946,14 @@ impl Function for GestepFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
         let step = if args.len() > 1 {
             match args[1].value()?.into_literal() {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                other => coerce_num(&other)?,
+                other => toolpak_num_for(&args[1], &other)?,
             }
         } else {
             0.0
@@ -1994,7 +1987,7 @@ fn erf_approx(x: f64) -> f64 {
             1.85777706184603153e-01,
         ];
         const Q: [f64; 5] = [
-            2.84423748127893300e+03,
+            2.84423683343917062e+03,
             1.28261652607737228e+03,
             2.44024637934444173e+02,
             2.36012909523441209e+01,
@@ -2082,7 +2075,15 @@ fn erfc_mid(x: f64) -> f64 {
     let q_val = q_val * x + Q[1];
     let q_val = q_val * x + Q[0];
 
-    (-x * x).exp() * p_val / q_val
+    exp_of_minus_square(x) * p_val / q_val
+}
+
+/// `exp(-x*x)` to the last digits: the square is taken apart so that its rounding does not count
+/// `x*x` times over.
+fn exp_of_minus_square(x: f64) -> f64 {
+    let near = (x * 16.0).trunc() / 16.0;
+    let rest = (x - near) * (x + near);
+    (-near * near).exp() * (-rest).exp()
 }
 
 /// erfc for x >= 4
@@ -2124,11 +2125,11 @@ fn erfc_large(x: f64) -> f64 {
 
     // 1/sqrt(pi) = 0.5641895835477563
     const FRAC_1_SQRT_PI: f64 = 0.5641895835477563;
-    (-x2).exp() / x * (FRAC_1_SQRT_PI + inv_x2 * p_val / q_val)
+    exp_of_minus_square(x) / x * (FRAC_1_SQRT_PI - inv_x2 * p_val / q_val)
 }
 
 /// Direct erfc computation for ERFC function
-fn erfc_direct(x: f64) -> f64 {
+pub(crate) fn erfc_direct(x: f64) -> f64 {
     if x < 0.0 {
         return 2.0 - erfc_direct(-x);
     }
@@ -2205,7 +2206,7 @@ impl Function for ErfFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
 
         let result = if args.len() > 1 {
@@ -2214,7 +2215,7 @@ impl Function for ErfFn {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                other => coerce_num(&other)?,
+                other => toolpak_num_for(&args[1], &other)?,
             };
             erf_approx(upper) - erf_approx(lower)
         } else {
@@ -2289,7 +2290,7 @@ impl Function for ErfcFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
 
         let result = erfc_direct(x);
@@ -2367,7 +2368,7 @@ impl Function for ErfcPreciseFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             erfc_direct(x),
@@ -2391,13 +2392,13 @@ where
         LiteralValue::Error(e) => {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        other => coerce_num(&other)?,
+        other => toolpak_num_for(&args[0], &other)?,
     };
     let n = match args[1].value()?.into_literal() {
         LiteralValue::Error(e) => {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        other => coerce_num(&other)?,
+        other => toolpak_num_for(&args[1], &other)?,
     };
 
     if !x.is_finite() || !n.is_finite() {
@@ -2739,7 +2740,7 @@ impl Function for ErfPreciseFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
 
         let result = erf_approx(x);
@@ -2916,6 +2917,8 @@ fn coerce_complex_str(v: &LiteralValue) -> Result<String, ExcelError> {
         LiteralValue::Text(s) => Ok(s.clone()),
         LiteralValue::Int(i) => Ok(i.to_string()),
         LiteralValue::Number(n) => Ok(n.to_string()),
+        // A blank cell is 0.
+        LiteralValue::Empty => Ok("0".to_string()),
         LiteralValue::Error(e) => Err(e.clone()),
         _ => Err(ExcelError::new_value()),
     }
@@ -2990,14 +2993,14 @@ impl Function for ComplexFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
 
         let imag = match args[1].value()?.into_literal() {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[1], &other)?,
         };
 
         let suffix = if args.len() > 2 {
@@ -4273,7 +4276,7 @@ impl Function for ImPowerFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[1], &other)?,
         };
 
         let (a, b, suffix) = match parse_complex(&inumber) {
@@ -5294,7 +5297,7 @@ impl Function for ConvertFn {
             LiteralValue::Error(e) => {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
 
         // Get from_unit

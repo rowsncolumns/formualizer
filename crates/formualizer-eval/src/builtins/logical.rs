@@ -3,7 +3,7 @@
 use super::utils::ARG_ANY_ONE;
 use crate::args::ArgSchema;
 use crate::function::Function;
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, FunctionContext, ListArgument};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
@@ -217,62 +217,12 @@ impl Function for AndFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        // Excel evaluates every argument: a FALSE decides the value, but an error or a
-        // non-coercible direct operand in ANY position is the result instead. The first such
-        // operand (in argument order) returns as soon as it is seen; a decisive FALSE only wins
-        // once every remaining argument has been checked.
-        let mut saw_logical = false;
-        let mut all_true = true;
-        for h in args {
-            let from_range = h.range_view().is_ok();
-            let it = h.lazy_values_owned()?;
-            for v in it {
-                let (elems, from_range) = logical_operand_elements(v, from_range);
-                for v in elems {
-                    let v = match v {
-                        LiteralValue::Text(_) => match logical_text_arg(&v, from_range) {
-                            None => continue,
-                            Some(Ok(b)) => LiteralValue::Boolean(b),
-                            Some(Err(_)) => return Ok(not_logical("AND")),
-                        },
-                        // Blank cells inside a reference are ignored, like text.
-                        LiteralValue::Empty if from_range => continue,
-                        v => v,
-                    };
-                    match v {
-                        LiteralValue::Error(_) => return Ok(crate::traits::CalcValue::Scalar(v)),
-                        // An omitted direct argument counts as FALSE.
-                        LiteralValue::Empty => {
-                            saw_logical = true;
-                            all_true = false;
-                        }
-                        LiteralValue::Boolean(b) => {
-                            saw_logical = true;
-                            all_true &= b;
-                        }
-                        LiteralValue::Number(n) => {
-                            saw_logical = true;
-                            all_true &= n != 0.0;
-                        }
-                        LiteralValue::Int(i) => {
-                            saw_logical = true;
-                            all_true &= i != 0;
-                        }
-                        // Non-coercible → #VALUE!
-                        _ => return Ok(not_logical("AND")),
-                    }
-                }
-            }
+        // Every argument is looked at: an error in any of them is the answer, not a FALSE before it.
+        let mut all = true;
+        if let Err(e) = each_logical(args, |b| all &= b) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        // Excel: a reference holding only text/blanks leaves nothing to test → #VALUE!.
-        if !saw_logical {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value().with_message("AND found no logical values"),
-            )));
-        }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(
-            all_true,
-        )))
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(all)))
     }
 }
 
@@ -354,60 +304,11 @@ impl Function for OrFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        // Mirror of `AND`: every argument is evaluated; the first error / non-coercible direct
-        // operand returns immediately, a decisive TRUE only wins after the last argument.
-        let mut saw_logical = false;
-        let mut any_true = false;
-        for h in args {
-            let from_range = h.range_view().is_ok();
-            let it = h.lazy_values_owned()?;
-            for v in it {
-                let (elems, from_range) = logical_operand_elements(v, from_range);
-                for v in elems {
-                    let v = match v {
-                        LiteralValue::Text(_) => match logical_text_arg(&v, from_range) {
-                            None => continue,
-                            Some(Ok(b)) => LiteralValue::Boolean(b),
-                            Some(Err(_)) => return Ok(not_logical("OR")),
-                        },
-                        v => v,
-                    };
-                    match v {
-                        LiteralValue::Error(_) => return Ok(crate::traits::CalcValue::Scalar(v)),
-                        LiteralValue::Empty => {
-                            // Blank cells inside a reference are ignored; an omitted direct
-                            // argument counts as FALSE.
-                            if !from_range {
-                                saw_logical = true;
-                            }
-                        }
-                        LiteralValue::Boolean(b) => {
-                            saw_logical = true;
-                            any_true |= b;
-                        }
-                        LiteralValue::Number(n) => {
-                            saw_logical = true;
-                            any_true |= n != 0.0;
-                        }
-                        LiteralValue::Int(i) => {
-                            saw_logical = true;
-                            any_true |= i != 0;
-                        }
-                        // Non-coercible → #VALUE!
-                        _ => return Ok(not_logical("OR")),
-                    }
-                }
-            }
+        let mut any = false;
+        if let Err(e) = each_logical(args, |b| any |= b) {
+            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        // Excel: a reference holding only text/blanks leaves nothing to test → #VALUE!.
-        if !saw_logical {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value().with_message("OR found no logical values"),
-            )));
-        }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(
-            any_true,
-        )))
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(any)))
     }
 }
 
@@ -490,7 +391,7 @@ impl Function for IfFn {
         if matches!(condition, LiteralValue::Array(_)) {
             return None;
         }
-        match if_truthy(&condition, args[0].as_reference().is_ok()) {
+        match if_truthy(&condition) {
             Ok(true) => args.get(1),
             Ok(false) => args.get(2),
             Err(e) => return Some(Err(e)),
@@ -517,7 +418,7 @@ impl Function for IfFn {
         if let LiteralValue::Array(conds) = condition {
             return if_elementwise(conds, args);
         }
-        let b = match if_truthy(&condition, args[0].as_reference().is_ok()) {
+        let b = match if_truthy(&condition) {
             Ok(b) => b,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -534,59 +435,47 @@ impl Function for IfFn {
     }
 }
 
-fn if_truthy(v: &LiteralValue, from_reference: bool) -> Result<bool, ExcelError> {
-    match v {
-        LiteralValue::Boolean(b) => Ok(*b),
-        LiteralValue::Number(n) => Ok(*n != 0.0),
-        LiteralValue::Int(i) => Ok(*i != 0),
-        LiteralValue::Empty => Ok(false),
-        // Excel coerces the text booleans ("TRUE"/"FALSE", any case) in a
-        // direct condition only; text read through a reference (a cell that
-        // says "TRUE") and any other text is #VALUE!.
-        LiteralValue::Text(_) if from_reference => {
-            Err(ExcelError::new_value().with_message("IF condition must be boolean or number"))
+fn if_truthy(v: &LiteralValue) -> Result<bool, ExcelError> {
+    // An error condition is the answer as it is (`IF(NA(),1,2)` is #N/A), as in Excel.
+    crate::coercion::to_logical(v)
+}
+
+/// What `AND`, `OR` and `XOR` find to test in one argument, given to `test` one by one. A number and a
+/// logical are tested wherever they stand; text only when it is the formula's own (typed, or
+/// worked out) and says TRUE or FALSE. Every other text is passed over, as blank cells are, and an
+/// argument left out is FALSE. The first error is the answer.
+pub(crate) fn each_logical(
+    args: &[ArgumentHandle<'_, '_>],
+    mut test: impl FnMut(bool),
+) -> Result<(), ExcelError> {
+    let mut found = false;
+    let mut see = |b: bool| {
+        found = true;
+        test(b);
+    };
+    for arg in args {
+        match arg.list_argument()? {
+            ListArgument::Value(LiteralValue::Text(text)) => {
+                if let Ok(b) = crate::coercion::to_logical(&LiteralValue::Text(text)) {
+                    see(b);
+                }
+            }
+            ListArgument::Value(v) => see(crate::coercion::to_logical(&v)?),
+            ListArgument::Cells(view) | ListArgument::Array(view) => {
+                view.for_each_filled_cell(&mut |v| {
+                    match v {
+                        LiteralValue::Text(_) | LiteralValue::Empty => {}
+                        v => see(crate::coercion::to_logical(v)?),
+                    }
+                    Ok(())
+                })?
+            }
         }
-        LiteralValue::Text(_) => crate::coercion::to_logical(v).map_err(|_| {
-            ExcelError::new_value().with_message("IF condition must be boolean or number")
-        }),
-        // An error condition propagates as itself (`IF(NA(),1,2)` is #N/A), as in Excel.
-        LiteralValue::Error(e) => Err(e.clone()),
-        _ => Err(ExcelError::new_value().with_message("IF condition must be boolean or number")),
     }
-}
-
-/// `#VALUE!` for an AND/OR operand that cannot be read as a logical: a direct text argument that
-/// is not `TRUE`/`FALSE`, or a nested array. Excel reports it regardless of the other arguments.
-fn not_logical<'b>(function: &str) -> crate::traits::CalcValue<'b> {
-    crate::traits::CalcValue::Scalar(LiteralValue::Error(ExcelError::new_value().with_message(
-        format!("{function} expects logical/numeric inputs; text is not coercible"),
-    )))
-}
-
-/// One evaluated AND/OR operand, flattened to the values it contributes. An array — the
-/// result of a comparison or operator over a range (`AND(C1:C5>0)`, `OR(E1:E5="x")`,
-/// `AND(--(A1:A5>5))`, `AND(RANDARRAY(2,2,5,5)=5)`), a lifted function (`AND(ISNUMBER(C1:C5))`)
-/// or an array constant — is tested element by element with reference semantics: Excel ignores
-/// the text and blank elements of an array exactly as it ignores them inside a range, and an
-/// error element propagates. Anything else is a single direct operand.
-fn logical_operand_elements(v: LiteralValue, from_range: bool) -> (Vec<LiteralValue>, bool) {
-    match v {
-        LiteralValue::Array(rows) => (rows.into_iter().flatten().collect(), true),
-        v => (vec![v], from_range),
+    match found {
+        true => Ok(()),
+        false => Err(ExcelError::new_value().with_message("no logical value to test")),
     }
-}
-
-/// Text handed to AND/OR/XOR: Excel ignores text inside references and arrays
-/// but coerces a direct text argument (`AND("TRUE")` is TRUE, `AND("a")` is
-/// #VALUE!). `None` means "skip this value".
-pub(crate) fn logical_text_arg(
-    text_value: &LiteralValue,
-    from_range: bool,
-) -> Option<Result<bool, ExcelError>> {
-    if from_range {
-        return None;
-    }
-    Some(crate::coercion::to_logical(text_value))
 }
 
 /// What a branch of an array `IF` gives: a range is read where it stands.
@@ -673,7 +562,7 @@ fn if_elementwise<'a, 'b, 'c>(
         Some(branch) => branch.at(i, j),
         None => LiteralValue::Boolean(false),
     };
-    let choose = |cond: &LiteralValue, i: usize, j: usize| match if_truthy(cond, true) {
+    let choose = |cond: &LiteralValue, i: usize, j: usize| match if_truthy(cond) {
         Err(e) => LiteralValue::Error(e),
         Ok(true) => pick(&when_true, i, j),
         Ok(false) => pick(&when_false, i, j),
@@ -1074,10 +963,11 @@ mod tests {
         assert_eq!(err_counter.load(Ordering::SeqCst), 1);
     }
 
-    /// rowsncolumns/spreadsheet#642 B-08 — a direct text operand that is not TRUE/FALSE is
-    /// `#VALUE!` whatever the other arguments are: `=AND("Test", FALSE)`, `=OR("Test", TRUE)`.
+    /// Excel for Mac 16.118.1: text that is not TRUE or FALSE is passed over, and an argument that
+    /// is left decides (`=AND("Test", FALSE)` is FALSE, `=AND("Test", TRUE)` is TRUE). With nothing
+    /// left to test the answer is `#VALUE!`.
     #[test]
-    fn invalid_direct_text_is_value_error_even_beside_a_decisive_operand() {
+    fn text_that_is_no_logical_is_passed_over() {
         let wb = TestWorkbook::new()
             .with_function(Arc::new(AndFn))
             .with_function(Arc::new(OrFn));
@@ -1098,41 +988,26 @@ mod tests {
             formualizer_parse::parser::ASTNodeType::Literal(LiteralValue::Boolean(true)),
             None,
         );
-        for (f, hs) in [
-            (
-                &and,
-                vec![
-                    ArgumentHandle::new(&text, &ctx),
-                    ArgumentHandle::new(&a_false, &ctx),
-                ],
-            ),
-            (
-                &and,
-                vec![
-                    ArgumentHandle::new(&a_false, &ctx),
-                    ArgumentHandle::new(&text, &ctx),
-                ],
-            ),
-            (
-                &or,
-                vec![
-                    ArgumentHandle::new(&text, &ctx),
-                    ArgumentHandle::new(&a_true, &ctx),
-                ],
-            ),
-            (
-                &or,
-                vec![
-                    ArgumentHandle::new(&a_true, &ctx),
-                    ArgumentHandle::new(&text, &ctx),
-                ],
-            ),
+        for (f, operands, expected) in [
+            (&and, vec![&text, &a_false], Some(false)),
+            (&and, vec![&a_false, &text], Some(false)),
+            (&and, vec![&text, &a_true], Some(true)),
+            (&or, vec![&text, &a_true], Some(true)),
+            (&or, vec![&a_true, &text], Some(true)),
+            (&or, vec![&text, &a_false], Some(false)),
+            (&and, vec![&text], None),
+            (&or, vec![&text, &text], None),
         ] {
-            match f.eval(&hs, &fctx).unwrap().into_literal() {
-                LiteralValue::Error(e) => {
+            let hs: Vec<_> = operands
+                .iter()
+                .map(|node| ArgumentHandle::new(node, &ctx))
+                .collect();
+            match (f.eval(&hs, &fctx).unwrap().into_literal(), expected) {
+                (LiteralValue::Boolean(answer), Some(expected)) => assert_eq!(answer, expected),
+                (LiteralValue::Error(e), None) => {
                     assert_eq!(e.kind, formualizer_common::ExcelErrorKind::Value)
                 }
-                other => panic!("expected #VALUE!, got {other:?}"),
+                (other, expected) => panic!("expected {expected:?}, got {other:?}"),
             }
         }
     }

@@ -1,8 +1,10 @@
-//! `LOOKUP`, `VLOOKUP` and `HLOOKUP` with TRUE, `MATCH` with 1 and -1, and `XLOOKUP` and `XMATCH`
-//! for the next smaller or the next larger item pass over the blank cells and the errors of the
-//! range they search, and the position they find is a position in the whole range. They pass over
-//! the values of another type than the one looked up as well, and in a range in no order they end
-//! where Excel's halving ends.
+//! `LOOKUP`, `VLOOKUP` and `HLOOKUP` with TRUE and `MATCH` with 1 and -1 pass over the blank cells
+//! and the errors of the range they search, and the position they find is a position in the whole
+//! range. They pass over the values of another type than the one looked up as well, and in a range
+//! in no order they end where Excel's halving ends.
+//!
+//! `XLOOKUP` and `XMATCH` for the next smaller or the next larger item pass over nothing: they have
+//! every cell in one order, numbers, text, logicals, errors and blank cells.
 
 use formualizer_common::{ExcelErrorKind, LiteralValue};
 use formualizer_eval::engine::named_range::{NameScope, NamedDefinition};
@@ -147,7 +149,10 @@ fn a_blank_and_an_error_among_the_values_are_passed_over() {
             ("=MATCH(9,F1:F8)", "#N/A"),
             ("=XLOOKUP(25,F1:F8,G1:G8,,1)", "w5"),
             ("=XMATCH(25,F1:F8,-1)", "3"),
-            ("=XMATCH(25,F1:F8,-1,2)", "3"),
+            // The halving meets the error in F4 and the blank F2, both larger than any number.
+            ("=XMATCH(25,F1:F8,-1,2)", "1"),
+            ("=XMATCH(60,F1:F8,1)", "4"),
+            ("=XMATCH(60,F1:F8,1,-1)", "4"),
             // The last value for which something holds: an error stands where it does not.
             ("=LOOKUP(2,1/(F1:F3<>\"\"),G1:G3)", "w3"),
             ("=LOOKUP(2,1/(C1:C100<>\"\"),D1:D100)", "v6"),
@@ -201,14 +206,17 @@ fn a_descending_range_may_be_longer_than_its_values() {
             ("=MATCH(101,I1:I90,-1)", "#N/A"),
             ("=MATCH(35,J1:J90,-1)", "7"),
             ("=MATCH(55,J1:J10,-1)", "4"),
-            ("=XMATCH(35,J1:J90,1,-2)", "7"),
-            ("=XMATCH(35,J1:J90,-1,-2)", "8"),
+            // A blank cell is larger than any number, so these cells do not descend for it.
+            ("=XMATCH(35,J1:J90,1,-2)", "90"),
+            ("=XMATCH(35,J1:J90,-1,-2)", "#N/A"),
+            ("=XMATCH(35,I1:I10,1,-2)", "7"),
+            ("=XMATCH(35,I1:I10,-1,-2)", "8"),
         ],
     );
 }
 
 #[test]
-fn nothing_but_blanks_or_errors_is_not_found() {
+fn nothing_but_blanks_or_errors_is_found_only_as_a_larger_item() {
     let mut book = book();
     for row in 1..=3 {
         book.set_cell_formula("Sheet1", row, 12, parse("=1/0").unwrap())
@@ -220,11 +228,14 @@ fn nothing_but_blanks_or_errors_is_not_found() {
             ("=LOOKUP(5,M1:M9)", "#N/A"),
             ("=VLOOKUP(5,M1:N90,2)", "#N/A"),
             ("=MATCH(0,M1:M9)", "#N/A"),
-            ("=XMATCH(0,M1:M9,1)", "#N/A"),
+            ("=XMATCH(0,M1:M9,-1)", "#N/A"),
+            ("=XMATCH(0,M1:M9,1)", "1"),
+            ("=XMATCH(0,M1:M9,1,-1)", "9"),
             ("=XLOOKUP(5,M:M,D:D,\"none\",-1)", "none"),
             ("=LOOKUP(5,L1:L3)", "#N/A"),
             ("=MATCH(5,L1:L3)", "#N/A"),
             ("=XMATCH(5,L1:L3,-1)", "#N/A"),
+            ("=XMATCH(5,L1:L3,1)", "1"),
         ],
     );
 }
@@ -318,7 +329,11 @@ fn a_value_of_another_type_is_not_found() {
             ("=LOOKUP(\"a\",C1:C6,D1:D6)", "#N/A"),
             ("=MATCH(\"a\",C1:C6)", "#N/A"),
             ("=MATCH(TRUE,C1:C6)", "#N/A"),
-            ("=XLOOKUP(\"a\",C1:C6,D1:D6,\"none\",-1)", "none"),
+            ("=XLOOKUP(\"a\",C1:C6,D1:D6,\"none\")", "none"),
+            // Any number is smaller than any text.
+            ("=XLOOKUP(\"a\",C1:C6,D1:D6,\"none\",-1)", "v6"),
+            ("=XLOOKUP(\"a\",C1:C6,D1:D6,\"none\",1)", "none"),
+            ("=XLOOKUP(\"a\",C1:C7,D1:D7,\"none\",1)&\"\"", ""),
             // A blank lookup value is 0.
             ("=LOOKUP(Z99,C1:C6,D1:D6)", "#N/A"),
             ("=MATCH(Z99,{-1;1})", "1"),

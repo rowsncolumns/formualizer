@@ -1,25 +1,22 @@
 //! Depreciation functions: SLN, SYD, DB, DDB, VDB, AMORLINC, AMORDEGRC
 
+use super::super::utils::{coerce_num_for, logical_arg, toolpak_num_for};
 use crate::args::ArgSchema;
 use crate::builtins::datetime::serial_to_date_for;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
-use super::bonds::{year_fraction, DayCountBasis};
+use super::bonds::{DayCountBasis, days_between};
 
 fn coerce_num(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
-    let v = arg.value()?.into_literal();
-    match v {
-        LiteralValue::Number(f) => Ok(f),
-        LiteralValue::Int(i) => Ok(i as f64),
-        LiteralValue::Boolean(b) => Ok(if b { 1.0 } else { 0.0 }),
-        LiteralValue::Empty => Ok(0.0),
-        LiteralValue::Error(e) => Err(e),
-        _ => Err(ExcelError::new_value()),
-    }
+    coerce_num_for(arg, &arg.value()?.into_literal())
+}
+
+fn toolpak_num(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
+    toolpak_num_for(arg, &arg.value()?.into_literal())
 }
 
 /// Returns straight-line depreciation for a single period.
@@ -542,7 +539,7 @@ impl Function for VdbFn {
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
                 ArgSchema::number_lenient_scalar(),
-                ArgSchema::number_lenient_scalar(),
+                ArgSchema::any(),
             ]
         });
         &SCHEMA[..]
@@ -563,14 +560,13 @@ impl Function for VdbFn {
             2.0
         };
         let no_switch = if args.len() > 6 {
-            coerce_num(&args[6])? != 0.0
+            logical_arg(&args[6])?
         } else {
             false
         };
 
         if cost < 0.0
             || salvage < 0.0
-            || salvage > cost
             || life <= 0.0
             || start < 0.0
             || end < start
@@ -580,6 +576,17 @@ impl Function for VdbFn {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));
+        }
+        if salvage > cost {
+            // Nothing to write off: the switch to a straight line puts the whole of the difference
+            // in the first period, as a gain.
+            let first_period = (end.min(1.0) - start).max(0.0);
+            let gain = if no_switch {
+                0.0
+            } else {
+                (cost - salvage) * first_period
+            };
+            return Ok(CalcValue::Scalar(LiteralValue::Number(gain)));
         }
 
         let int_start = start.floor();
@@ -661,25 +668,15 @@ struct AmortizationArgs {
 /// non-negative cost / salvage / period, positive rate, `salvage <= cost`, `date_purchased <=
 /// first_period`, and a basis of 0, 1, 3 or 4 (Excel rejects basis 2 for these two functions).
 fn amortization_args(args: &[ArgumentHandle<'_, '_>]) -> Result<AmortizationArgs, ExcelError> {
-    let cost = coerce_num(&args[0])?;
-    let date_purchased = serial_to_date_for(args[1].date_system(), coerce_num(&args[1])?.trunc())?;
-    let first_period = serial_to_date_for(args[2].date_system(), coerce_num(&args[2])?.trunc())?;
-    let salvage = coerce_num(&args[3])?;
-    let period = coerce_num(&args[4])?.trunc() as i32;
-    let rate = coerce_num(&args[5])?;
-    let basis_int = match args
-        .get(6)
-        .map(|a| a.value())
-        .transpose()?
-        .map(|v| v.into_literal())
-    {
-        None | Some(LiteralValue::Empty) => 0,
-        Some(LiteralValue::Text(t)) if t.is_empty() => 0,
-        Some(LiteralValue::Number(n)) => n.trunc() as i32,
-        Some(LiteralValue::Int(i)) => i as i32,
-        Some(LiteralValue::Boolean(b)) => b as i32,
-        Some(LiteralValue::Error(e)) => return Err(e),
-        Some(_) => return Err(ExcelError::new_value()),
+    let cost = toolpak_num(&args[0])?;
+    let date_purchased = serial_to_date_for(args[1].date_system(), toolpak_num(&args[1])?.trunc())?;
+    let first_period = serial_to_date_for(args[2].date_system(), toolpak_num(&args[2])?.trunc())?;
+    let salvage = toolpak_num(&args[3])?;
+    let period = toolpak_num(&args[4])?.trunc() as i32;
+    let rate = toolpak_num(&args[5])?;
+    let basis_int = match args.get(6) {
+        Some(arg) if !arg.is_skipped() => toolpak_num(arg)?.trunc() as i32,
+        _ => 0,
     };
     let basis = DayCountBasis::from_int(basis_int)?;
     if cost < 0.0
@@ -703,60 +700,90 @@ fn amortization_args(args: &[ArgumentHandle<'_, '_>]) -> Result<AmortizationArgs
     })
 }
 
-/// AMORLINC: period 0 is prorated over `date_purchased → first_period` (YEARFRAC on `basis`);
-/// later periods depreciate `cost × rate` until the salvage value is reached, the final period
-/// taking the remainder and everything after it 0.
-fn amorlinc(a: &AmortizationArgs) -> f64 {
-    let full_period = a.cost * a.rate;
-    let first_period = year_fraction(&a.date_purchased, &a.first_period, a.basis) * a.rate * a.cost;
-    let depreciable = a.cost - a.salvage;
-    let full_periods = ((depreciable - first_period) / full_period).floor() as i32;
-    if a.period == 0 {
-        first_period
-    } else if a.period <= full_periods {
-        full_period
-    } else if a.period == full_periods + 1 {
-        depreciable - full_period * full_periods as f64 - first_period
-    } else {
-        0.0
-    }
+/// What period 0 takes at `rate` a year: the days from purchase to the end of the first period, over
+/// the days of the year of purchase. Nothing between the two is a whole year. On the actual bases a
+/// purchase or an end on February 29 is counted from the 28th. The second value says that period 0
+/// is a whole year.
+fn first_amortization(a: &AmortizationArgs, rate: f64) -> (f64, bool) {
+    let actual = matches!(
+        a.basis,
+        DayCountBasis::ActualActual | DayCountBasis::Actual365
+    );
+    let counted = |date: NaiveDate| match date.with_day(28) {
+        Some(twenty_eighth) if actual && (date.month(), date.day()) == (2, 29) => twenty_eighth,
+        _ => date,
+    };
+    let days = days_between(
+        &counted(a.date_purchased),
+        &counted(a.first_period),
+        a.basis,
+    );
+    let year = match a.basis {
+        DayCountBasis::ActualActual if a.date_purchased.leap_year() => 366.0,
+        DayCountBasis::ActualActual | DayCountBasis::Actual365 => 365.0,
+        _ => 360.0,
+    };
+    let share = if days == 0 { 1.0 } else { days as f64 / year };
+    let taken = (share * rate * a.cost).min(a.cost - a.salvage);
+    (taken, days == 0)
 }
 
-/// AMORDEGRC: declining balance at `rate × coefficient` (1.5 for a 3–4 year life, 2 for 5–6
-/// years, 2.5 beyond), each period's charge rounded to whole currency units; once the book value
-/// would drop below salvage the last period takes half the remaining book value, then 0.
+/// AMORLINC: a share of a year for period 0, then `cost × rate` a period until the salvage value is
+/// reached, the last period taking what is left and every one after it 0.
+fn amorlinc(a: &AmortizationArgs) -> f64 {
+    let (first, _) = first_amortization(a, a.rate);
+    if a.period == 0 {
+        return first;
+    }
+    let whole = a.cost * a.rate;
+    let left = a.cost - a.salvage - first - (a.period - 1) as f64 * whole;
+    left.min(whole).max(0.0)
+}
+
+/// `amount` to the whole currency unit, a half read as Excel's `ROUND` reads it: in 15 digits.
+fn whole_units(amount: f64) -> f64 {
+    crate::coercion::to_excel_precision(amount).round()
+}
+
+/// AMORDEGRC: declining balance at `rate × coefficient` (1.5 for a life of 3 or 4 years, 2 for 5 or
+/// 6, 2.5 beyond, `#NUM!` for less than 3), each period's charge rounded to whole currency units.
+/// The last period but one takes half of what is left and the last one the rest, down to salvage.
+/// As in Excel 16.118 for Mac, on 670 answers.
 fn amordegrc(a: &AmortizationArgs) -> f64 {
-    let life = 1.0 / a.rate;
+    let life = (1.0 / a.rate).ceil();
     let coefficient = if life < 3.0 {
-        1.0
-    } else if life < 5.0 {
+        return f64::NAN;
+    } else if life <= 4.0 {
         1.5
     } else if life <= 6.0 {
         2.0
     } else {
         2.5
     };
-    let depreciation_rate = a.rate * coefficient;
-    let mut book_value = a.cost;
-    let mut depreciation = (year_fraction(&a.date_purchased, &a.first_period, a.basis)
-        * depreciation_rate
-        * book_value)
-        .round();
-    book_value -= depreciation;
-    let mut remaining = book_value - a.salvage;
-    for n in 0..a.period {
-        depreciation = (depreciation_rate * book_value).round();
-        remaining -= depreciation;
-        if remaining < 0.0 {
-            return if a.period - n <= 1 {
-                (book_value * 0.5).round()
-            } else {
-                0.0
-            };
-        }
-        book_value -= depreciation;
+    if a.cost == a.salvage || a.period as f64 > life {
+        return 0.0;
     }
-    depreciation
+    let mut rate = a.rate * coefficient;
+    let (first, whole_year) = first_amortization(a, rate);
+    let mut taken = whole_units(first);
+    let mut book_value = a.cost - taken;
+    // A whole first year leaves no part of one for the end.
+    let periods = if whole_year { life } else { life + 1.0 };
+    for period in 1..=a.period {
+        let last_but_one = periods - (f64::from(period) + 1.0) == 2.0;
+        taken = if book_value < a.salvage {
+            0.0
+        } else if last_but_one {
+            book_value * 0.5
+        } else {
+            book_value * rate
+        };
+        if last_but_one {
+            rate = 1.0;
+        }
+        book_value -= taken;
+    }
+    whole_units(taken)
 }
 
 static AMOR_SCHEMA: std::sync::LazyLock<Vec<ArgSchema>> =
@@ -792,7 +819,10 @@ macro_rules! amortization_fn {
                     )));
                 }
                 Ok(CalcValue::Scalar(match amortization_args(args) {
-                    Ok(a) => LiteralValue::Number($compute(&a)),
+                    Ok(a) => match $compute(&a) {
+                        amount if amount.is_nan() => LiteralValue::Error(ExcelError::new_num()),
+                        amount => LiteralValue::Number(amount),
+                    },
                     Err(e) => LiteralValue::Error(e),
                 }))
             }

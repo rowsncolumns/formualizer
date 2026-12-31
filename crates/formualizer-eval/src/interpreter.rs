@@ -409,13 +409,48 @@ impl<'a> Interpreter<'a> {
         };
         let handles: Vec<ArgumentHandle> =
             args.iter().map(|n| ArgumentHandle::new(n, self)).collect();
-        let fctx = DefaultFunctionContext::new_with_sheet(
-            self.context,
-            self.current_cell,
-            self.current_sheet,
-        );
-        fun.eval_range_end(&handles, &fctx)
+        self.range_end_of_call(fun.as_ref(), &handles)
+    }
+
+    fn context_of_call(&self) -> DefaultFunctionContext<'a> {
+        DefaultFunctionContext::new_with_sheet(self.context, self.current_cell, self.current_sheet)
+    }
+
+    /// One end of a range as the call of `fun` with `args` names it.
+    pub(crate) fn range_end_of_call(
+        &self,
+        fun: &dyn crate::function::Function,
+        args: &[ArgumentHandle<'_, 'a>],
+    ) -> Result<ReferenceType, ExcelError> {
+        fun.eval_range_end(args, &self.context_of_call())
             .unwrap_or_else(|| Err(no_reference_error()))
+    }
+
+    /// The reference the call of `fun` with `args` answers with.
+    pub(crate) fn reference_of_call(
+        &self,
+        fun: &dyn crate::function::Function,
+        args: &[ArgumentHandle<'_, 'a>],
+    ) -> Result<ReferenceType, ExcelError> {
+        fun.eval_reference(args, &self.context_of_call())
+            .unwrap_or_else(|| {
+                Err(ExcelError::new(ExcelErrorKind::Ref)
+                    .with_message("Function does not return a reference"))
+            })
+    }
+
+    /// The value of the call of `fun` with `args`.
+    pub(crate) fn value_of_call(
+        &self,
+        fun: &dyn crate::function::Function,
+        args: &[ArgumentHandle<'_, 'a>],
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        self.function_error_as_value(fun.dispatch(args, &self.context_of_call()))
+    }
+
+    /// Whether this is a place inside a formula whose whole columns have been looked at.
+    pub(crate) fn has_one_end(&self) -> bool {
+        self.one_end
     }
 
     /// Arena twin of [`Self::range_end_of_ast`].
@@ -442,13 +477,7 @@ impl<'a> Interpreter<'a> {
             .copied()
             .map(|arg_id| ArgumentHandle::new_arena(arg_id, self, data_store, sheet_registry))
             .collect();
-        let fctx = DefaultFunctionContext::new_with_sheet(
-            self.context,
-            self.current_cell,
-            self.current_sheet,
-        );
-        fun.eval_range_end(&handles, &fctx)
-            .unwrap_or_else(|| Err(no_reference_error()))
+        self.range_end_of_call(fun.as_ref(), &handles)
     }
 
     /// Evaluate an AST node in a reference context and return a ReferenceType.
@@ -1648,19 +1677,22 @@ impl<'a> Interpreter<'a> {
     /// date before 1904-01-01 has no serial there (`#VALUE!`, as Excel returns).
     pub(crate) fn lenient_number(&self, v: &LiteralValue) -> Result<f64, ExcelError> {
         let locale = self.context.locale();
-        let n = crate::coercion::to_number_lenient_with_clock(v, &locale, self.context.clock())?;
-        match (v, self.context.date_system()) {
-            (LiteralValue::Text(s), crate::engine::DateSystem::Excel1904)
-                if n >= 1.0 && locale.parse_number_invariant(s).is_none() =>
-            {
-                let serial = n - crate::builtins::datetime::EXCEL_1904_OFFSET_DAYS;
-                if serial < 0.0 {
-                    return Err(ExcelError::new_value());
-                }
-                Ok(serial)
-            }
-            _ => Ok(n),
-        }
+        let LiteralValue::Text(text) = v else {
+            return crate::coercion::to_number_lenient_with_clock(v, &locale, self.context.clock());
+        };
+        locale
+            .parse_number_invariant(text)
+            .or_else(|| {
+                crate::coercion::parse_date_time_text_in_system(
+                    text,
+                    self.context.clock(),
+                    self.context.date_system(),
+                )
+            })
+            .ok_or_else(|| {
+                ExcelError::new(ExcelErrorKind::Value)
+                    .with_message(format!("Cannot convert '{text}' to number"))
+            })
     }
 
     fn apply_number_unary<F>(&self, v: LiteralValue, f: F) -> Result<LiteralValue, ExcelError>

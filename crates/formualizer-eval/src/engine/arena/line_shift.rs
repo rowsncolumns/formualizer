@@ -7,8 +7,8 @@
 
 use super::ast::{AstNodeData, AstNodeId, CompactRefType, SheetKey};
 use super::data_store::DataStore;
-use crate::SheetId;
 use crate::engine::graph::editor::reference_adjuster::ShiftOperation;
+use crate::{CellRef, SheetId};
 
 /// An edit of lines: `count` rows or columns put in before the 0-based line `at`, or taken out
 /// from it on.
@@ -56,6 +56,15 @@ impl From<&ShiftOperation> for LineShift {
 }
 
 impl LineShift {
+    /// The 0-based line `cell` is on, of the kind this moves.
+    pub(crate) fn line_of(&self, cell: &CellRef) -> u32 {
+        if self.rows {
+            cell.coord.row()
+        } else {
+            cell.coord.col()
+        }
+    }
+
     /// The first 0-based line that moves.
     pub(crate) fn first_moved(&self) -> u32 {
         if self.insert {

@@ -17,7 +17,7 @@
 //! Holt level starts one step before the series so a perfectly linear history forecasts its exact
 //! continuation (#642 B-01).
 
-use super::{coerce_num, scalar_like_value};
+use super::{coerce_num_for, scalar_like_value};
 use crate::args::{ArgSchema, ShapeKind};
 use crate::filled_cells::FilledCells;
 use crate::function::Function;
@@ -127,7 +127,7 @@ fn series_number(v: &LiteralValue) -> Result<Option<f64>, ExcelError> {
 fn required_number(arg: &ArgumentHandle<'_, '_>) -> Result<f64, ExcelError> {
     match scalar_like_value(arg)? {
         LiteralValue::Error(e) => Err(e),
-        v => coerce_num(&v).map_err(|_| ExcelError::new_value()),
+        v => coerce_num_for(arg, &v).map_err(|_| ExcelError::new_value()),
     }
 }
 
@@ -143,7 +143,7 @@ fn optional_number(
         Some(a) => match scalar_like_value(a)? {
             LiteralValue::Error(e) => Err(e),
             LiteralValue::Empty => Ok(default),
-            v => coerce_num(&v).map_err(|_| ExcelError::new_value()),
+            v => coerce_num_for(a, &v).map_err(|_| ExcelError::new_value()),
         },
     }
 }

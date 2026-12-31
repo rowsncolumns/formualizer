@@ -122,3 +122,54 @@ fn non_short_circuit_dispatch_evaluates_each_argument_subtree_once() {
         );
     }
 }
+
+/// The same where an argument is asked again in what form it comes: a function that adds or tests
+/// its arguments first takes the value, and of a text, a logical or nothing asks whether a cell
+/// holds it; `LET` binds a name to the cell it stands for. Each level doubled the work under it: a
+/// `LET` 22 deep took two seconds.
+#[test]
+fn a_nest_works_out_each_argument_once() {
+    use crate::builtins::{lambda::LetFn, logical, logical_ext, lookup, math::SumFn};
+    use crate::engine::{Engine, EvalConfig};
+    use formualizer_parse::parser::parse;
+
+    for (innermost, level) in [
+        (r#"IF(COUNTING()=7,"a","b")"#, r#"LET(x,_,x&"c")"#),
+        ("COUNTING()=7", "IF(AND(_),TRUE,FALSE)"),
+        ("COUNTING()=7", "LET(x,1,IF(AND(_),TRUE,FALSE))"),
+        ("COUNTING()=7", "LET(x,_,OR(x))"),
+        ("COUNTING()", "SUM(IF(_>0,A1,A2))"),
+        ("COUNTING()=7", "AND(CHOOSE(1,_))"),
+        ("COUNTING()=7", "OR(SWITCH(1,1,_))"),
+        ("COUNTING()=7", "OR(IFS(TRUE,_))"),
+    ] {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let wb = TestWorkbook::new()
+            .with_function(Arc::new(LetFn))
+            .with_function(Arc::new(logical::IfFn))
+            .with_function(Arc::new(logical::AndFn))
+            .with_function(Arc::new(logical::OrFn))
+            .with_function(Arc::new(logical_ext::IfsFn))
+            .with_function(Arc::new(logical_ext::SwitchFn))
+            .with_function(Arc::new(lookup::ChooseFn))
+            .with_function(Arc::new(SumFn))
+            .with_function(Arc::new(CountFn(counter.clone())));
+        let mut engine = Engine::new(wb, EvalConfig::default());
+        for row in [1, 2] {
+            engine
+                .set_cell_value("Sheet1", row, 1, LiteralValue::Text("7".to_string()))
+                .unwrap();
+        }
+        let formula = (0..12).fold(innermost.to_string(), |inner, _| level.replace('_', &inner));
+        engine
+            .set_cell_formula("Sheet1", 1, 2, parse(format!("={formula}")).unwrap())
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        let answer = engine.get_cell_value("Sheet1", 1, 2);
+        assert!(
+            !matches!(answer, None | Some(LiteralValue::Error(_))),
+            "{level}: {answer:?}"
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1, "{level}, 12 deep");
+    }
+}

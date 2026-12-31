@@ -7,12 +7,69 @@
 //! - sheet_text: optional sheet name to include
 
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::builtins::utils::{logical_arg, whole_number_for};
+use crate::coercion::to_text_invariant;
 use crate::function::Function;
+use crate::number_text::script_digit;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{
-    ArgKind, ExcelError, ExcelErrorKind, LiteralValue, col_letters_from_1based,
+    ArgKind, ExcelError, ExcelErrorKind, LiteralValue, col_index_from_letters_1based,
+    col_letters_from_1based,
 };
 use formualizer_macros::func_caps;
+
+/// Whether `ADDRESS` writes a sheet name without quotes: a letter, `_`, `\` or a `[` first, letters,
+/// digits, `.`, `_`, `?` and `\` after it, and nothing a formula would read as a cell (`Q1`, `R1C1`,
+/// `RC`) or as `TRUE` or `FALSE`. No name at all is no quotes either.
+fn stands_bare(name: &str) -> bool {
+    let word = |c: char| match c {
+        '_' | '\\' | '´' | '¨' | '·' | '\u{300}'..='\u{36f}' => true,
+        c if c.is_ascii() => c.is_ascii_alphabetic(),
+        c => (c.is_alphabetic() || c.is_numeric()) && script_digit(c).is_none(),
+    };
+    let mut rest = name.chars();
+    let in_a_workbook = match rest.next() {
+        None => return true,
+        Some('[') => true,
+        Some(first) if word(first) => false,
+        Some(_) => return false,
+    };
+    rest.all(|c| {
+        word(c)
+            || c.is_ascii_digit()
+            || matches!(c, '.' | '?')
+            || (in_a_workbook && matches!(c, '[' | ']'))
+    }) && !reads_as_a_cell(name)
+        && !name.eq_ignore_ascii_case("TRUE")
+        && !name.eq_ignore_ascii_case("FALSE")
+}
+
+/// Whether `name` is the address of a cell, a row or a column in either notation.
+fn reads_as_a_cell(name: &str) -> bool {
+    const ROWS: u32 = 1_048_576;
+    const COLUMNS: u32 = 16_384;
+    let within = |digits: &str, most: u32| {
+        digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.parse::<u32>().is_ok_and(|n| (1..=most).contains(&n))
+    };
+    let upper = name.to_ascii_uppercase();
+    let letters = upper.bytes().take_while(u8::is_ascii_uppercase).count();
+    let a1 = (1..=3).contains(&letters)
+        && col_index_from_letters_1based(&upper[..letters]).is_ok_and(|column| column <= COLUMNS)
+        && within(&upper[letters..], ROWS)
+        // A function's name before it is a cell's.
+        && upper != "LOG10";
+    let line = |digits: &str, most: u32| digits.is_empty() || within(digits, most);
+    let r1c1 = match (upper.strip_prefix('R'), upper.strip_prefix('C')) {
+        (Some(row), _) => match row.split_once('C') {
+            Some((row, column)) => line(row, ROWS) && line(column, COLUMNS),
+            None => line(row, ROWS),
+        },
+        (None, Some(column)) => line(column, COLUMNS),
+        (None, None) => false,
+    };
+    a1 || r1c1
+}
 
 /// Convert a column number to Excel letter notation (1 = A, 27 = AA, etc.)
 fn column_to_letters(col: u32) -> String {
@@ -89,7 +146,7 @@ impl Function for AddressFn {
                     required: true,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberStrict,
+                    coercion: CoercionPolicy::NumberLenientText,
                     max: None,
                     repeating: None,
                     default: None,
@@ -100,7 +157,7 @@ impl Function for AddressFn {
                     required: true,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberStrict,
+                    coercion: CoercionPolicy::NumberLenientText,
                     max: None,
                     repeating: None,
                     default: None,
@@ -111,7 +168,7 @@ impl Function for AddressFn {
                     required: false,
                     by_ref: false,
                     shape: ShapeKind::Scalar,
-                    coercion: CoercionPolicy::NumberStrict,
+                    coercion: CoercionPolicy::NumberLenientText,
                     max: None,
                     repeating: None,
                     default: Some(LiteralValue::Int(1)),
@@ -159,15 +216,7 @@ impl Function for AddressFn {
         if let LiteralValue::Error(e) = row_val {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        let row = match row_val {
-            LiteralValue::Number(n) => n as i64,
-            LiteralValue::Int(i) => i,
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-        };
+        let row = whole_number_for(&args[0], &row_val)?;
 
         if !(1..=1_048_576).contains(&row) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -180,15 +229,7 @@ impl Function for AddressFn {
         if let LiteralValue::Error(e) = col_val {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        let col = match col_val {
-            LiteralValue::Number(n) => n as i64,
-            LiteralValue::Int(i) => i,
-            _ => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Value),
-                )));
-            }
-        };
+        let col = whole_number_for(&args[1], &col_val)?;
 
         if !(1..=16384).contains(&col) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -202,11 +243,7 @@ impl Function for AddressFn {
             if let LiteralValue::Error(e) = abs_val {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
-            match abs_val {
-                LiteralValue::Number(n) => n as i64,
-                LiteralValue::Int(i) => i,
-                _ => 1,
-            }
+            whole_number_for(&args[2], &abs_val)?
         } else {
             1
         };
@@ -219,30 +256,20 @@ impl Function for AddressFn {
 
         // Get a1 (default TRUE = A1 notation)
         let a1_style = if args.len() > 3 {
-            let a1_val = args[3].value()?.into_literal();
-            if let LiteralValue::Error(e) = a1_val {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            match a1_val {
-                LiteralValue::Boolean(b) => b,
-                _ => true,
-            }
+            logical_arg(&args[3])?
         } else {
             true
         };
 
         // Get sheet name (optional)
-        let sheet_name = if args.len() > 4 {
-            let sheet_val = args[4].value()?.into_literal();
-            if let LiteralValue::Error(e) = sheet_val {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            match sheet_val {
-                LiteralValue::Text(s) => Some(s),
-                _ => None,
-            }
-        } else {
-            None
+        let sheet_name = match args.get(4).filter(|arg| !arg.is_skipped()) {
+            Some(arg) => match arg.value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                value => Some(to_text_invariant(&value)),
+            },
+            None => None,
         };
 
         // Build the address
@@ -293,11 +320,10 @@ impl Function for AddressFn {
 
         // Add sheet name if provided
         let final_address = if let Some(sheet) = sheet_name {
-            // Quote sheet name if it contains spaces or special characters
-            if sheet.contains(' ') || sheet.contains('!') || sheet.contains('\'') {
-                format!("'{}'!{address}", sheet.replace('\'', "''"))
-            } else {
+            if stands_bare(&sheet) {
                 format!("{sheet}!{address}")
+            } else {
+                format!("'{}'!{address}", sheet.replace('\'', "''"))
             }
         } else {
             address

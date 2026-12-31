@@ -6,7 +6,7 @@ use crate::engine::VisibilityMaskMode;
 use crate::function::Function;
 use crate::function_contract::FunctionDependencyContract;
 use crate::reference::{CellRef, Coord};
-use crate::traits::{ArgumentHandle, FunctionContext};
+use crate::traits::{ArgumentHandle, FunctionContext, ListArgument};
 use arrow_array::Array;
 use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
@@ -107,35 +107,33 @@ impl Function for SumFn {
 /// or the coerced scalar. The first error value met is returned as `Err` so the caller can
 /// surface it as the result, like Excel.
 fn sum_argument(arg: &ArgumentHandle<'_, '_>) -> Result<f64, ExcelError> {
-    if let Ok(view) = arg.range_view() {
-        // Propagate errors from range first
-        for res in view.errors_slices() {
-            let (_, _, err_cols) = res?;
-            for col in err_cols {
-                if col.null_count() < col.len() {
-                    for i in 0..col.len() {
-                        if !col.is_null(i) {
-                            return Err(ExcelError::new(crate::arrow_store::unmap_error_code(
-                                col.value(i),
-                            )));
-                        }
+    let view = match arg.list_argument()? {
+        ListArgument::Value(v) => return coerce_num_for(arg, &v),
+        ListArgument::Cells(view) | ListArgument::Array(view) => view,
+    };
+    // Propagate errors from range first
+    for res in view.errors_slices() {
+        let (_, _, err_cols) = res?;
+        for col in err_cols {
+            if col.null_count() < col.len() {
+                for i in 0..col.len() {
+                    if !col.is_null(i) {
+                        return Err(ExcelError::new(crate::arrow_store::unmap_error_code(
+                            col.value(i),
+                        )));
                     }
                 }
             }
         }
-        let mut total = 0.0;
-        for res in view.numbers_slices() {
-            let (_, _, num_cols) = res?;
-            for col in num_cols {
-                total += arrow::compute::kernels::aggregate::sum(col.as_ref()).unwrap_or(0.0);
-            }
+    }
+    let mut total = 0.0;
+    for res in view.numbers_slices() {
+        let (_, _, num_cols) = res?;
+        for col in num_cols {
+            total += arrow::compute::kernels::aggregate::sum(col.as_ref()).unwrap_or(0.0);
         }
-        return Ok(total);
     }
-    match arg.value()?.into_literal() {
-        LiteralValue::Error(e) => Err(e),
-        v => coerce_num_for(arg, &v),
-    }
+    Ok(total)
 }
 
 /* ─────────────────────────── PERCENTOF() ──────────────────────────── */
@@ -319,21 +317,24 @@ impl Function for CountFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         let mut count: i64 = 0;
         for arg in args {
-            if let Ok(view) = arg.range_view() {
-                for res in view.numbers_slices() {
-                    let (_, _, num_cols) = res?;
-                    for col in num_cols {
-                        count += (col.len() - col.null_count()) as i64;
+            match arg.list_argument() {
+                Ok(ListArgument::Cells(view) | ListArgument::Array(view)) => {
+                    for res in view.numbers_slices() {
+                        let (_, _, num_cols) = res?;
+                        for col in num_cols {
+                            count += (col.len() - col.null_count()) as i64;
+                        }
                     }
                 }
-            } else {
-                // COUNT never propagates: an error argument is simply not a number.
-                let v = arg.value()?.into_literal();
-                if !matches!(v, LiteralValue::Empty | LiteralValue::Error(_))
-                    && coerce_num_for(arg, &v).is_ok()
-                {
-                    count += 1;
+                Ok(ListArgument::Value(v)) => {
+                    // An argument left out counts, as the 0 it stands for.
+                    let counts = arg.is_skipped() || !matches!(v, LiteralValue::Empty);
+                    if counts && coerce_num_for(arg, &v).is_ok() {
+                        count += 1;
+                    }
                 }
+                // COUNT never propagates: an error argument is simply not a number.
+                Err(_) => {}
             }
         }
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
@@ -431,41 +432,41 @@ impl Function for AverageFn {
         let mut sum = 0.0f64;
         let mut cnt: i64 = 0;
         for arg in args {
-            if let Ok(view) = arg.range_view() {
-                // Propagate errors from range first
-                for res in view.errors_slices() {
-                    let (_, _, err_cols) = res?;
-                    for col in err_cols {
-                        if col.null_count() < col.len() {
-                            for i in 0..col.len() {
-                                if !col.is_null(i) {
-                                    return Ok(crate::traits::CalcValue::Scalar(
-                                        LiteralValue::Error(ExcelError::new(
-                                            crate::arrow_store::unmap_error_code(col.value(i)),
-                                        )),
-                                    ));
+            let argument = match arg.list_argument() {
+                Ok(argument) => argument,
+                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+            };
+            match argument {
+                ListArgument::Cells(view) | ListArgument::Array(view) => {
+                    // Propagate errors from range first
+                    for res in view.errors_slices() {
+                        let (_, _, err_cols) = res?;
+                        for col in err_cols {
+                            if col.null_count() < col.len() {
+                                for i in 0..col.len() {
+                                    if !col.is_null(i) {
+                                        return Ok(crate::traits::CalcValue::Scalar(
+                                            LiteralValue::Error(ExcelError::new(
+                                                crate::arrow_store::unmap_error_code(col.value(i)),
+                                            )),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                for res in view.numbers_slices() {
-                    let (_, _, num_cols) = res?;
-                    for col in num_cols {
-                        sum += arrow::compute::kernels::aggregate::sum(col.as_ref()).unwrap_or(0.0);
-                        cnt += (col.len() - col.null_count()) as i64;
+                    for res in view.numbers_slices() {
+                        let (_, _, num_cols) = res?;
+                        for col in num_cols {
+                            sum += arrow::compute::kernels::aggregate::sum(col.as_ref())
+                                .unwrap_or(0.0);
+                            cnt += (col.len() - col.null_count()) as i64;
+                        }
                     }
                 }
-            } else {
-                let v = arg.value()?.into_literal();
-                if let LiteralValue::Error(e) = v {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                if let Ok(n) =
-                    crate::coercion::to_number_lenient_with_clock(&v, &ctx.locale(), ctx.clock())
-                {
-                    sum += n;
+                ListArgument::Value(v) => {
+                    sum += coerce_num_for(arg, &v)?;
                     cnt += 1;
                 }
             }
@@ -1158,27 +1159,17 @@ fn aggregate_op_from_function_num(function_num: i32) -> Option<AggregateOp> {
     AggregateOp::from_function_num(function_num)
 }
 
-fn parse_strict_int_arg(arg: &ArgumentHandle<'_, '_>) -> Result<i32, ExcelError> {
+fn whole_function_number(arg: &ArgumentHandle<'_, '_>) -> Result<i32, ExcelError> {
     let raw = arg.value()?.into_literal();
     if let LiteralValue::Error(e) = raw {
         return Err(e);
     }
 
-    let n = coerce_num_for(arg, &raw)?;
-    if !n.is_finite() {
+    let n = coerce_num_for(arg, &raw)?.trunc();
+    if !(i32::MIN as f64..=i32::MAX as f64).contains(&n) {
         return Err(ExcelError::new_value());
     }
-
-    let rounded = n.round();
-    if (n - rounded).abs() > 1e-9 {
-        return Err(ExcelError::new_value());
-    }
-
-    if rounded < i32::MIN as f64 || rounded > i32::MAX as f64 {
-        return Err(ExcelError::new_value());
-    }
-
-    Ok(rounded as i32)
+    Ok(n as i32)
 }
 
 fn row_is_visible(mask: Option<&arrow_array::BooleanArray>, relative_row: usize) -> bool {
@@ -1486,14 +1477,15 @@ impl AggregateCollector {
                 let Some(k) = k else {
                     return LiteralValue::Error(ExcelError::new_value());
                 };
-                let k = k as i64;
-                if nums.is_empty() || k < 1 || k as usize > nums.len() {
-                    return LiteralValue::Error(ExcelError::new_num());
-                }
-                let idx = if op == AggregateOp::Large {
-                    nums.len() - k as usize
+                let largest = op == AggregateOp::Large;
+                let place = match super::super::stats::nth_place(k, nums.len(), largest) {
+                    Ok(place) => place,
+                    Err(e) => return LiteralValue::Error(e),
+                };
+                let idx = if largest {
+                    nums.len() - place
                 } else {
-                    k as usize - 1
+                    place - 1
                 };
                 LiteralValue::Number(nth_smallest(nums, idx))
             }
@@ -1636,7 +1628,7 @@ impl Function for SubtotalFn {
             )));
         }
 
-        let function_num = match parse_strict_int_arg(&args[0]) {
+        let function_num = match whole_function_number(&args[0]) {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -1719,7 +1711,7 @@ impl Function for AggregateFn {
             )));
         }
 
-        let function_num = match parse_strict_int_arg(&args[0]) {
+        let function_num = match whole_function_number(&args[0]) {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -1730,7 +1722,7 @@ impl Function for AggregateFn {
             )));
         };
 
-        let options = match parse_strict_int_arg(&args[1]) {
+        let options = match whole_function_number(&args[1]) {
             Ok(v) => v,
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
@@ -1898,12 +1890,17 @@ mod tests_subtotal_aggregate {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(SubtotalFn));
         let ctx = interp(&wb);
 
-        let args = vec![
-            lit(LiteralValue::Number(9.5)),
-            lit(LiteralValue::Array(vec![vec![LiteralValue::Int(1)]])),
-        ];
-        let out = dispatch(&ctx, "SUBTOTAL", &args);
-        assert_error_kind(out, ExcelErrorKind::Value);
+        let sums = |code: f64| {
+            let args = vec![
+                lit(LiteralValue::Number(code)),
+                lit(LiteralValue::Array(vec![vec![LiteralValue::Int(1)]])),
+            ];
+            dispatch(&ctx, "SUBTOTAL", &args)
+        };
+        assert_error_kind(sums(0.5), ExcelErrorKind::Value);
+        assert_error_kind(sums(12.0), ExcelErrorKind::Value);
+        // The number is cut, as in Excel: 9.5 is 9, the sum.
+        assert_num_close(sums(9.5), 1.0);
     }
 
     #[test]

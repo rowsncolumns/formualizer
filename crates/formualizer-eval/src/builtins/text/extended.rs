@@ -1,6 +1,6 @@
 //! Extended text functions: CLEAN, UNICHAR, UNICODE, TEXTBEFORE, TEXTAFTER, TEXTSPLIT, DOLLAR, FIXED
 
-use super::super::utils::{ARG_ANY_ONE, coerce_num};
+use super::super::utils::{ARG_ANY_ONE, coerce_num_for};
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -170,7 +170,7 @@ impl Function for UnicharFn {
         let v = scalar_like_value(&args[0])?;
         let n = match v {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[0], &other)?,
         };
 
         let code = n.trunc() as u32;
@@ -386,7 +386,7 @@ impl Function for TextBeforeFn {
         let instance = if args.len() >= 3 {
             match scalar_like_value(&args[2])? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?.trunc() as i32,
+                other => coerce_num_for(&args[2], &other)?.trunc() as i32,
             }
         } else {
             1
@@ -517,7 +517,7 @@ impl Function for TextAfterFn {
         let instance = if args.len() >= 3 {
             match scalar_like_value(&args[2])? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?.trunc() as i32,
+                other => coerce_num_for(&args[2], &other)?.trunc() as i32,
             }
         } else {
             1
@@ -662,13 +662,13 @@ impl Function for DollarFn {
         let v = scalar_like_value(&args[0])?;
         let num = match v {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[0], &other)?,
         };
 
         let decimals = if args.len() >= 2 {
             match scalar_like_value(&args[1])? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?.trunc() as i32,
+                other => coerce_num_for(&args[1], &other)?.trunc() as i32,
             }
         } else {
             2
@@ -828,13 +828,13 @@ impl Function for FixedFn {
         let v = scalar_like_value(&args[0])?;
         let num = match v {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[0], &other)?,
         };
 
         let decimals = if args.len() >= 2 {
             match scalar_like_value(&args[1])? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?.trunc() as i32,
+                other => coerce_num_for(&args[1], &other)?.trunc() as i32,
             }
         } else {
             2
@@ -849,8 +849,7 @@ impl Function for FixedFn {
         let no_commas = if args.len() >= 3 {
             match scalar_like_value(&args[2])? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Boolean(b) => b,
-                other => coerce_num(&other)? != 0.0,
+                other => crate::coercion::to_logical(&other)?,
             }
         } else {
             false

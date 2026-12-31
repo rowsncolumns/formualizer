@@ -1,4 +1,6 @@
-use super::super::utils::{ARG_NUM_LENIENT_ONE, ARG_NUM_LENIENT_TWO, coerce_num};
+use super::super::utils::{
+    ARG_NUM_LENIENT_ONE, ARG_NUM_LENIENT_TWO, coerce_num_for, toolpak_num_for,
+};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -77,7 +79,7 @@ impl Function for FactFn {
         let v = args[0].value()?.into_literal();
         let n = match v {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[0], &other)?,
         };
 
         // Excel truncates to integer
@@ -187,7 +189,7 @@ impl Function for GcdFn {
             let v = arg.value()?.into_literal();
             let n = match v {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?,
+                other => toolpak_num_for(arg, &other)?,
             };
 
             // Excel truncates and requires non-negative
@@ -300,7 +302,7 @@ impl Function for LcmFn {
             let v = arg.value()?.into_literal();
             let n = match v {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?,
+                other => toolpak_num_for(arg, &other)?,
             };
 
             let n = n.trunc();
@@ -404,11 +406,11 @@ impl Function for CombinFn {
 
         let n = match n_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[1], &other)?,
         };
         let k = match k_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[1], &other)?,
         };
 
         let n = n.trunc() as i64;
@@ -515,11 +517,11 @@ impl Function for PermutFn {
 
         let n = match n_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[1], &other)?,
         };
         let k = match k_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[1], &other)?,
         };
 
         let n = n.trunc() as i64;
@@ -591,7 +593,7 @@ impl Function for PermutationaFn {
         for (slot, arg) in nums.iter_mut().zip(args.iter().take(2)) {
             *slot = match arg.value()?.into_literal() {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num(&other)?,
+                other => coerce_num_for(arg, &other)?,
             }
             .trunc();
         }
@@ -665,7 +667,7 @@ impl Function for FactDoubleFn {
         let v = args[0].value()?.into_literal();
         let n = match v {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => toolpak_num_for(&args[0], &other)?,
         };
         let n = n.trunc() as i64;
         if n < -1 {
@@ -745,11 +747,11 @@ impl Function for CombinaFn {
         let k_val = args[1].value()?.into_literal();
         let n = match n_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[1], &other)?,
         };
         let k = match k_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num(&other)?,
+            other => coerce_num_for(&args[1], &other)?,
         };
         let n = n.trunc() as i64;
         let k = k.trunc() as i64;

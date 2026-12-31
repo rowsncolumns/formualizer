@@ -9,8 +9,11 @@
 //! (Σ A_i / NL_i) anchored on the odd coupon date, as Excel documents for ACCRINT and the ODD*
 //! functions.
 
+use super::super::utils::toolpak_num_for;
+use super::accrued_interest::accrued_periods;
+use super::odd_period::{FirstPeriod, LastPeriod, Terms};
 use crate::args::ArgSchema;
-use crate::builtins::datetime::{actual_actual_year_length, serial_to_date_for};
+use crate::builtins::datetime::{actual_actual_year_length, days_30_360_us, serial_to_date_for};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use chrono::{Datelike, NaiveDate};
@@ -18,30 +21,17 @@ use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_macros::func_caps;
 
 fn coerce_num(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
-    let v = arg.value()?.into_literal();
-    coerce_literal_num(&v)
+    toolpak_num_for(arg, &arg.value()?.into_literal())
 }
 
-fn coerce_literal_num(v: &LiteralValue) -> Result<f64, ExcelError> {
-    match v {
-        LiteralValue::Number(f) => Ok(*f),
-        LiteralValue::Int(i) => Ok(*i as f64),
-        LiteralValue::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        LiteralValue::Empty => Ok(0.0),
-        LiteralValue::Error(e) => Err(e.clone()),
-        _ => Err(ExcelError::new_value()),
-    }
-}
-
-/// Optional numeric argument: absent, blank, or a skipped slot (`FN(a, b,)` — the parser emits an
-/// empty text literal) yields `None` so the caller applies Excel's default.
+/// Optional numeric argument: absent, blank, or a skipped slot (`FN(a, b,)`) yields `None` so the
+/// caller applies Excel's default.
 fn opt_num(args: &[ArgumentHandle], index: usize) -> Result<Option<f64>, ExcelError> {
     match args.get(index) {
         None => Ok(None),
         Some(arg) => match arg.value()?.into_literal() {
             LiteralValue::Empty => Ok(None),
-            LiteralValue::Text(t) if t.is_empty() => Ok(None),
-            v => coerce_literal_num(&v).map(Some),
+            v => toolpak_num_for(arg, &v).map(Some),
         },
     }
 }
@@ -71,50 +61,20 @@ impl DayCountBasis {
 }
 
 /// Check if a date is the last day of the month
-fn is_last_day_of_month(date: &NaiveDate) -> bool {
+pub(super) fn is_last_day_of_month(date: &NaiveDate) -> bool {
     let next_day = *date + chrono::Duration::days(1);
     next_day.month() != date.month()
 }
 
 /// Calculate days between two dates using the specified basis
-fn days_between(start: &NaiveDate, end: &NaiveDate, basis: DayCountBasis) -> i32 {
+pub(super) fn days_between(start: &NaiveDate, end: &NaiveDate, basis: DayCountBasis) -> i32 {
     match basis {
-        DayCountBasis::UsNasd30360 => days_30_360_us(start, end),
+        DayCountBasis::UsNasd30360 => days_30_360_us(*start, *end) as i32,
         DayCountBasis::ActualActual | DayCountBasis::Actual360 | DayCountBasis::Actual365 => {
             (*end - *start).num_days() as i32
         }
         DayCountBasis::European30360 => days_30_360_eu(start, end),
     }
-}
-
-/// Calculate days using US (NASD) 30/360 method
-fn days_30_360_us(start: &NaiveDate, end: &NaiveDate) -> i32 {
-    let mut sd = start.day() as i32;
-    let sm = start.month() as i32;
-    let sy = start.year();
-
-    let mut ed = end.day() as i32;
-    let em = end.month() as i32;
-    let ey = end.year();
-
-    // Adjust for last day of February
-    let start_is_last_feb = sm == 2 && is_last_day_of_month(start);
-    let end_is_last_feb = em == 2 && is_last_day_of_month(end);
-
-    if start_is_last_feb && end_is_last_feb {
-        ed = 30;
-    }
-    if start_is_last_feb {
-        sd = 30;
-    }
-    if ed == 31 && sd >= 30 {
-        ed = 30;
-    }
-    if sd == 31 {
-        sd = 30;
-    }
-
-    (ey - sy) * 360 + (em - sm) * 30 + (ed - sd)
 }
 
 /// Calculate days using European 30/360 method
@@ -137,6 +97,15 @@ fn days_30_360_eu(start: &NaiveDate, end: &NaiveDate) -> i32 {
     (ey - sy) * 360 + (em - sm) * 30 + (ed - sd)
 }
 
+/// The days of the year that the days from `start` to `end` (`start <= end`) are divided by.
+fn year_length(start: NaiveDate, end: NaiveDate, basis: DayCountBasis) -> f64 {
+    match basis {
+        DayCountBasis::ActualActual => actual_actual_year_length(start, end),
+        DayCountBasis::Actual365 => 365.0,
+        _ => 360.0,
+    }
+}
+
 /// Excel's YEARFRAC arithmetic for `basis`.
 ///
 /// Actual/actual is `actual_actual_year_length` — the rule the `YEARFRAC` builtin uses, so
@@ -153,17 +122,7 @@ pub(super) fn year_fraction(start: &NaiveDate, end: &NaiveDate, basis: DayCountB
         (end, start, -1.0)
     };
 
-    let actual_days = (*e - *s).num_days() as f64;
-    let frac = match basis {
-        DayCountBasis::UsNasd30360 | DayCountBasis::European30360 => {
-            days_between(s, e, basis) as f64 / 360.0
-        }
-        DayCountBasis::Actual360 => actual_days / 360.0,
-        DayCountBasis::Actual365 => actual_days / 365.0,
-        DayCountBasis::ActualActual => actual_days / actual_actual_year_length(*s, *e),
-    };
-
-    sign * frac
+    sign * days_between(s, e, basis) as f64 / year_length(*s, *e, basis)
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
@@ -181,7 +140,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 /// The coupon date `months_back` months before `maturity` on Excel's back-from-maturity
 /// schedule: maturity's day-of-month is kept (clamped to each month's length) and a maturity on
 /// the last day of its month pins every coupon date to month-end.
-fn coupon_date_back(maturity: &NaiveDate, months_back: i32) -> NaiveDate {
+pub(super) fn coupon_date_back(maturity: &NaiveDate, months_back: i32) -> NaiveDate {
     let eom = maturity.day() == days_in_month(maturity.year(), maturity.month());
     let total = maturity.year() * 12 + (maturity.month() as i32 - 1) - months_back;
     let year = total.div_euclid(12);
@@ -194,13 +153,17 @@ fn coupon_date_back(maturity: &NaiveDate, months_back: i32) -> NaiveDate {
 /// The coupon period containing `settlement`: the previous coupon date (`pcd`, at or before
 /// settlement), the next one (`ncd`, strictly after) and `num`, the number of coupons still
 /// payable after settlement up to and including maturity (Excel's COUPPCD / COUPNCD / COUPNUM).
-struct CouponPeriod {
-    pcd: NaiveDate,
-    ncd: NaiveDate,
-    num: i32,
+pub(super) struct CouponPeriod {
+    pub pcd: NaiveDate,
+    pub ncd: NaiveDate,
+    pub num: i32,
 }
 
-fn coupon_period(settlement: &NaiveDate, maturity: &NaiveDate, frequency: i32) -> CouponPeriod {
+pub(super) fn coupon_period(
+    settlement: &NaiveDate,
+    maturity: &NaiveDate,
+    frequency: i32,
+) -> CouponPeriod {
     let step = 12 / frequency;
     let mut j = 1;
     while coupon_date_back(maturity, j * step) > *settlement {
@@ -215,7 +178,7 @@ fn coupon_period(settlement: &NaiveDate, maturity: &NaiveDate, frequency: i32) -
 
 /// COUPDAYS — days in the coupon period: actual for actual/actual, else the nominal year over
 /// the frequency.
-fn coupon_days(period: &CouponPeriod, frequency: i32, basis: DayCountBasis) -> f64 {
+pub(super) fn coupon_days(period: &CouponPeriod, frequency: i32, basis: DayCountBasis) -> f64 {
     match basis {
         DayCountBasis::ActualActual => (period.ncd - period.pcd).num_days() as f64,
         DayCountBasis::Actual365 => 365.0 / frequency as f64,
@@ -224,80 +187,50 @@ fn coupon_days(period: &CouponPeriod, frequency: i32, basis: DayCountBasis) -> f
 }
 
 /// COUPDAYBS — days from the previous coupon date to settlement on the given basis.
-fn coupon_days_bs(period: &CouponPeriod, settlement: &NaiveDate, basis: DayCountBasis) -> f64 {
+pub(super) fn coupon_days_bs(
+    period: &CouponPeriod,
+    settlement: &NaiveDate,
+    basis: DayCountBasis,
+) -> f64 {
     days_between(&period.pcd, settlement, basis) as f64
 }
 
-/// COUPDAYSNC — days from settlement to the next coupon date. On the 30/360 bases Excel takes
-/// the remainder of the nominal period (`COUPDAYS - COUPDAYBS`); otherwise the actual day span.
-fn coupon_days_nc(
+/// COUPDAYSNC — days from settlement to the next coupon date. On US 30/360 Excel takes the remainder
+/// of the nominal period (`COUPDAYS - COUPDAYBS`); on the others the days between the two dates.
+pub(super) fn coupon_days_nc(
     period: &CouponPeriod,
     settlement: &NaiveDate,
     frequency: i32,
     basis: DayCountBasis,
 ) -> f64 {
     match basis {
-        DayCountBasis::UsNasd30360 | DayCountBasis::European30360 => {
-            coupon_days(period, frequency, basis) - coupon_days_bs(period, settlement, basis)
-        }
-        _ => (period.ncd - *settlement).num_days() as f64,
+        DayCountBasis::UsNasd30360 => coupon_days_left(period, settlement, frequency, basis),
+        _ => days_between(settlement, &period.ncd, basis) as f64,
     }
 }
 
-/// Σ A_i / NL_i over the quasi-coupon periods (anchored at `anchor`, 12/frequency months apart)
-/// that cover `[start, end]`: A_i is the part of the span inside period i counted under `basis`,
-/// NL_i the period's normal length (the COUPDAYS rule). This is the odd-period arithmetic Excel
-/// documents for ACCRINT and the ODD* functions; on the 30/360 bases it reduces to
-/// `days_between / 360 × frequency`.
-fn quasi_coupon_fraction(
-    start: &NaiveDate,
-    end: &NaiveDate,
-    anchor: &NaiveDate,
+/// The days from settlement to the next coupon as `PRICE`, `YIELD` and `DURATION` have them: what is
+/// left of the nominal period. That is `COUPDAYSNC` on two bases only.
+pub(super) fn coupon_days_left(
+    period: &CouponPeriod,
+    settlement: &NaiveDate,
     frequency: i32,
     basis: DayCountBasis,
 ) -> f64 {
-    if end <= start {
-        return 0.0;
-    }
-    let step = 12 / frequency;
-    let quasi_date = |k: i32| coupon_date_back(anchor, -k * step);
-    let mut k: i32 = 0;
-    while quasi_date(k) > *start {
-        k -= 1;
-    }
-    while quasi_date(k + 1) <= *start {
-        k += 1;
-    }
-    let mut sum = 0.0;
-    loop {
-        let q0 = quasi_date(k);
-        let q1 = quasi_date(k + 1);
-        let from = if q0 > *start { q0 } else { *start };
-        let to = if q1 < *end { q1 } else { *end };
-        let normal_length = match basis {
-            DayCountBasis::ActualActual => (q1 - q0).num_days() as f64,
-            DayCountBasis::Actual365 => 365.0 / frequency as f64,
-            _ => 360.0 / frequency as f64,
-        };
-        sum += days_between(&from, &to, basis) as f64 / normal_length;
-        if *end <= q1 {
-            return sum;
-        }
-        k += 1;
-    }
+    coupon_days(period, frequency, basis) - coupon_days_bs(period, settlement, basis)
 }
 
 /// Returns accrued interest for a coupon-bearing security.
 ///
-/// `ACCRINT` accrues `par × rate / frequency × Σ A_i / NL_i` over the quasi-coupon periods
-/// anchored on `first_interest` (Excel's odd-period arithmetic), from `issue`.
+/// `ACCRINT` is `par × rate / frequency` times the coupon periods accrued at `settlement`, counted
+/// from `issue` over the coupon dates `first_interest` sets.
 ///
 /// # Remarks
 /// - Date inputs are spreadsheet serial dates; `settlement` must be after `issue`.
 /// - `rate` is the annual coupon rate as a decimal (for example, `0.06` for 6%), and `par` is principal amount; both must be positive.
 /// - `frequency` must be `1` (annual), `2` (semiannual), or `4` (quarterly).
 /// - `basis` codes: `0=US(NASD)30/360`, `1=Actual/Actual`, `2=Actual/360`, `3=Actual/365`, `4=European30/360`.
-/// - `calc_method` is accepted and does not change the result, as in Excel.
+/// - `calc_method` `FALSE` leaves out the whole periods before the last one that ends on `first_interest`; it changes nothing for a bond issued within one period of it.
 /// - Return value is in the same currency units as `par` and is positive for valid positive inputs.
 ///
 /// # Examples
@@ -309,7 +242,7 @@ fn quasi_coupon_fraction(
 /// ```
 ///
 /// ```yaml,sandbox
-/// title: "calc_method FALSE still accrues from issue"
+/// title: "calc_method FALSE accrues from issue when the first interest is one period away"
 /// formula: "=ACCRINT(DATE(2024,1,1), DATE(2024,7,1), DATE(2024,10,1), 0.08, 1000, 2, 0, 0)"
 /// expected: 60
 /// ```
@@ -320,7 +253,7 @@ fn quasi_coupon_fraction(
 ///   - YIELD
 /// faq:
 ///   - q: "When does `calc_method` change the result?"
-///     a: "It does not: Excel accrues from `issue` for TRUE and FALSE alike."
+///     a: "When more than one coupon period lies between `issue` and `first_interest`: `FALSE` counts the first and the last of them only."
 ///   - q: "Which inputs return `#NUM!`?"
 ///     a: "Invalid `basis`, non-positive `rate`/`par`, unsupported `frequency`, or `settlement <= issue` return `#NUM!`."
 /// ```
@@ -383,8 +316,17 @@ impl Function for AccrintFn {
         let par = coerce_num(&args[4])?;
         let frequency = coerce_num(&args[5])?.trunc() as i32;
         let basis_int = opt_num(args, 6)?.map_or(0, |v| v.trunc() as i32);
-        // Read for the error it may hold.
-        opt_num(args, 7)?;
+        // Never read from a text, not even "TRUE".
+        let from_issue = match args.get(7).filter(|arg| !arg.is_skipped()) {
+            None => true,
+            Some(method) => match method.value()?.into_literal() {
+                LiteralValue::Error(e) => return Err(e),
+                LiteralValue::Text(_) => return Err(ExcelError::new_value()),
+                LiteralValue::Boolean(b) => b,
+                LiteralValue::Empty => false,
+                other => crate::builtins::utils::coerce_num(&other)? != 0.0,
+            },
+        };
 
         // Validate inputs
         if rate <= 0.0 || par <= 0.0 {
@@ -407,17 +349,14 @@ impl Function for AccrintFn {
             ));
         }
 
-        // Excel accrues from issue whatever calc_method says, though its documentation has FALSE
-        // start at first_interest. Interest accrues per quasi-coupon period anchored on
-        // first_interest (par × rate / frequency × Σ A_i / NL_i).
-        // On the 30/360 bases that is the days of the whole span: counting each period apart
-        // would lose or gain a day at a month's end.
-        let periods = match basis {
-            DayCountBasis::UsNasd30360 | DayCountBasis::European30360 => {
-                days_between(&issue, &settlement, basis) as f64 / 360.0 * frequency as f64
-            }
-            _ => quasi_coupon_fraction(&issue, &settlement, &first_interest, frequency, basis),
-        };
+        let periods = accrued_periods(
+            &issue,
+            &first_interest,
+            &settlement,
+            frequency,
+            basis,
+            from_issue,
+        );
         let accrued_interest = par * rate / frequency as f64 * periods;
 
         Ok(CalcValue::Scalar(LiteralValue::Number(accrued_interest)))
@@ -700,7 +639,7 @@ fn calculate_price(
     let f = frequency as f64;
     let e = coupon_days(&period, frequency, basis);
     let a = coupon_days_bs(&period, settlement, basis);
-    let dsc = coupon_days_nc(&period, settlement, frequency, basis);
+    let dsc = coupon_days_left(&period, settlement, frequency, basis);
     let n = period.num;
     let coupon = 100.0 * rate / f;
     let accrued = coupon * a / e;
@@ -728,11 +667,17 @@ fn yield_single_coupon(
     frequency: i32,
     basis: DayCountBasis,
 ) -> f64 {
+    // The last period is measured in its own days on every actual basis, and settlement to maturity
+    // on the 30/360 ones as any two dates are.
+    let basis = match basis {
+        DayCountBasis::Actual360 | DayCountBasis::Actual365 => DayCountBasis::ActualActual,
+        other => other,
+    };
     let period = coupon_period(settlement, maturity, frequency);
     let f = frequency as f64;
     let e = coupon_days(&period, frequency, basis);
     let a = coupon_days_bs(&period, settlement, basis);
-    let dsr = coupon_days_nc(&period, settlement, frequency, basis);
+    let dsr = days_between(settlement, maturity, basis) as f64;
     let coupon = rate / f;
     let paid = price / 100.0 + a / e * coupon;
     (redemption / 100.0 + coupon - paid) / paid * (f * e / dsr)
@@ -751,7 +696,7 @@ fn macaulay_duration(
     let period = coupon_period(settlement, maturity, frequency);
     let f = frequency as f64;
     let e = coupon_days(&period, frequency, basis);
-    let dsc = coupon_days_nc(&period, settlement, frequency, basis);
+    let dsc = coupon_days_left(&period, settlement, frequency, basis);
     let frac = dsc / e;
     let n = period.num;
     let coupon = 100.0 * coupon_rate / f;
@@ -1655,9 +1600,12 @@ fn eval_maturity_security(
         if rate < 0.0 || (price_mode && other < 0.0) || (!price_mode && other <= 0.0) {
             return Err(ExcelError::new_num());
         }
-        let issue_to_maturity = year_fraction(&issue, &maturity, basis);
-        let issue_to_settlement = year_fraction(&issue, &settlement, basis);
-        let settlement_to_maturity = year_fraction(&settlement, &maturity, basis);
+        // One year length for all three spans, that of issue to settlement, and the days left are
+        // the days of the whole less the days gone.
+        let year = year_length(issue.min(settlement), issue.max(settlement), basis);
+        let issue_to_maturity = days_between(&issue, &maturity, basis) as f64 / year;
+        let issue_to_settlement = days_between(&issue, &settlement, basis) as f64 / year;
+        let settlement_to_maturity = issue_to_maturity - issue_to_settlement;
         Ok(if price_mode {
             let yld = other;
             ((1.0 + issue_to_maturity * rate) / (1.0 + settlement_to_maturity * yld)
@@ -1736,85 +1684,6 @@ fn solve_yield(
     Ok((lo + hi) / 2.0)
 }
 
-/// Excel's ODDFPRICE: odd (short or long) first coupon period.
-#[allow(clippy::too_many_arguments)]
-fn odd_first_price(
-    settlement: &NaiveDate,
-    maturity: &NaiveDate,
-    issue: &NaiveDate,
-    first_coupon: &NaiveDate,
-    rate: f64,
-    yld: f64,
-    redemption: f64,
-    frequency: i32,
-    basis: DayCountBasis,
-) -> f64 {
-    let period = coupon_period(settlement, maturity, frequency);
-    let mut a = days_between(issue, settlement, basis) as f64;
-    let mut ds = days_between(settlement, first_coupon, basis) as f64;
-    let mut df = days_between(issue, first_coupon, basis) as f64;
-    let mut e = coupon_days(&period, frequency, basis);
-    let mut n = period.num;
-    if ds > e {
-        // Odd long first period: settlement is more than one quasi-coupon period before the
-        // first coupon. Count the coupons from the first coupon date and measure the odd period
-        // in quasi-coupon periods (A_i / NL_i sums) instead of a single E.
-        match basis {
-            DayCountBasis::UsNasd30360 | DayCountBasis::European30360 => {
-                n = 1 + (days_between(first_coupon, maturity, basis) as f64 / e).ceil() as i32;
-            }
-            _ => {
-                let step = 12 / frequency;
-                n = 0;
-                let mut k = 1;
-                loop {
-                    let previous = coupon_date_back(first_coupon, -(k - 1) * step);
-                    let next = coupon_date_back(first_coupon, -k * step);
-                    if next >= *maturity {
-                        let length = match basis {
-                            DayCountBasis::ActualActual => (next - previous).num_days() as f64,
-                            DayCountBasis::Actual365 => 365.0 / frequency as f64,
-                            _ => 360.0 / frequency as f64,
-                        };
-                        n += ((*maturity - previous).num_days() as f64 / length).ceil() as i32 + 1;
-                        break;
-                    }
-                    n += 1;
-                    k += 1;
-                }
-                a = quasi_coupon_fraction(issue, settlement, first_coupon, frequency, basis);
-                ds =
-                    quasi_coupon_fraction(settlement, first_coupon, first_coupon, frequency, basis);
-                df = quasi_coupon_fraction(issue, first_coupon, first_coupon, frequency, basis);
-                e = 1.0;
-            }
-        }
-    }
-    let coupon = 100.0 * rate / frequency as f64;
-    let f = 1.0 + yld / frequency as f64;
-    let mut price =
-        redemption / f.powf((n - 1) as f64 + ds / e) + coupon * (df / e) / f.powf(ds / e);
-    for k in 2..=n {
-        price += coupon / f.powf((k - 1) as f64 + ds / e);
-    }
-    price - coupon * (a / e)
-}
-
-/// (DC_i, DSC_i, A_i) quasi-coupon sums of an odd last period anchored on `last_interest`.
-fn odd_last_fractions(
-    settlement: &NaiveDate,
-    maturity: &NaiveDate,
-    last_interest: &NaiveDate,
-    frequency: i32,
-    basis: DayCountBasis,
-) -> (f64, f64, f64) {
-    (
-        quasi_coupon_fraction(last_interest, maturity, last_interest, frequency, basis),
-        quasi_coupon_fraction(settlement, maturity, last_interest, frequency, basis),
-        quasi_coupon_fraction(last_interest, settlement, last_interest, frequency, basis),
-    )
-}
-
 /// `ODDF*(settlement, maturity, issue, first_coupon, rate, x, redemption, frequency, [basis])`;
 /// Excel requires `maturity > first_coupon > settlement > issue`.
 fn odd_first_args(
@@ -1870,25 +1739,11 @@ fn eval_odd_metric(
         OddMetric::FirstPrice | OddMetric::FirstYield => {
             let (settlement, maturity, issue, first_coupon, frequency, basis) =
                 odd_first_args(args)?;
-            let rate = coerce_num(&args[4])?;
             let x = coerce_num(&args[5])?;
-            let redemption = coerce_num(&args[6])?;
-            if rate < 0.0 || redemption <= 0.0 {
-                return Err(ExcelError::new_num());
-            }
-            let price_at = |yld: f64| {
-                odd_first_price(
-                    &settlement,
-                    &maturity,
-                    &issue,
-                    &first_coupon,
-                    rate,
-                    yld,
-                    redemption,
-                    frequency,
-                    basis,
-                )
-            };
+            let terms = odd_terms(&args[4], &args[6], frequency, basis)?;
+            let period = FirstPeriod::new(&settlement, &maturity, &issue, &first_coupon, &terms)
+                .ok_or_else(ExcelError::new_num)?;
+            let price_at = |yld: f64| period.price(&terms, yld);
             if matches!(metric, OddMetric::FirstPrice) {
                 if x < 0.0 {
                     return Err(ExcelError::new_num());
@@ -1903,29 +1758,45 @@ fn eval_odd_metric(
         }
         OddMetric::LastPrice | OddMetric::LastYield => {
             let (settlement, maturity, last_interest, frequency, basis) = odd_last_args(args)?;
-            let rate = coerce_num(&args[3])?;
             let x = coerce_num(&args[4])?;
-            let redemption = coerce_num(&args[5])?;
-            if rate < 0.0 || redemption <= 0.0 {
-                return Err(ExcelError::new_num());
-            }
-            let (dci, dsci, ai) =
-                odd_last_fractions(&settlement, &maturity, &last_interest, frequency, basis);
-            let coupon = 100.0 * rate / frequency as f64;
-            if matches!(metric, OddMetric::LastPrice) {
+            let terms = odd_terms(&args[3], &args[5], frequency, basis)?;
+            let period = LastPeriod::new(&settlement, &maturity, &last_interest, &terms);
+            let answer = if matches!(metric, OddMetric::LastPrice) {
                 if x < 0.0 {
                     return Err(ExcelError::new_num());
                 }
-                Ok((redemption + dci * coupon) / (1.0 + dsci * x / frequency as f64) - ai * coupon)
+                period.price(&terms, x)
             } else {
                 if x <= 0.0 {
                     return Err(ExcelError::new_num());
                 }
-                let dirty = x + ai * coupon;
-                Ok((redemption + dci * coupon - dirty) / dirty * (frequency as f64 / dsci))
+                period.yield_at(&terms, x)
+            };
+            if answer.is_finite() {
+                Ok(answer)
+            } else {
+                Err(ExcelError::new_num())
             }
         }
     })())
+}
+
+fn odd_terms(
+    rate: &ArgumentHandle<'_, '_>,
+    redemption: &ArgumentHandle<'_, '_>,
+    frequency: i32,
+    basis: DayCountBasis,
+) -> Result<Terms, ExcelError> {
+    let (rate, redemption) = (coerce_num(rate)?, coerce_num(redemption)?);
+    if rate < 0.0 || redemption <= 0.0 {
+        return Err(ExcelError::new_num());
+    }
+    Ok(Terms {
+        rate,
+        redemption,
+        frequency,
+        basis,
+    })
 }
 
 static SECURITY_SCHEMA_8: std::sync::LazyLock<Vec<ArgSchema>> =
@@ -2075,48 +1946,6 @@ mod tests {
         let forward = year_fraction(&d(2023, 3, 1), &d(2024, 2, 29), DayCountBasis::ActualActual);
         let backward = year_fraction(&d(2024, 2, 29), &d(2023, 3, 1), DayCountBasis::ActualActual);
         assert!((forward - 365.0 / 366.0).abs() < 1e-12 && (forward + backward).abs() < 1e-12);
-    }
-
-    #[test]
-    fn quasi_coupon_fraction_splits_the_span_at_quasi_coupon_dates() {
-        // Anchor 31-Aug-2008 (month-end) → quasi dates 29-Feb-2008, 31-Aug-2008; 1-Mar → 1-May is
-        // 61 of the 184 actual days of that period.
-        let f = quasi_coupon_fraction(
-            &d(2008, 3, 1),
-            &d(2008, 5, 1),
-            &d(2008, 8, 31),
-            2,
-            DayCountBasis::ActualActual,
-        );
-        assert!((f - 61.0 / 184.0).abs() < 1e-12, "got {f}");
-        // Spanning two periods: a full first period + 60/180 of the second (30/360).
-        let f = quasi_coupon_fraction(
-            &d(2007, 10, 15),
-            &d(2008, 6, 15),
-            &d(2007, 10, 15),
-            2,
-            DayCountBasis::UsNasd30360,
-        );
-        assert!((f - 4.0 / 3.0).abs() < 1e-12, "got {f}");
-        // Starting before the anchor's period walks backwards to find the containing period.
-        let f = quasi_coupon_fraction(
-            &d(2006, 10, 15),
-            &d(2007, 10, 15),
-            &d(2007, 10, 15),
-            2,
-            DayCountBasis::UsNasd30360,
-        );
-        assert!((f - 2.0).abs() < 1e-12, "got {f}");
-        assert_eq!(
-            quasi_coupon_fraction(
-                &d(2008, 5, 1),
-                &d(2008, 5, 1),
-                &d(2008, 8, 31),
-                2,
-                DayCountBasis::ActualActual
-            ),
-            0.0
-        );
     }
 
     #[test]

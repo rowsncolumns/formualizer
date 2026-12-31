@@ -11,6 +11,7 @@ use formualizer_common::{
 use std::any::Any;
 use std::borrow::Cow;
 use std::fmt::Debug;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType, TableSpecifier};
@@ -248,9 +249,101 @@ enum ArgumentExpr<'a> {
     },
 }
 
+/// What [`ArgumentHandle::list_argument`] finds in one argument of a function over a list.
+pub(crate) enum ListArgument<'b> {
+    /// The cells of a reference.
+    Cells(RangeView<'b>),
+    /// The items of an array, typed or worked out.
+    Array(RangeView<'b>),
+    /// One value of the formula's own.
+    Value(LiteralValue),
+}
+
+/// Whether a function over a list reads this value differently in a cell than as a value of the
+/// formula's own.
+pub(crate) fn differs_in_a_cell(value: &CalcValue<'_>) -> bool {
+    matches!(value, CalcValue::Scalar(v) if literal_differs_in_a_cell(v))
+}
+
+fn literal_differs_in_a_cell(value: &LiteralValue) -> bool {
+    matches!(
+        value,
+        LiteralValue::Text(_) | LiteralValue::Boolean(_) | LiteralValue::Empty
+    )
+}
+
+enum ArgumentKind {
+    Cells,
+    Array,
+    Computed,
+    Value,
+}
+
+/// The interpreter an argument is worked out with: the call's own, or one of its own that holds
+/// the names a `LET` gives.
+pub(crate) enum InterpRef<'a, 'b> {
+    Borrowed(&'a Interpreter<'b>),
+    Scoped(Rc<Interpreter<'b>>),
+}
+
+impl<'b> std::ops::Deref for InterpRef<'_, 'b> {
+    type Target = Interpreter<'b>;
+    fn deref(&self) -> &Interpreter<'b> {
+        match self {
+            InterpRef::Borrowed(interp) => interp,
+            InterpRef::Scoped(interp) => interp,
+        }
+    }
+}
+
+impl Clone for InterpRef<'_, '_> {
+    fn clone(&self) -> Self {
+        match self {
+            InterpRef::Borrowed(interp) => InterpRef::Borrowed(interp),
+            InterpRef::Scoped(interp) => InterpRef::Scoped(interp.clone()),
+        }
+    }
+}
+
+impl<'a, 'b> From<&'a Interpreter<'b>> for InterpRef<'a, 'b> {
+    fn from(interp: &'a Interpreter<'b>) -> Self {
+        InterpRef::Borrowed(interp)
+    }
+}
+
+/// The call an argument is, with its own arguments as they have been worked out so far.
+struct ArgumentCall<'a, 'b> {
+    function: Arc<dyn Function>,
+    args: Vec<ArgumentHandle<'a, 'b>>,
+}
+
+/// Whether the function `name` can answer with cells: called for its value and then for the cells
+/// it hands on, it is to work its arguments out once.
+fn hands_cells_on(name: &str) -> bool {
+    const NAMES: [&str; 12] = [
+        "IF",
+        "IFS",
+        "SWITCH",
+        "CHOOSE",
+        "LET",
+        "XLOOKUP",
+        "TAKE",
+        "DROP",
+        "TRIMRANGE",
+        "INDEX",
+        "OFFSET",
+        "INDIRECT",
+    ];
+    let name = match name.get(..6) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("_xlfn.") => &name[6..],
+        _ => name,
+    };
+    NAMES.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
 pub struct ArgumentHandle<'a, 'b> {
     expr: ArgumentExpr<'a>,
-    interp: &'a Interpreter<'b>,
+    interp: InterpRef<'a, 'b>,
     cached_ast: std::cell::OnceCell<ASTNode>,
     cached_ref: std::cell::OnceCell<ReferenceType>,
     /// Memoized result of [`Self::value`]. `Function::dispatch` evaluates
@@ -262,6 +355,12 @@ pub struct ArgumentHandle<'a, 'b> {
     /// across recalcs. `value_with_env` is intentionally NOT memoized (the
     /// local env changes the result).
     cached_value: std::cell::OnceCell<Result<crate::traits::CalcValue<'b>, ExcelError>>,
+    /// The call this argument is, for a function that [`hands_cells_on`]: its value and the cells
+    /// it hands on are asked of the same arguments, which keep what they were worked out to. Two
+    /// calls with arguments of their own would work a nest of depth d out 2^d times.
+    call: std::cell::RefCell<Option<Rc<ArgumentCall<'a, 'b>>>>,
+    /// This argument under the names a `LET` gives it, see [`Self::in_scope`].
+    scoped: std::cell::OnceCell<Box<ArgumentHandle<'a, 'b>>>,
 }
 
 impl<'a, 'b> ArgumentHandle<'a, 'b> {
@@ -270,52 +369,187 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         self.interp.context.date_system()
     }
 
-    pub(crate) fn new(node: &'a ASTNode, interp: &'a Interpreter<'b>) -> Self {
+    pub(crate) fn new(node: &'a ASTNode, interp: impl Into<InterpRef<'a, 'b>>) -> Self {
+        Self::of(ArgumentExpr::Ast(node), interp.into())
+    }
+
+    fn of(expr: ArgumentExpr<'a>, interp: InterpRef<'a, 'b>) -> Self {
         Self {
-            expr: ArgumentExpr::Ast(node),
+            expr,
             interp,
             cached_ast: std::cell::OnceCell::new(),
             cached_ref: std::cell::OnceCell::new(),
             cached_value: std::cell::OnceCell::new(),
+            call: std::cell::RefCell::new(None),
+            scoped: std::cell::OnceCell::new(),
         }
     }
 
     pub(crate) fn new_arena(
         id: crate::engine::arena::AstNodeId,
-        interp: &'a Interpreter<'b>,
+        interp: impl Into<InterpRef<'a, 'b>>,
         data_store: &'a crate::engine::arena::DataStore,
         sheet_registry: &'a crate::engine::sheet_registry::SheetRegistry,
     ) -> Self {
-        Self {
-            expr: ArgumentExpr::Arena {
-                id,
-                data_store,
-                sheet_registry,
-            },
-            interp,
-            cached_ast: std::cell::OnceCell::new(),
-            cached_ref: std::cell::OnceCell::new(),
-            cached_value: std::cell::OnceCell::new(),
-        }
+        let expr = ArgumentExpr::Arena {
+            id,
+            data_store,
+            sheet_registry,
+        };
+        Self::of(expr, interp.into())
     }
 
     /// The interpreter this argument is evaluated against (used to build synthetic
     /// per-element handles when an `ELEMENTWISE` function lifts over an array argument).
-    pub(crate) fn interp(&self) -> &'a Interpreter<'b> {
-        self.interp
+    pub(crate) fn interp(&self) -> InterpRef<'a, 'b> {
+        self.interp.clone()
     }
 
     /// A fresh handle over the same argument expression (empty memo caches). Lets a function
     /// re-invoke itself with some arguments substituted while the others stay lazy references
     /// (`lift::lift_array_arguments`); the handle itself is deliberately not `Clone`.
-    pub(crate) fn rebound(&self) -> ArgumentHandle<'a, 'b> {
-        match &self.expr {
-            ArgumentExpr::Ast(node) => ArgumentHandle::new(node, self.interp),
+    pub(crate) fn rebound<'c>(&self) -> ArgumentHandle<'c, 'b>
+    where
+        'a: 'c,
+    {
+        self.bound_to(self.interp.clone())
+    }
+
+    fn bound_to<'c>(&self, interp: InterpRef<'c, 'b>) -> ArgumentHandle<'c, 'b>
+    where
+        'a: 'c,
+    {
+        let expr = match &self.expr {
+            ArgumentExpr::Ast(node) => ArgumentExpr::Ast(node),
             ArgumentExpr::Arena {
                 id,
                 data_store,
                 sheet_registry,
-            } => ArgumentHandle::new_arena(*id, self.interp, data_store, sheet_registry),
+            } => ArgumentExpr::Arena {
+                id: *id,
+                data_store,
+                sheet_registry,
+            },
+        };
+        ArgumentHandle::of(expr, interp)
+    }
+
+    /// This argument under the names `env` gives, for `LET`: the first call says which, and every
+    /// later one gets the same argument back, worked out as far as it was.
+    pub(crate) fn in_scope(&self, env: crate::interpreter::LocalEnv) -> &ArgumentHandle<'a, 'b> {
+        self.scoped.get_or_init(|| {
+            let interp = InterpRef::Scoped(Rc::new(self.interp.with_local_env(env)));
+            Box::new(self.bound_to(interp))
+        })
+    }
+
+    /// This argument as [`Self::in_scope`] left it.
+    pub(crate) fn scoped(&self) -> Option<&ArgumentHandle<'a, 'b>> {
+        self.scoped.get().map(|scoped| scoped.as_ref())
+    }
+
+    /// The call this argument is, when its function [`hands_cells_on`].
+    fn call_of_cells(&self) -> Option<Rc<ArgumentCall<'a, 'b>>> {
+        // Looked at from outside a formula, whole columns side by side are still to be told apart.
+        if !self.interp.has_one_end() {
+            return None;
+        }
+        if let Some(call) = self.call.borrow().as_ref() {
+            return Some(call.clone());
+        }
+        let context = self.interp.context;
+        let call = match &self.expr {
+            ArgumentExpr::Ast(node) => {
+                let ASTNodeType::Function { name, args } = &node.node_type else {
+                    return None;
+                };
+                if !hands_cells_on(name) {
+                    return None;
+                }
+                ArgumentCall {
+                    function: context.get_function("", name)?,
+                    args: args
+                        .iter()
+                        .map(|arg| ArgumentHandle::new(arg, self.interp.clone()))
+                        .collect(),
+                }
+            }
+            ArgumentExpr::Arena {
+                id,
+                data_store,
+                sheet_registry,
+            } => {
+                let Some(crate::engine::arena::AstNodeData::Function { name_id, .. }) =
+                    data_store.get_node(*id)
+                else {
+                    return None;
+                };
+                let name = data_store.resolve_ast_string(*name_id);
+                if !hands_cells_on(name) {
+                    return None;
+                }
+                ArgumentCall {
+                    function: context.get_function("", name)?,
+                    args: data_store
+                        .get_args(*id)?
+                        .iter()
+                        .map(|arg| {
+                            ArgumentHandle::new_arena(
+                                *arg,
+                                self.interp.clone(),
+                                data_store,
+                                sheet_registry,
+                            )
+                        })
+                        .collect(),
+                }
+            }
+        };
+        let call = Rc::new(call);
+        *self.call.borrow_mut() = Some(call.clone());
+        Some(call)
+    }
+
+    /// [`Self::rebound`] that keeps what this argument was worked out to, so a call made again
+    /// for each item of another argument does not work it out again.
+    pub(crate) fn rebound_with_its_value<'c>(&self) -> ArgumentHandle<'c, 'b>
+    where
+        'a: 'c,
+    {
+        let again = self.rebound();
+        if let Some(value) = self.cached_value.get() {
+            let _ = again.cached_value.set(value.clone());
+        }
+        again
+    }
+
+    /// Whether this argument is a reference to cells, written or worked out (`OFFSET(…)`).
+    pub(crate) fn holds_cells(&self) -> bool {
+        let bound_to_a_value = self
+            .local_binding_value()
+            .is_some_and(|local| !matches!(local, crate::interpreter::LocalBinding::Reference(_)));
+        !bound_to_a_value
+            && match self.ast_kind() {
+                Ok(ArgumentKind::Cells) => true,
+                Ok(ArgumentKind::Computed) => self.reference_for_eval().is_ok(),
+                _ => false,
+            }
+    }
+
+    /// Whether this argument is written as a whole column or a whole row (`A:A`, `3:3`).
+    pub(crate) fn is_open_ended(&self) -> bool {
+        match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(
+                &node.node_type,
+                ASTNodeType::Reference {
+                    reference: ReferenceType::Range { start_row, start_col, end_row, end_col, .. },
+                    ..
+                } if start_row.is_none()
+                    || start_col.is_none()
+                    || end_row.is_none()
+                    || end_col.is_none()
+            ),
+            ArgumentExpr::Arena { id, data_store, .. } => data_store.reference_is_open(*id),
         }
     }
 
@@ -336,6 +570,17 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     }
 
     fn compute_value(&self) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        if let Some(call) = self.call_of_cells() {
+            let value = self
+                .interp
+                .value_of_call(call.function.as_ref(), &call.args);
+            // Only a value that reads differently in a cell has anyone ask for the cell: the
+            // arguments of any other, which can be large arrays, are let go.
+            if !value.as_ref().is_ok_and(differs_in_a_cell) {
+                self.call.borrow_mut().take();
+            }
+            return value;
+        }
         match &self.expr {
             ArgumentExpr::Ast(node) => {
                 if let ASTNodeType::Literal(ref v) = node.node_type {
@@ -353,83 +598,21 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
-    pub fn value_with_env(
-        &self,
-        env: crate::interpreter::LocalEnv,
-    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let scoped = self.interp.with_local_env(env);
-        match &self.expr {
-            ArgumentExpr::Ast(node) => {
-                if let ASTNodeType::Literal(ref v) = node.node_type {
-                    return Ok(crate::traits::CalcValue::Scalar(v.clone()));
-                }
-                scoped.evaluate_union_argument(node)
-            }
-            ArgumentExpr::Arena {
-                id,
-                data_store,
-                sheet_registry,
-            } => scoped.evaluate_union_argument_arena(*id, data_store, sheet_registry),
-        }
-    }
-
     pub fn current_env(&self) -> crate::interpreter::LocalEnv {
         self.interp.local_env().clone()
     }
 
-    /// The reference this argument denotes under `env`, for `LET` to bind a name to a
-    /// reference rather than to the cells' current values: a reference node (relocated for
-    /// the evaluation offset, or an earlier local already bound to a reference), a
-    /// reference-returning call (`OFFSET`, `INDEX`, `INDIRECT`), a range / intersection
-    /// operator or a spill reference. A workbook name is bound to the range it defines; a
-    /// name that is a constant, a formula or a lambda, and any value-shaped expression, is
-    /// `Err` so the caller binds the value instead. Materializes no cells.
-    pub fn reference_with_env(
-        &self,
-        env: crate::interpreter::LocalEnv,
-    ) -> Result<ReferenceType, ExcelError> {
-        let scoped = self.interp.with_local_env(env);
-        let reference = match &self.expr {
-            ArgumentExpr::Ast(node) => match &node.node_type {
-                ASTNodeType::Reference { reference, .. } => {
-                    scoped.reference_for_current_offset(reference)?
-                }
-                ASTNodeType::Function { .. }
-                | ASTNodeType::BinaryOp { .. }
-                | ASTNodeType::UnaryOp { .. } => scoped.evaluate_ast_as_reference(node)?,
-                _ => {
-                    return Err(ExcelError::new(ExcelErrorKind::Ref)
-                        .with_message("Argument is not a reference"));
-                }
-            },
-            ArgumentExpr::Arena {
-                id,
-                data_store,
-                sheet_registry,
-            } => {
-                let node = data_store.get_node(*id).ok_or_else(|| {
-                    ExcelError::new(ExcelErrorKind::Value).with_message("Missing AST node")
-                })?;
-                match node {
-                    crate::engine::arena::AstNodeData::Reference { ref_type, .. } => {
-                        let reference = data_store
-                            .reconstruct_reference_type_for_eval(ref_type, sheet_registry);
-                        scoped.reference_for_current_offset(&reference)?
-                    }
-                    crate::engine::arena::AstNodeData::Function { .. }
-                    | crate::engine::arena::AstNodeData::BinaryOp { .. }
-                    | crate::engine::arena::AstNodeData::UnaryOp { .. } => {
-                        scoped.evaluate_arena_ast_as_reference(*id, data_store, sheet_registry)?
-                    }
-                    _ => {
-                        return Err(ExcelError::new(ExcelErrorKind::Ref)
-                            .with_message("Argument is not a reference"));
-                    }
-                }
-            }
-        };
-        match reference {
-            ReferenceType::NamedRange(name) => scoped
+    /// The reference this argument denotes, for `LET` to bind a name to a reference rather than to
+    /// the cells' current values: a reference node (relocated for the evaluation offset, or an
+    /// earlier local already bound to a reference), a reference-returning call (`OFFSET`, `INDEX`,
+    /// `INDIRECT`), a range / intersection operator or a spill reference. A workbook name is bound
+    /// to the range it defines; a name that is a constant, a formula or a lambda, and any
+    /// value-shaped expression, is `Err` so the caller binds the value instead. Materializes no
+    /// cells.
+    pub(crate) fn reference_to_bind(&self) -> Result<ReferenceType, ExcelError> {
+        match self.reference_for_eval()? {
+            ReferenceType::NamedRange(name) => self
+                .interp
                 .context
                 .named_range_reference_definition(&name)
                 .ok_or_else(|| {
@@ -473,6 +656,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     }
 
     fn reference_for_eval(&self) -> Result<ReferenceType, ExcelError> {
+        if let Some(call) = self.call_of_cells() {
+            return self
+                .interp
+                .reference_of_call(call.function.as_ref(), &call.args);
+        }
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Reference { reference, .. } => {
@@ -608,14 +796,18 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     /// Whether this is a plain reference while reads are being recorded: nothing should read it
     /// before the function that takes what it needs from it.
     pub(crate) fn awaits_its_reader(&self) -> bool {
-        self.interp.context.records_reads()
-            && match &self.expr {
-                ArgumentExpr::Ast(node) => matches!(node.node_type, ASTNodeType::Reference { .. }),
-                ArgumentExpr::Arena { id, data_store, .. } => matches!(
-                    data_store.get_node(*id),
-                    Some(crate::engine::arena::AstNodeData::Reference { .. })
-                ),
-            }
+        self.interp.context.records_reads() && self.is_plain_reference()
+    }
+
+    /// Whether this argument is written as a reference or a name.
+    pub(crate) fn is_plain_reference(&self) -> bool {
+        match &self.expr {
+            ArgumentExpr::Ast(node) => matches!(node.node_type, ASTNodeType::Reference { .. }),
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(crate::engine::arena::AstNodeData::Reference { .. })
+            ),
+        }
     }
 
     /// [`Self::range_view`] for a range only some of whose cells the function reads: while reads
@@ -838,7 +1030,120 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         callable: &Arc<dyn CustomCallable>,
         args: &[LiteralValue],
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        callable.invoke(self.interp, args)
+        callable.invoke(&self.interp, args)
+    }
+
+    /// This argument as a function over a list of values takes it: the cells of a reference or the
+    /// items of an array, whose text and logicals such a function passes over, or one value of the formula's
+    /// own — typed (`SUM("5",1)`) or worked out (`SUM(1=1,1)`, `SUM(A1&"",1)`, `SUM(IFERROR(A1,""),1)`)
+    /// — which it reads as a number, or is `#VALUE!` where it is none. A function that answers with
+    /// a reference (`INDEX(A1:A9,3)`, `IF(x,A1)`) hands on the cells it names.
+    pub(crate) fn list_argument(&self) -> Result<ListArgument<'b>, ExcelError> {
+        let bound_to_a_value = self
+            .local_binding_value()
+            .is_some_and(|local| !matches!(local, crate::interpreter::LocalBinding::Reference(_)));
+        if !bound_to_a_value {
+            match self.ast_kind()? {
+                ArgumentKind::Cells => {
+                    // A defined name can stand for a value, which no view shows.
+                    if let Ok(view) = self.range_view() {
+                        return Ok(ListArgument::Cells(view));
+                    }
+                }
+                ArgumentKind::Computed => {
+                    if let Ok(reference) = self.reference_for_eval() {
+                        return self
+                            .interp
+                            .context
+                            .resolve_range_view(&reference, self.interp.current_sheet())
+                            .map(|v| v.with_cancel_token(self.interp.context.cancellation_token()))
+                            .map(ListArgument::Cells);
+                    }
+                }
+                ArgumentKind::Array => return self.range_view().map(ListArgument::Array),
+                ArgumentKind::Value => {}
+            }
+        }
+        match self.value()? {
+            crate::traits::CalcValue::Range(view) => Ok(ListArgument::Cells(view)),
+            crate::traits::CalcValue::Scalar(LiteralValue::Array(_)) => {
+                let view = self.value_as_range_view()?;
+                Ok(if self.is_union() {
+                    ListArgument::Cells(view)
+                } else {
+                    ListArgument::Array(view)
+                })
+            }
+            crate::traits::CalcValue::Scalar(LiteralValue::Error(e)) => Err(e),
+            crate::traits::CalcValue::Scalar(v) => {
+                if literal_differs_in_a_cell(&v)
+                    && !bound_to_a_value
+                    && matches!(self.ast_kind()?, ArgumentKind::Computed)
+                    && let Ok(reference) = self.as_range_end()
+                    // A defined name that stands for a value has no cells to show.
+                    && let Ok(view) = self
+                        .interp
+                        .context
+                        .resolve_range_view(&reference, self.interp.current_sheet())
+                {
+                    return Ok(ListArgument::Cells(
+                        view.with_cancel_token(self.interp.context.cancellation_token()),
+                    ));
+                }
+                Ok(ListArgument::Value(v))
+            }
+            crate::traits::CalcValue::Callable(_) => {
+                Err(ExcelError::new(ExcelErrorKind::Calc)
+                    .with_message("LAMBDA value must be invoked"))
+            }
+        }
+    }
+
+    /// Whether this argument is several areas in one (`(A1:A3,C1)`).
+    fn is_union(&self) -> bool {
+        use crate::engine::arena::AstNodeData;
+        match &self.expr {
+            ArgumentExpr::Ast(node) => {
+                matches!(&node.node_type, ASTNodeType::BinaryOp { op, .. } if op == ",")
+            }
+            ArgumentExpr::Arena { id, data_store, .. } => matches!(
+                data_store.get_node(*id),
+                Some(AstNodeData::BinaryOp { op_id, .. })
+                    if data_store.resolve_ast_string(*op_id) == ","
+            ),
+        }
+    }
+
+    fn ast_kind(&self) -> Result<ArgumentKind, ExcelError> {
+        use crate::engine::arena::AstNodeData;
+        Ok(match &self.expr {
+            ArgumentExpr::Ast(node) => match &node.node_type {
+                ASTNodeType::Reference { .. } => ArgumentKind::Cells,
+                ASTNodeType::Array(_) | ASTNodeType::Literal(LiteralValue::Array(_)) => {
+                    ArgumentKind::Array
+                }
+                ASTNodeType::Function { .. }
+                | ASTNodeType::BinaryOp { .. }
+                | ASTNodeType::UnaryOp { .. } => ArgumentKind::Computed,
+                _ => ArgumentKind::Value,
+            },
+            ArgumentExpr::Arena { id, data_store, .. } => {
+                let node = data_store.get_node(*id).ok_or_else(|| {
+                    ExcelError::new(ExcelErrorKind::Value).with_message("Missing AST node")
+                })?;
+                match node {
+                    AstNodeData::Reference { .. } => ArgumentKind::Cells,
+                    AstNodeData::Array { .. } => ArgumentKind::Array,
+                    AstNodeData::Function { .. }
+                    | AstNodeData::BinaryOp { .. }
+                    | AstNodeData::UnaryOp { .. } => ArgumentKind::Computed,
+                    AstNodeData::Literal(vref) => match data_store.retrieve_value(*vref) {
+                        LiteralValue::Array(_) => ArgumentKind::Array,
+                        _ => ArgumentKind::Value,
+                    },
+                }
+            }
+        })
     }
 
     /// Evaluate this argument and expose the result as a `RangeView`: computed arrays (`B1:B4>0`,
@@ -874,8 +1179,8 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     /// - Array literal: evaluate each element lazily per cell
     /// - Scalar/other expressions: a single value
     pub fn lazy_values_owned(
-        &'a self,
-    ) -> Result<Box<dyn Iterator<Item = LiteralValue> + 'a>, ExcelError> {
+        &self,
+    ) -> Result<Box<dyn Iterator<Item = LiteralValue> + '_>, ExcelError> {
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Reference { .. } => {
@@ -925,7 +1230,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                         rows,
                         r: 0,
                         c: 0,
-                        interp: self.interp,
+                        interp: &self.interp,
                     };
                     Ok(Box::new(it))
                 }
@@ -989,7 +1294,7 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
                         let it = ArenaArrayEvalIter {
                             elements,
                             idx: 0,
-                            interp: self.interp,
+                            interp: &self.interp,
                             data_store,
                             sheet_registry,
                         };
@@ -1062,6 +1367,11 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     /// This argument as one end of a range, for a function that hands its own argument on as
     /// one (`A1:IF(x,B1,B2)`).
     pub(crate) fn as_range_end(&self) -> Result<ReferenceType, ExcelError> {
+        if let Some(call) = self.call_of_cells() {
+            return self
+                .interp
+                .range_end_of_call(call.function.as_ref(), &call.args);
+        }
         match &self.expr {
             ArgumentExpr::Ast(node) => self.interp.range_end_of_ast(node),
             ArgumentExpr::Arena {
@@ -1074,9 +1384,23 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         }
     }
 
+    /// The cells this argument names, whether it is a reference, a function that answers with one
+    /// (`INDEX(A1:A9,3)`) or a function that hands one of its own arguments on (`IF(x,A1:A9)`,
+    /// `XLOOKUP(x,A1:A9,B1:B9)`): for `ROW`, `CELL`, `ISFORMULA` and the others that ask where a
+    /// cell stands rather than what it holds.
+    pub fn as_named_cells(&self) -> Result<ReferenceType, ExcelError> {
+        self.as_reference_or_eval()
+            .or_else(|e| self.as_range_end().map_err(|_| e))
+    }
+
     /// Returns a `ReferenceType` if this argument is a reference or a function that
     /// can yield a reference via `eval_reference`. Materializes no values.
     pub fn as_reference_or_eval(&self) -> Result<ReferenceType, ExcelError> {
+        if let Some(call) = self.call_of_cells() {
+            return self
+                .interp
+                .reference_of_call(call.function.as_ref(), &call.args);
+        }
         match &self.expr {
             ArgumentExpr::Ast(node) => match &node.node_type {
                 ASTNodeType::Reference { reference, .. } => {

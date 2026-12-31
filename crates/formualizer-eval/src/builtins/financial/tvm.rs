@@ -1,14 +1,18 @@
 //! Time Value of Money functions: PMT, PV, FV, NPV, NPER, RATE, IPMT, PPMT, XNPV, XIRR, DOLLARDE, DOLLARFR
 
+use super::super::utils::{coerce_num_for, toolpak_num_for};
 use crate::args::ArgSchema;
 use crate::function::Function;
-use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
+use crate::traits::{ArgumentHandle, CalcValue, FunctionContext, ListArgument};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
 fn coerce_num(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
-    let v = arg.value()?.into_literal();
-    coerce_literal_num(&v)
+    coerce_num_for(arg, &arg.value()?.into_literal())
+}
+
+fn toolpak_num(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
+    toolpak_num_for(arg, &arg.value()?.into_literal())
 }
 
 fn coerce_literal_num(v: &LiteralValue) -> Result<f64, ExcelError> {
@@ -20,6 +24,38 @@ fn coerce_literal_num(v: &LiteralValue) -> Result<f64, ExcelError> {
         LiteralValue::Error(e) => Err(e.clone()),
         _ => Err(ExcelError::new_value()),
     }
+}
+
+/// The argument's one value, the first of an array's.
+fn first_value(arg: &ArgumentHandle) -> Result<LiteralValue, ExcelError> {
+    Ok(match arg.value()?.into_literal() {
+        LiteralValue::Array(rows) => rows
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap_or(LiteralValue::Empty),
+        value => value,
+    })
+}
+
+/// The cash flows `IRR` and `MIRR` read: the numbers of the cells or the array. Text, logicals and
+/// blank cells are passed over, so they take no period.
+fn cash_flows(arg: &ArgumentHandle) -> Result<Vec<f64>, ExcelError> {
+    let view = match arg.list_argument()? {
+        ListArgument::Cells(view) | ListArgument::Array(view) => view,
+        ListArgument::Value(v) => return Ok(coerce_num_for(arg, &v).into_iter().collect()),
+    };
+    let mut flows = Vec::new();
+    view.for_each_cell(&mut |v| {
+        match v {
+            LiteralValue::Number(n) => flows.push(*n),
+            LiteralValue::Int(i) => flows.push(*i as f64),
+            LiteralValue::Error(e) => return Err(e.clone()),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(flows)
 }
 
 /// Calculates the constant payment amount for a fixed-rate annuity or loan.
@@ -122,7 +158,12 @@ impl Function for PmtFn {
             // With type adjustment for beginning of period
             let factor = (1.0 + rate).powf(nper);
             let type_adj = if pmt_type != 0 { 1.0 + rate } else { 1.0 };
-            -(rate * (pv * factor + fv)) / ((factor - 1.0) * type_adj)
+            if factor.is_infinite() {
+                // So many periods that the payment is the interest alone.
+                -(rate * pv) / type_adj
+            } else {
+                -(rate * (pv * factor + fv)) / ((factor - 1.0) * type_adj)
+            }
         };
 
         Ok(CalcValue::Scalar(LiteralValue::Number(pmt)))
@@ -378,8 +419,16 @@ impl Function for NpvFn {
     }
     fn arg_schema(&self) -> &'static [ArgSchema] {
         use std::sync::LazyLock;
-        static SCHEMA: LazyLock<Vec<ArgSchema>> =
-            LazyLock::new(|| vec![ArgSchema::number_lenient_scalar(), ArgSchema::any()]);
+        static SCHEMA: LazyLock<Vec<ArgSchema>> = LazyLock::new(|| {
+            vec![
+                ArgSchema::number_lenient_scalar(),
+                // Every argument past the rate is one more payment, or several.
+                ArgSchema {
+                    repeating: Some(1),
+                    ..ArgSchema::any()
+                },
+            ]
+        });
         &SCHEMA[..]
     }
     fn eval<'a, 'b, 'c>(
@@ -388,45 +437,31 @@ impl Function for NpvFn {
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
         let rate = coerce_num(&args[0])?;
+        if rate == -1.0 {
+            return Err(ExcelError::new_div());
+        }
 
         let mut npv = 0.0;
         let mut period = 1;
 
         for arg in &args[1..] {
-            let v = arg.value()?.into_literal();
-            match v {
-                LiteralValue::Number(n) => {
-                    npv += n / (1.0 + rate).powi(period);
-                    period += 1;
-                }
-                LiteralValue::Int(i) => {
-                    npv += (i as f64) / (1.0 + rate).powi(period);
-                    period += 1;
-                }
-                LiteralValue::Error(e) => {
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            match cell {
-                                LiteralValue::Number(n) => {
-                                    npv += n / (1.0 + rate).powi(period);
-                                    period += 1;
-                                }
-                                LiteralValue::Int(i) => {
-                                    npv += (i as f64) / (1.0 + rate).powi(period);
-                                    period += 1;
-                                }
-                                LiteralValue::Error(e) => {
-                                    return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
-                                }
-                                _ => {} // Skip non-numeric values
-                            }
+            let mut payment = |n: f64| {
+                npv += n / (1.0 + rate).powi(period);
+                period += 1;
+            };
+            match arg.list_argument()? {
+                ListArgument::Value(v) => payment(coerce_num_for(arg, &v)?),
+                // Text, a logical and a blank among the cells are no payment and take no period.
+                ListArgument::Cells(view) | ListArgument::Array(view) => view
+                    .for_each_filled_cell(&mut |cell| {
+                        match cell {
+                            LiteralValue::Number(n) => payment(*n),
+                            LiteralValue::Int(i) => payment(*i as f64),
+                            LiteralValue::Error(e) => return Err(e.clone()),
+                            _ => {}
                         }
-                    }
-                }
-                _ => {} // Skip non-numeric values
+                        Ok(())
+                    })?,
             }
         }
 
@@ -694,7 +729,7 @@ impl Function for RateFn {
 ///   period accrues on the balance left after the previous payment, i.e.
 ///   `(FV(rate, per − 2, pmt, pv, 1) − pmt) · rate`.
 ///
-/// This is the same schedule `cumulative_schedule` walks for `CUMIPMT` / `CUMPRINC`, so
+/// This is the same schedule `cumulative_schedule` totals for `CUMIPMT` / `CUMPRINC`, so
 /// `IPMT(…, per, …) == CUMIPMT(…, per, per, …)` for either timing.
 fn payment_and_interest(
     rate: f64,
@@ -819,7 +854,8 @@ impl Function for IpmtFn {
             0
         };
 
-        if per < 1.0 || per > nper {
+        // A period counts up to where the one after the last would begin.
+        if per < 1.0 || per >= nper + 1.0 {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));
@@ -916,7 +952,8 @@ impl Function for PpmtFn {
             0
         };
 
-        if per < 1.0 || per > nper {
+        // A period counts up to where the one after the last would begin.
+        if per < 1.0 || per >= nper + 1.0 {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));
@@ -991,8 +1028,8 @@ impl Function for EffectFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let nominal_rate = coerce_num(&args[0])?;
-        let npery = coerce_num(&args[1])?.trunc() as i32;
+        let nominal_rate = toolpak_num(&args[0])?;
+        let npery = toolpak_num(&args[1])?.trunc() as i32;
 
         // Validation
         if nominal_rate <= 0.0 || npery < 1 {
@@ -1070,8 +1107,8 @@ impl Function for NominalFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let effect_rate = coerce_num(&args[0])?;
-        let npery = coerce_num(&args[1])?.trunc() as i32;
+        let effect_rate = toolpak_num(&args[0])?;
+        let npery = toolpak_num(&args[1])?.trunc() as i32;
 
         // Validation
         if effect_rate <= 0.0 || npery < 1 {
@@ -1321,41 +1358,7 @@ impl Function for IrrFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        // Collect cash flows
-        let mut cashflows = Vec::new();
-        let val = args[0].value()?;
-        match val {
-            CalcValue::Scalar(lit) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = coerce_literal_num(&cell) {
-                                cashflows.push(n);
-                            }
-                        }
-                    }
-                }
-                other => cashflows.push(coerce_literal_num(&other)?),
-            },
-            CalcValue::Range(range) => {
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = coerce_literal_num(&cell) {
-                            cashflows.push(n);
-                        }
-                    }
-                }
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
-        }
+        let cashflows = cash_flows(&args[0])?;
 
         if cashflows.len() < 2 {
             return Ok(CalcValue::Scalar(
@@ -1364,11 +1367,16 @@ impl Function for IrrFn {
         }
 
         // Initial guess
-        let guess = if args.len() > 1 {
-            coerce_num(&args[1])?
-        } else {
-            0.1
+        let guess = match args.get(1) {
+            Some(guess) if !guess.is_skipped() => coerce_num_for(guess, &first_value(guess)?)?,
+            _ => 0.1,
         };
+        // No rate loses more than everything.
+        if guess <= -1.0 {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(
+                ExcelError::new_value(),
+            )));
+        }
 
         match irr_solve(&cashflows, guess) {
             Some(rate) => Ok(CalcValue::Scalar(LiteralValue::Number(rate))),
@@ -1445,48 +1453,14 @@ impl Function for MirrFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        // Collect cash flows
-        let mut cashflows = Vec::new();
-        let val = args[0].value()?;
-        match val {
-            CalcValue::Scalar(lit) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = coerce_literal_num(&cell) {
-                                cashflows.push(n);
-                            }
-                        }
-                    }
-                }
-                other => cashflows.push(coerce_literal_num(&other)?),
-            },
-            CalcValue::Range(range) => {
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = coerce_literal_num(&cell) {
-                            cashflows.push(n);
-                        }
-                    }
-                }
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
-        }
+        let cashflows = cash_flows(&args[0])?;
 
         let finance_rate = coerce_num(&args[1])?;
         let reinvest_rate = coerce_num(&args[2])?;
 
         if cashflows.len() < 2 {
             return Ok(CalcValue::Scalar(
-                LiteralValue::Error(ExcelError::new_num()),
+                LiteralValue::Error(ExcelError::new_div()),
             ));
         }
 
@@ -1517,38 +1491,75 @@ impl Function for MirrFn {
     }
 }
 
-/// Walk an amortization schedule in Excel's sign convention (positive `pv` is a loan, so the
-/// payment, interest and principal are all negative) and total the interest and principal
-/// components over the inclusive `start..=end` window. `pay_type` 1 pays at the start of each
-/// period: period 1 carries no interest and the level payment is the annuity-due amount.
+/// The interest and the principal `CUMIPMT` and `CUMPRINC` total, from their six arguments.
+///
+/// A fractional window holds the periods that lie wholly in it: from 1.5 to 2.9 only the second, from
+/// 2.5 to 2.9 none, which is 0. `nper` keeps its fraction, as in `PMT`.
+fn cumulative_window(args: &[ArgumentHandle<'_, '_>]) -> Result<(f64, f64), ExcelError> {
+    let rate = toolpak_num(&args[0])?;
+    let nper = toolpak_num(&args[1])?;
+    let pv = toolpak_num(&args[2])?;
+    let start = toolpak_num(&args[3])?;
+    let end = toolpak_num(&args[4])?;
+    let pay_type = toolpak_num(&args[5])?;
+    if rate <= 0.0
+        || pv <= 0.0
+        || start < 1.0
+        || end < start
+        || end > nper
+        || (pay_type != 0.0 && pay_type != 1.0)
+    {
+        return Err(ExcelError::new_num());
+    }
+    let totals = cumulative_schedule(rate, nper, pv, start.ceil(), end.floor(), pay_type == 1.0);
+    // A loan that `PMT` has no payment for: `(1 + rate)^nper` is past any number.
+    if !(nper * rate.ln_1p()).exp().is_finite() || !(totals.0.is_finite() && totals.1.is_finite()) {
+        return Err(ExcelError::new_num());
+    }
+    Ok(totals)
+}
+
+/// The most periods whose interest is added up one by one.
+const PERIODS_ADDED: f64 = 1_000.0;
+
+/// The interest and the principal paid over the periods `start..=end` of a level-payment loan, in
+/// Excel's signs (both negative for a positive `pv`). `due` pays at the start of each period, and
+/// its first payment is all principal.
+///
+/// With `g = 1 + rate`, payment `k` of `nper` is `g^(k-nper-1)` parts principal and the rest
+/// interest. The principal is the sum of those parts in closed form, and so is the interest of a
+/// long window, as what the payments leave; of a short one the interest is added up, which keeps
+/// its digits where nearly all of a payment is principal. Powers are taken as
+/// `exp_m1(k ln_1p(rate))`, which keeps the digits of a small rate. Excel gives these sums to the
+/// last digit or two. A walk through the balances does not: once `g^nper` is large, an early
+/// payment's principal is lost against the balance.
 fn cumulative_schedule(
     rate: f64,
-    nper: i32,
+    nper: f64,
     pv: f64,
-    start: i32,
-    end: i32,
-    pay_type: i32,
+    start: f64,
+    end: f64,
+    due: bool,
 ) -> (f64, f64) {
-    let pow = (1.0 + rate).powi(nper);
-    let pmt = -pv * rate * pow / ((1.0 + rate * pay_type as f64) * (pow - 1.0));
-
-    let mut cum_int = 0.0;
-    let mut cum_princ = 0.0;
-    let mut balance = pv;
-    for period in 1..=end {
-        let interest = if pay_type == 1 && period == 1 {
-            0.0
-        } else {
-            -balance * rate
-        };
-        let principal = pmt - interest;
-        if period >= start {
-            cum_int += interest;
-            cum_princ += principal;
-        }
-        balance += principal;
+    if end < start {
+        return (0.0, 0.0);
     }
-    (cum_int, cum_princ)
+    let growth = rate.ln_1p();
+    // `g^k - 1`.
+    let grown = |k: f64| (k * growth).exp_m1();
+    let payment = pv * rate / (if due { 1.0 + rate } else { 1.0 } * grown(-nper));
+    let first = if due && start == 1.0 { 1.0 } else { 0.0 };
+    let from = start + first;
+    let count = end - from + 1.0;
+    let principal = -((end - nper) * growth).exp() * grown(-count) / rate;
+    let interest = if count <= PERIODS_ADDED {
+        (0..count as u32)
+            .map(|k| -grown(from + f64::from(k) - nper - 1.0))
+            .sum()
+    } else {
+        count - principal
+    };
+    (payment * interest, payment * (first + principal))
 }
 
 /// Returns cumulative interest paid between two inclusive payment periods.
@@ -1578,7 +1589,7 @@ fn cumulative_schedule(
 ///   - CUMPRINC
 /// faq:
 ///   - q: "Are `start_period` and `end_period` inclusive in `CUMIPMT`?"
-///     a: "Yes. Both bounds are inclusive and interpreted as 1-based periods after truncation to integers."
+///     a: "Yes. Both bounds are inclusive and counted from 1. A fractional window holds the periods that lie wholly in it."
 /// ```
 #[derive(Debug)]
 pub struct CumipmtFn;
@@ -1619,28 +1630,7 @@ impl Function for CumipmtFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let rate = coerce_num(&args[0])?;
-        let nper = coerce_num(&args[1])?.trunc() as i32;
-        let pv = coerce_num(&args[2])?;
-        let start = coerce_num(&args[3])?.trunc() as i32;
-        let end = coerce_num(&args[4])?.trunc() as i32;
-        let pay_type = coerce_num(&args[5])?.trunc() as i32;
-
-        // Validation
-        if rate <= 0.0
-            || nper <= 0
-            || pv <= 0.0
-            || start < 1
-            || end < start
-            || end > nper
-            || (pay_type != 0 && pay_type != 1)
-        {
-            return Ok(CalcValue::Scalar(
-                LiteralValue::Error(ExcelError::new_num()),
-            ));
-        }
-
-        let (cum_int, _) = cumulative_schedule(rate, nper, pv, start, end, pay_type);
+        let (cum_int, _) = cumulative_window(args)?;
         Ok(CalcValue::Scalar(LiteralValue::Number(cum_int)))
     }
 }
@@ -1713,28 +1703,7 @@ impl Function for CumprincFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let rate = coerce_num(&args[0])?;
-        let nper = coerce_num(&args[1])?.trunc() as i32;
-        let pv = coerce_num(&args[2])?;
-        let start = coerce_num(&args[3])?.trunc() as i32;
-        let end = coerce_num(&args[4])?.trunc() as i32;
-        let pay_type = coerce_num(&args[5])?.trunc() as i32;
-
-        // Validation
-        if rate <= 0.0
-            || nper <= 0
-            || pv <= 0.0
-            || start < 1
-            || end < start
-            || end > nper
-            || (pay_type != 0 && pay_type != 1)
-        {
-            return Ok(CalcValue::Scalar(
-                LiteralValue::Error(ExcelError::new_num()),
-            ));
-        }
-
-        let (_, cum_princ) = cumulative_schedule(rate, nper, pv, start, end, pay_type);
+        let (_, cum_princ) = cumulative_window(args)?;
         Ok(CalcValue::Scalar(LiteralValue::Number(cum_princ)))
     }
 }
@@ -1804,78 +1773,25 @@ impl Function for XnpvFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let rate = coerce_num(&args[0])?;
+        let rate = toolpak_num(&args[0])?;
 
-        // Collect values
-        let mut values = Vec::new();
-        let val = args[1].value()?;
-        match val {
-            CalcValue::Scalar(lit) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = coerce_literal_num(&cell) {
-                                values.push(n);
-                            }
-                        }
+        // A dated flow has to be a number, and so has its date: text, a logical or a blank among
+        // them is `#NUM!`, unlike in `XIRR`.
+        let numbers = |arg: &ArgumentHandle<'a, 'b>| -> Result<Vec<f64>, ExcelError> {
+            items(arg)?
+                .iter()
+                .map(|v| match v {
+                    LiteralValue::Text(_) | LiteralValue::Boolean(_) | LiteralValue::Empty => {
+                        Err(ExcelError::new_num())
                     }
-                }
-                other => values.push(coerce_literal_num(&other)?),
-            },
-            CalcValue::Range(range) => {
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = coerce_literal_num(&cell) {
-                            values.push(n);
-                        }
-                    }
-                }
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
-        }
-
-        // Collect dates
-        let mut dates = Vec::new();
-        let date_val = args[2].value()?;
-        match date_val {
-            CalcValue::Scalar(lit) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = coerce_literal_num(&cell) {
-                                dates.push(n);
-                            }
-                        }
-                    }
-                }
-                other => dates.push(coerce_literal_num(&other)?),
-            },
-            CalcValue::Range(range) => {
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = coerce_literal_num(&cell) {
-                            dates.push(n);
-                        }
-                    }
-                }
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
+                    v => coerce_literal_num(v),
+                })
+                .collect()
+        };
+        let values = numbers(&args[1])?;
+        let dates = whole_days(numbers(&args[2])?)?;
+        if rate <= 0.0 {
+            return Err(ExcelError::new_num());
         }
 
         // Validate that values and dates have the same length
@@ -1896,6 +1812,38 @@ impl Function for XnpvFn {
         }
 
         Ok(CalcValue::Scalar(LiteralValue::Number(xnpv)))
+    }
+}
+
+/// Every item of an argument, row by row, the blank cells among them.
+fn items(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<LiteralValue>, ExcelError> {
+    let rows = match arg.value()? {
+        CalcValue::Scalar(LiteralValue::Array(rows)) => rows,
+        // One blank cell on its own is 0.
+        CalcValue::Scalar(LiteralValue::Empty) => vec![vec![LiteralValue::Number(0.0)]],
+        CalcValue::Scalar(value) => vec![vec![value]],
+        CalcValue::Range(view) => view.owned_rows()?,
+        CalcValue::Callable(_) => {
+            return Err(
+                ExcelError::new(ExcelErrorKind::Calc).with_message("LAMBDA value must be invoked")
+            );
+        }
+    };
+    rows.into_iter()
+        .flatten()
+        .map(|v| match v {
+            LiteralValue::Error(e) => Err(e),
+            v => Ok(v),
+        })
+        .collect()
+}
+
+/// The dates of `XIRR` and `XNPV`: cut to whole days, none before the first (`#NUM!`).
+fn whole_days(dates: Vec<f64>) -> Result<Vec<f64>, ExcelError> {
+    let days: Vec<f64> = dates.iter().map(|d| d.trunc()).collect();
+    match days.first() {
+        Some(first) if days.iter().any(|d| d < first) => Err(ExcelError::new_num()),
+        _ => Ok(days),
     }
 }
 
@@ -1998,77 +1946,16 @@ impl Function for XirrFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        // Collect values
-        let mut values = Vec::new();
-        let val = args[0].value()?;
-        match val {
-            CalcValue::Scalar(lit) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = coerce_literal_num(&cell) {
-                                values.push(n);
-                            }
-                        }
-                    }
-                }
-                other => values.push(coerce_literal_num(&other)?),
-            },
-            CalcValue::Range(range) => {
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = coerce_literal_num(&cell) {
-                            values.push(n);
-                        }
-                    }
-                }
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
-        }
-
-        // Collect dates
-        let mut dates = Vec::new();
-        let date_val = args[1].value()?;
-        match date_val {
-            CalcValue::Scalar(lit) => match lit {
-                LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                LiteralValue::Array(arr) => {
-                    for row in arr {
-                        for cell in row {
-                            if let Ok(n) = coerce_literal_num(&cell) {
-                                dates.push(n);
-                            }
-                        }
-                    }
-                }
-                other => dates.push(coerce_literal_num(&other)?),
-            },
-            CalcValue::Range(range) => {
-                let (rows, cols) = range.dims();
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cell = range.get_cell(r, c);
-                        if let Ok(n) = coerce_literal_num(&cell) {
-                            dates.push(n);
-                        }
-                    }
-                }
-            }
-            CalcValue::Callable(_) => {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new(ExcelErrorKind::Calc)
-                        .with_message("LAMBDA value must be invoked"),
-                )));
-            }
-        }
+        // Every flow and every date is read as a number: text that is one counts, a blank is 0 and
+        // anything else is `#VALUE!`.
+        let numbers = |arg: &ArgumentHandle<'a, 'b>| -> Result<Vec<f64>, ExcelError> {
+            items(arg)?
+                .iter()
+                .map(|v| toolpak_num_for(arg, v))
+                .collect()
+        };
+        let values = numbers(&args[0])?;
+        let dates = whole_days(numbers(&args[1])?)?;
 
         // Validate
         if values.len() != dates.len() || values.len() < 2 {
@@ -2088,7 +1975,7 @@ impl Function for XirrFn {
 
         // Initial guess
         let guess = if args.len() > 2 {
-            coerce_num(&args[2])?
+            toolpak_num(&args[2])?
         } else {
             0.1
         };
@@ -2190,11 +2077,15 @@ impl Function for DollardeFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let fractional_dollar = coerce_num(&args[0])?;
-        let fraction = coerce_num(&args[1])?.trunc() as i32;
+        let fractional_dollar = toolpak_num(&args[0])?;
+        let fraction = toolpak_num(&args[1])?.trunc() as i32;
 
-        // Validate fraction
-        if fraction < 1 {
+        if fraction == 0 {
+            return Ok(CalcValue::Scalar(
+                LiteralValue::Error(ExcelError::new_div()),
+            ));
+        }
+        if fraction < 0 {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));
@@ -2212,7 +2103,14 @@ impl Function for DollardeFn {
         let multiplier = 10_f64.powi(digits);
 
         // The fractional part is scaled by the multiplier, then divided by the fraction
-        let numerator = (fractional_part * multiplier).round();
+        // (`DOLLARDE(1.02,2)` is 1.1: two tenths of a half). What the subtraction above left past
+        // the ninth decimal is no part of it.
+        let scaled = fractional_part * multiplier;
+        let numerator = if (scaled - scaled.round()).abs() < 1e-9 {
+            scaled.round()
+        } else {
+            scaled
+        };
         let decimal_fraction = numerator / fraction as f64;
 
         let result = sign * (integer_part + decimal_fraction);
@@ -2282,11 +2180,15 @@ impl Function for DollarfrFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let decimal_dollar = coerce_num(&args[0])?;
-        let fraction = coerce_num(&args[1])?.trunc() as i32;
+        let decimal_dollar = toolpak_num(&args[0])?;
+        let fraction = toolpak_num(&args[1])?.trunc() as i32;
 
-        // Validate fraction
-        if fraction < 1 {
+        if fraction == 0 {
+            return Ok(CalcValue::Scalar(
+                LiteralValue::Error(ExcelError::new_div()),
+            ));
+        }
+        if fraction < 0 {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));
@@ -2571,7 +2473,7 @@ impl Function for FvscheduleFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let principal = coerce_num(&args[0])?;
+        let principal = toolpak_num(&args[0])?;
 
         fn schedule_rate(v: &LiteralValue) -> Result<f64, ExcelError> {
             match v {

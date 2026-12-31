@@ -132,7 +132,8 @@ impl Function for ValueFn {
 /// # Remarks
 /// - The decimal separator defaults to `.`.
 /// - The group separator defaults to `,`.
-/// - Percent suffixes are supported and scale the result by 100 per suffix.
+/// - Each percent sign at the end divides the result by 100.
+/// - Spaces are ignored, empty text is 0, and what is left reads as `VALUE` reads it.
 ///
 /// ```yaml,sandbox
 /// title: "Parse with explicit separators"
@@ -185,7 +186,7 @@ impl Function for NumberValueFn {
     fn eval<'a, 'b, 'c>(
         &self,
         args: &'c [ArgumentHandle<'a, 'b>],
-        _ctx: &dyn FunctionContext<'b>,
+        ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         if args.is_empty() || args.len() > 3 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -194,50 +195,29 @@ impl Function for NumberValueFn {
         }
 
         let text = to_text(&args[0])?;
-        let decimal_sep = if args.len() >= 2 {
-            to_text(&args[1])?
-        } else {
-            ".".to_string()
+        // Only the first character of a separator counts; an empty one is an error.
+        let separator = |index: usize, default: char| match args.get(index) {
+            Some(argument) => to_text(argument).map(|text| text.chars().next()),
+            None => Ok(Some(default)),
         };
-        let group_sep = if args.len() >= 3 {
-            to_text(&args[2])?
-        } else {
-            ",".to_string()
+        // A call that names the comma as its decimal separator leaves the point to the groups.
+        let decimal = separator(1, '.')?;
+        let group = separator(2, if decimal == Some(',') { '.' } else { ',' })?;
+        let number = match (decimal, group) {
+            (Some(decimal), Some(group)) => crate::coercion::parse_number_value(
+                &text,
+                decimal,
+                group,
+                ctx.clock(),
+                ctx.date_system(),
+            ),
+            _ => None,
         };
-
-        if decimal_sep.is_empty() || decimal_sep == group_sep {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let mut trimmed = text.trim();
-        let mut pct_count = 0u32;
-        while let Some(prefix) = trimmed.strip_suffix('%') {
-            trimmed = prefix.trim_end();
-            pct_count += 1;
-        }
-        if trimmed.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let cleaned = trimmed.replace(&group_sep, "").replace(&decimal_sep, ".");
-        if cleaned.matches('.').count() > 1 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_value(),
-            )));
-        }
-
-        let Ok(mut n) = cleaned.parse::<f64>() else {
+        let Some(n) = number else {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_value(),
             )));
         };
-        for _ in 0..pct_count {
-            n /= 100.0;
-        }
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(n)))
     }
@@ -252,10 +232,8 @@ pub struct TextFn;
 ///
 /// # Remarks
 /// - Requires exactly two arguments: value and format text.
-/// - Numeric text is parsed before formatting. Text that is *clearly* non-numeric (no
-///   digits) is returned unchanged (e.g. `=TEXT("abc","00")` -> `"abc"`), matching Excel.
-///   Digit-bearing text that is not a plain number (dates, currency, fractions, or
-///   locale-ambiguous values like `"1.234,56"`) still returns `#VALUE!` for now.
+/// - Text that `VALUE` reads as a number, a date or a time is formatted as that number; any other
+///   text is returned unchanged (`=TEXT("abc","00")` -> `"abc"`), as in Excel.
 /// - Error inputs are propagated unchanged.
 /// - Supported patterns are intentionally limited compared with full Excel formatting.
 ///
@@ -328,19 +306,9 @@ impl Function for TextFn {
                 match crate::coercion::parse_numeric_text_with_clock(&t, &ctx.locale(), ctx.clock())
                 {
                     Some(n) => n,
-                    None => {
-                        // Excel returns the text argument unchanged only when it is
-                        // *clearly* non-numeric (e.g. =TEXT("abc","00") -> "abc"). Digit-bearing
-                        // text the shared coercion did not accept (a mixed fraction like
-                        // "1 1/2", locale-ambiguous "1.234,56") is something Excel might still
-                        // coerce, so it stays #VALUE! rather than passing through unformatted.
-                        if t.chars().any(|c| c.is_ascii_digit()) {
-                            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                                ExcelError::new_value(),
-                            )));
-                        }
-                        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(t)));
-                    }
+                    // Text that is no number comes back as it is, whatever is in it
+                    // (`TEXT("12%%","0.00")` is `12%%`).
+                    None => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(t))),
                 }
             }
             // Booleans are not numbers to TEXT: Excel returns them as the text "TRUE"/"FALSE"
@@ -590,14 +558,11 @@ mod tests {
     }
 
     #[test]
-    fn text_clearly_non_numeric_text_passes_through() {
-        // Excel returns the text argument unchanged when it is *clearly* not a
-        // number (no digits): =TEXT("abc","00") -> "abc" (not #VALUE!). A numeric
-        // format does not coerce arbitrary letters.
+    fn text_that_is_no_number_passes_through() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(TextFn));
         let ctx = wb.interpreter();
         let f = ctx.context.get_function("", "TEXT").unwrap();
-        for input in ["abc", "N/A", "hello world"] {
+        for input in ["abc", "N/A", "hello world", "10-", "1.234,56", "12%%", "1a"] {
             let v = lit(LiteralValue::Text(input.into()));
             let fmt = lit(LiteralValue::Text("00".into()));
             let out = f
@@ -619,12 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn text_digit_bearing_text_still_errors() {
-        // Digit-bearing text goes through the shared VALUE()/operator coercion: "3-1" and
-        // "1/2" are Excel dates in the current year and format as their serial. Text that
-        // coercion rejects but that Excel might still read as a number (a dangling sign,
-        // the locale-ambiguous "1.234,56") stays #VALUE! rather than passing through
-        // unformatted.
+    fn date_text_is_formatted_as_its_serial() {
         let wb = TestWorkbook::new().with_function(std::sync::Arc::new(TextFn));
         let ctx = wb.interpreter();
         let f = ctx.context.get_function("", "TEXT").unwrap();
@@ -649,27 +609,6 @@ mod tests {
                 other => {
                     panic!("expected a formatted serial for TEXT({input:?},\"0\"), got {other:?}")
                 }
-            }
-        }
-        // "$5" is numeric text in Excel (TEXT("$5","00") → "05"); these are not
-        for input in ["10-", "1.234,56"] {
-            let v = lit(LiteralValue::Text(input.into()));
-            let fmt = lit(LiteralValue::Text("00".into()));
-            let out = f
-                .dispatch(
-                    &[
-                        ArgumentHandle::new(&v, &ctx),
-                        ArgumentHandle::new(&fmt, &ctx),
-                    ],
-                    &ctx.function_context(None),
-                )
-                .unwrap()
-                .into_literal();
-            match out {
-                LiteralValue::Error(e) => {
-                    assert_eq!(e.to_string(), "#VALUE!", "TEXT({input:?},\"00\")")
-                }
-                other => panic!("expected #VALUE! for TEXT({input:?},\"00\"), got {other:?}"),
             }
         }
     }

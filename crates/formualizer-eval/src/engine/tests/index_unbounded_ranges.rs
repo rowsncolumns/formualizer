@@ -143,15 +143,15 @@ fn index_whole_column_below_the_data_is_blank() {
     engine
         .set_cell_formula("Sheet1", 1, 4, parse("=INDEX(B:B,5,1)").unwrap())
         .unwrap();
-    // Negative index is always #REF!.
+    // A negative index is #VALUE!, as in Excel.
     engine
         .set_cell_formula("Sheet1", 2, 4, parse("=INDEX(B:B,-1,1)").unwrap())
         .unwrap();
     engine.evaluate_all().unwrap();
     assert_number(&engine, "Sheet1", 1, 4, 0.0);
     match engine.get_cell_value("Sheet1", 2, 4) {
-        Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Ref),
-        other => panic!("Sheet1!R2C4: expected #REF!, got {other:?}"),
+        Some(LiteralValue::Error(e)) => assert_eq!(e.kind, ExcelErrorKind::Value),
+        other => panic!("Sheet1!R2C4: expected #VALUE!, got {other:?}"),
     }
 }
 
