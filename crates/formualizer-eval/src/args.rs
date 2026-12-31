@@ -325,7 +325,7 @@ pub fn unescape_wildcards(s: &str) -> String {
 }
 
 pub fn validate_and_prepare<'a, 'b>(
-    args: &'a [ArgumentHandle<'a, 'b>],
+    args: &'a [ArgumentHandle<'_, 'b>],
     schema: &[ArgSchema],
     options: ValidationOptions,
 ) -> Result<PreparedArgs<'a>, ExcelError> {

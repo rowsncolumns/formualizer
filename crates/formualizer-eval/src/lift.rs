@@ -56,6 +56,25 @@ pub(crate) fn materialize_value(value: CalcValue<'_>) -> Result<Lifted, ExcelErr
     })
 }
 
+/// [`materialize_value`] for one more operand beside those of the shapes `held`, which this one's
+/// joins when it is an array. Refused before its cells are copied when they are all too many to
+/// hold at once.
+fn materialize_beside(value: CalcValue<'_>, held: &mut Vec<Shape>) -> Result<Lifted, ExcelError> {
+    let shape = match &value {
+        CalcValue::Range(range) => Some(range.dims()).filter(|&shape| shape != (1, 1)),
+        CalcValue::Scalar(_) | CalcValue::Callable(_) => None,
+    };
+    if let Some(shape) = shape {
+        held.push(shape);
+        check_held(held, target_shape(held))?;
+    }
+    let lifted = materialize_value(value)?;
+    if let (None, Lifted::Array(_, shape)) = (shape, &lifted) {
+        held.push(*shape);
+    }
+    Ok(lifted)
+}
+
 /// Excel's operator/function broadcasting: a dimension of 1 stretches; otherwise the
 /// result takes the larger extent and cells a shorter operand does not reach become `#N/A`.
 pub(crate) fn target_shape(shapes: &[Shape]) -> Shape {
@@ -92,16 +111,16 @@ pub(crate) fn lift_array_arguments<'a, 'b>(
     eval: &dyn for<'x> Fn(&[ArgumentHandle<'x, 'b>]) -> Result<CalcValue<'b>, ExcelError>,
 ) -> Result<Option<CalcValue<'b>>, ExcelError> {
     let mut arrays: Vec<(usize, Vec<Vec<LiteralValue>>, Shape)> = Vec::new();
+    let mut shapes: Vec<Shape> = Vec::new();
     for &pos in positions {
         let Some(arg) = args.get(pos) else { continue };
-        if let Lifted::Array(rows, shape) = materialize(arg)? {
+        if let Lifted::Array(rows, shape) = materialize_beside(arg.value()?, &mut shapes)? {
             arrays.push((pos, rows, shape));
         }
     }
     if arrays.is_empty() {
         return Ok(None);
     }
-    let shapes: Vec<Shape> = arrays.iter().map(|(_, _, s)| *s).collect();
     let (rows, cols) = target_shape(&shapes);
     check_held(&shapes, (rows, cols))?;
     let interp = args[0].interp();
@@ -121,7 +140,7 @@ pub(crate) fn lift_array_arguments<'a, 'b>(
                 .enumerate()
                 .map(
                     |(k, h)| match arrays.iter().position(|(pos, _, _)| *pos == k) {
-                        Some(idx) => ArgumentHandle::new(&nodes[idx], interp),
+                        Some(idx) => ArgumentHandle::new(&nodes[idx], interp.clone()),
                         None => h.rebound(),
                     },
                 )
@@ -158,11 +177,7 @@ pub(crate) fn lift_elementwise<'a, 'b, 'c, F: Function + ?Sized>(
     let mut lifted = Vec::with_capacity(args.len());
     let mut shapes = Vec::new();
     for arg in args {
-        let l = materialize(arg)?;
-        if let Lifted::Array(_, shape) = &l {
-            shapes.push(*shape);
-        }
-        lifted.push(l);
+        lifted.push(materialize_beside(arg.value()?, &mut shapes)?);
     }
     if shapes.is_empty() {
         return Ok(None);
@@ -187,7 +202,7 @@ pub(crate) fn lift_elementwise<'a, 'b, 'c, F: Function + ?Sized>(
                 .collect();
             let handles: Vec<ArgumentHandle<'_, 'b>> = nodes
                 .iter()
-                .map(|n| ArgumentHandle::new(n, interp))
+                .map(|n| ArgumentHandle::new(n, interp.clone()))
                 .collect();
             let cell = match fun.eval(&handles, ctx) {
                 Ok(cv) => match cv.into_literal() {
@@ -224,8 +239,8 @@ enum Place {
     EachOfList,
     /// `f`: one answer for each item of a list; a range is its first cell.
     EachOrFirstCell,
-    /// `c`: a column (row) number of the table in the argument before it. One answer for each,
-    /// and `#REF!` for the whole call when one of them is not in the table.
+    /// `c`: a column (row) number of the table in the argument before it. One answer for each, and
+    /// one error for the whole call when one of them is not in the table.
     LineOfTable,
 }
 
@@ -335,6 +350,7 @@ pub(crate) fn lift_places<'a, 'b, F: Function + ?Sized>(
     };
     let mut each: Vec<(usize, Vec<Vec<LiteralValue>>, Shape)> = Vec::new();
     let mut first: Vec<(usize, LiteralValue)> = Vec::new();
+    let mut shapes: Vec<Shape> = Vec::new();
     for (index, arg) in args.iter().enumerate() {
         let place = place(kinds, index);
         if place == Place::Whole || arg.is_skipped() || arg.is_open_ended() {
@@ -345,24 +361,32 @@ pub(crate) fn lift_places<'a, 'b, F: Function + ?Sized>(
             // The function's to answer, in its own order.
             Err(_) => return Ok(None),
         };
-        let Lifted::Array(rows, shape) = materialize_value(value)? else {
+        if let CalcValue::Range(range) = &value
+            && range.dims() != (1, 1)
+            && arg.holds_cells()
+        {
+            match place {
+                Place::EachOrFirstCell => {
+                    first.push((index, range.get_cell(0, 0)));
+                    continue;
+                }
+                Place::EachOfList => return refused(ExcelErrorKind::Value),
+                _ => {}
+            }
+        }
+        let Lifted::Array(rows, shape) = materialize_beside(value, &mut shapes)? else {
             continue;
         };
-        let cells =
-            matches!(place, Place::EachOfList | Place::EachOrFirstCell) && arg.holds_cells();
-        match place {
-            Place::EachOrFirstCell if cells => first.push((index, pick(&rows, shape, 0, 0))),
-            Place::EachOfList if cells => return refused(ExcelErrorKind::Value),
-            Place::LineOfTable if !lines_are_in_the_table(fun.name(), args, &rows) => {
-                return refused(ExcelErrorKind::Ref);
-            }
-            _ => each.push((index, rows, shape)),
+        if place == Place::LineOfTable
+            && let Some(kind) = line_not_in_the_table(fun.name(), args, &rows)
+        {
+            return refused(kind);
         }
+        each.push((index, rows, shape));
     }
     if each.is_empty() && first.is_empty() {
         return Ok(None);
     }
-    let shapes: Vec<Shape> = each.iter().map(|(_, _, shape)| *shape).collect();
     let (rows, cols) = target_shape(&shapes);
     check_held(&shapes, (rows, cols))?;
     let interp = args[0].interp();
@@ -384,7 +408,7 @@ pub(crate) fn lift_places<'a, 'b, F: Function + ?Sized>(
             .enumerate()
             .map(
                 |(index, arg)| match nodes.iter().find(|(at, _)| *at == index) {
-                    Some((_, node)) => ArgumentHandle::new(node, interp),
+                    Some((_, node)) => ArgumentHandle::new(node, interp.clone()),
                     None => arg.rebound_with_its_value(),
                 },
             )
@@ -438,22 +462,22 @@ fn aggregates_by_rank(args: &[ArgumentHandle<'_, '_>]) -> bool {
         .is_ok_and(|number| (14.0..20.0).contains(&number))
 }
 
-/// Whether every item is a number no greater than the table of `VLOOKUP` (`HLOOKUP`) has
-/// columns (rows). One below 1 is its own item's `#VALUE!`.
-fn lines_are_in_the_table(
+/// The error of the first item that is no column of the table of `VLOOKUP` (row, of `HLOOKUP`):
+/// `#VALUE!` below 1, `#REF!` past the table's last. One such item answers for the whole call.
+fn line_not_in_the_table(
     name: &str,
     args: &[ArgumentHandle<'_, '_>],
     items: &[Vec<LiteralValue>],
-) -> bool {
-    let Some(Ok(table)) = args.get(1).map(|table| table.range_view_unread()) else {
-        return true;
-    };
+) -> Option<ExcelErrorKind> {
+    let table = args.get(1)?.range_view_unread().ok()?;
     let (rows, columns) = table.dims();
     let lines = if name == "HLOOKUP" { rows } else { columns };
-    items.iter().flatten().all(|item| match item {
-        LiteralValue::Error(_) => true,
-        item => args[0]
-            .lenient_number(item)
-            .is_ok_and(|n| n.trunc() <= lines as f64),
+    items.iter().flatten().find_map(|item| match item {
+        LiteralValue::Error(_) => None,
+        item => match args[0].lenient_number(item) {
+            Ok(line) if line.trunc() > lines as f64 => Some(ExcelErrorKind::Ref),
+            Ok(line) if line >= 1.0 => None,
+            _ => Some(ExcelErrorKind::Value),
+        },
     })
 }

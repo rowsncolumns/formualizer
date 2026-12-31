@@ -86,8 +86,8 @@ pub(crate) fn logical_arg(arg: &crate::traits::ArgumentHandle<'_, '_>) -> Result
 }
 
 /// Get a single numeric argument, with count and error checks.
-pub fn unary_numeric_arg<'a, 'b>(
-    args: &'a [crate::traits::ArgumentHandle<'a, 'b>],
+pub fn unary_numeric_arg(
+    args: &[crate::traits::ArgumentHandle<'_, '_>],
 ) -> Result<f64, ExcelError> {
     if args.len() != 1 {
         return Err(ExcelError::new_value()
@@ -101,8 +101,8 @@ pub fn unary_numeric_arg<'a, 'b>(
 }
 
 /// Get two numeric arguments, with count and error checks.
-pub fn binary_numeric_args<'a, 'b>(
-    args: &'a [crate::traits::ArgumentHandle<'a, 'b>],
+pub fn binary_numeric_args(
+    args: &[crate::traits::ArgumentHandle<'_, '_>],
 ) -> Result<(f64, f64), ExcelError> {
     if args.len() != 2 {
         return Err(ExcelError::new_value()
@@ -133,8 +133,8 @@ fn calc_from_literal<'b>(
     }
 }
 
-pub fn unary_numeric_elementwise<'a, 'b, F>(
-    args: &'a [crate::traits::ArgumentHandle<'a, 'b>],
+pub fn unary_numeric_elementwise<'b, F>(
+    args: &[crate::traits::ArgumentHandle<'_, 'b>],
     ctx: &dyn crate::traits::FunctionContext<'b>,
     mut f: F,
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError>
@@ -226,8 +226,8 @@ where
     Ok(calc_from_literal(f(x)?, ctx.date_system()))
 }
 
-pub fn binary_numeric_elementwise<'a, 'b, F>(
-    args: &'a [crate::traits::ArgumentHandle<'a, 'b>],
+pub fn binary_numeric_elementwise<'b, F>(
+    args: &[crate::traits::ArgumentHandle<'_, 'b>],
     ctx: &dyn crate::traits::FunctionContext<'b>,
     mut f: F,
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError>
@@ -349,8 +349,8 @@ where
 /// rather than fetched cell-by-cell, so large-sheet ranges stay O(n). Elements
 /// are handed to the closure by reference — no per-element clones — so the
 /// closure runs ~400k times on a full-column range without allocator churn.
-pub fn lift_elementwise<'a, 'b, F>(
-    args: &'a [crate::traits::ArgumentHandle<'a, 'b>],
+pub fn lift_elementwise<'b, F>(
+    args: &[crate::traits::ArgumentHandle<'_, 'b>],
     ctx: &dyn crate::traits::FunctionContext<'b>,
     mut f: F,
 ) -> Result<crate::traits::CalcValue<'b>, ExcelError>

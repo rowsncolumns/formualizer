@@ -406,7 +406,8 @@ impl Fit {
 
 fn number(n: f64) -> LiteralValue {
     if n.is_finite() {
-        LiteralValue::Number(n)
+        // A slope of nothing comes out as -0, which would show its sign.
+        LiteralValue::Number(n + 0.0)
     } else {
         LiteralValue::Error(ExcelError::new_num())
     }

@@ -4,7 +4,9 @@ use crate::function_contract::{
     FunctionDependencyContract,
 };
 use crate::interpreter::{LocalBinding, LocalEnv};
-use crate::traits::{ArgumentHandle, CalcValue, CustomCallable, FunctionContext};
+use crate::traits::{
+    ArgumentHandle, CalcValue, CustomCallable, FunctionContext, differs_in_a_cell,
+};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::{ASTNode, ASTNodeType, ReferenceType};
 use std::cell::Cell;
@@ -211,8 +213,8 @@ impl Function for LetFn {
             ));
         }
 
-        match let_env(args)? {
-            Ok(env) => args[args.len() - 1].value_with_env(env),
+        match let_body(args)? {
+            Ok(body) => body.value(),
             Err(e) => Ok(CalcValue::Scalar(LiteralValue::Error(e))),
         }
     }
@@ -225,18 +227,25 @@ impl Function for LetFn {
         if args.len() < 3 || args.len().is_multiple_of(2) {
             return None;
         }
-        Some(match let_env(args) {
-            Ok(Ok(env)) => args[args.len() - 1].as_range_end_with_env(env),
+        Some(match let_body(args) {
+            Ok(Ok(body)) => body.as_range_end(),
             Ok(Err(e)) | Err(e) => Err(e),
         })
     }
 }
 
-/// The names a `LET` gives its body; the inner error is the `LET`'s own answer.
-fn let_env(args: &[ArgumentHandle<'_, '_>]) -> Result<Result<LocalEnv, ExcelError>, ExcelError> {
-    let mut env: LocalEnv = args[0].current_env();
-    for pair_idx in (0..args.len() - 1).step_by(2) {
-        let name = match local_name_from_ast(args[pair_idx].ast()) {
+/// The last argument of a `LET` under the names the others give it, worked out once however often
+/// it is asked for; the inner error is the `LET`'s own answer.
+fn let_body<'c, 'a, 'b>(
+    args: &'c [ArgumentHandle<'a, 'b>],
+) -> Result<Result<&'c ArgumentHandle<'a, 'b>, ExcelError>, ExcelError> {
+    let (body, pairs) = args.split_last().ok_or_else(ExcelError::new_value)?;
+    if let Some(body) = body.scoped() {
+        return Ok(Ok(body));
+    }
+    let mut env: LocalEnv = body.current_env();
+    for pair in pairs.chunks_exact(2) {
+        let name = match local_name_from_ast(pair[0].ast()) {
             Ok(name) => name,
             Err(e) => return Ok(Err(e)),
         };
@@ -244,21 +253,21 @@ fn let_env(args: &[ArgumentHandle<'_, '_>]) -> Result<Result<LocalEnv, ExcelErro
         // A reference expression binds the reference itself, so the name keeps
         // Excel's reference semantics in the body (`MATCH(5,p,0)`, `ROWS(p)`,
         // `OFFSET(p,1,0)`); anything else binds its value.
-        let binding = match args[pair_idx + 1].reference_with_env(env.clone()) {
+        let given = pair[1].in_scope(env.clone());
+        let binding = match given.reference_to_bind() {
             Ok(reference) => LocalBinding::Reference(reference),
-            Err(_) => match args[pair_idx + 1].value_with_env(env.clone())? {
+            Err(_) => {
+                let value = given.value()?;
                 // A cell `IF`, `XLOOKUP` … hands on: text and logicals read differently there.
-                CalcValue::Scalar(
-                    LiteralValue::Text(_) | LiteralValue::Boolean(_) | LiteralValue::Empty,
-                ) if let Ok(cell) = args[pair_idx + 1].as_range_end_with_env(env.clone()) => {
-                    LocalBinding::Reference(cell)
+                match differs_in_a_cell(&value).then(|| given.as_range_end()) {
+                    Some(Ok(cell)) => LocalBinding::Reference(cell),
+                    _ => binding_from_calc_value(value),
                 }
-                value => binding_from_calc_value(value),
-            },
+            }
         };
         env = env.with_binding(&name, binding);
     }
-    Ok(Ok(env))
+    Ok(Ok(body.in_scope(env)))
 }
 
 #[derive(Clone)]
@@ -729,7 +738,7 @@ impl Function for ImmediateCallFn {
         for arg in passed {
             values.push(arg.value()?);
         }
-        callable.invoke_with(callee.interp(), values)
+        callable.invoke_with(&callee.interp(), values)
     }
 }
 

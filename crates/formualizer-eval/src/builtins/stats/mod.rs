@@ -6705,8 +6705,8 @@ impl Function for ZTestFn {
         // z = (mean - x) / (sigma / sqrt(n))
         let z = (mean - x) / (sigma / n.sqrt());
 
-        // P-value = 1 - NORM.S.DIST(z, TRUE)
-        let p_value = 1.0 - std_norm_cdf(z);
+        // 1 - NORM.S.DIST(z, TRUE), from its own side: under 1E-16 it is lost beside the 1.
+        let p_value = std_norm_cdf(-z);
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             p_value,

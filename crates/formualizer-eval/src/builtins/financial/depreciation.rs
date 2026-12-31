@@ -770,7 +770,7 @@ fn amordegrc(a: &AmortizationArgs) -> f64 {
     // A whole first year leaves no part of one for the end.
     let periods = if whole_year { life } else { life + 1.0 };
     for period in 1..=a.period {
-        let last_but_one = periods - (period + 1) as f64 == 2.0;
+        let last_but_one = periods - (f64::from(period) + 1.0) == 2.0;
         taken = if book_value < a.salvage {
             0.0
         } else if last_but_one {
