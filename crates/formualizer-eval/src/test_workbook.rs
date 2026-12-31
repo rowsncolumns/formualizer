@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::engine::range_view::RangeView;
 use crate::function::Function;
 use crate::traits::{
-    EvaluationContext, FunctionProvider, NamedRangeResolver, Range, RangeResolver,
-    ReferenceResolver, Resolver, SourceResolver, Table, TableResolver,
+    CellAnswer, CellAsk, EvaluationContext, FunctionProvider, NamedRangeResolver, Range,
+    RangeResolver, ReferenceResolver, Resolver, SourceResolver, Table, TableResolver,
 };
 use formualizer_common::{ExcelError, LiteralValue, parse_a1_1based};
 use formualizer_parse::{
@@ -31,8 +31,9 @@ pub struct TestWorkbook {
     fns: HashMap<(String, String), Arc<dyn Function>>,
     aliases: HashMap<(String, String), (String, String)>,
     planning_revision: Option<Arc<std::sync::atomic::AtomicU64>>,
-    /// Number format codes by (sheet, row, col), 1-based (`EvaluationContext::cell_number_format`).
-    number_formats: HashMap<(String, u32, u32), String>,
+    /// What it answers about its cells, by (sheet, row, col), 1-based
+    /// (`EvaluationContext::about_cell`).
+    about_cells: HashMap<(String, u32, u32, CellAsk), CellAnswer>,
 }
 
 impl Default for TestWorkbook {
@@ -44,7 +45,7 @@ impl Default for TestWorkbook {
             fns: HashMap::new(),
             aliases: HashMap::new(),
             planning_revision: Some(Arc::new(std::sync::atomic::AtomicU64::new(0))),
-            number_formats: HashMap::new(),
+            about_cells: HashMap::new(),
         }
     }
 }
@@ -89,16 +90,16 @@ impl TestWorkbook {
         self
     }
 
-    /// Give a cell a number format code (`"0.00%"`), 1-based.
-    pub fn with_number_format<S: Into<String>, F: Into<String>>(
+    /// Have it answer `ask` about a cell, 1-based.
+    pub fn with_answer_about<S: Into<String>>(
         mut self,
         sheet: S,
-        row: u32,
-        col: u32,
-        format: F,
+        (row, col): (u32, u32),
+        ask: CellAsk,
+        answer: CellAnswer,
     ) -> Self {
-        self.number_formats
-            .insert((sheet.into(), row, col), format.into());
+        self.about_cells
+            .insert((sheet.into(), row, col, ask), answer);
         self
     }
 
@@ -270,9 +271,9 @@ impl EvaluationContext for TestWorkbook {
         None
     }
 
-    fn cell_number_format(&self, sheet: &str, row: u32, col: u32) -> Option<String> {
-        self.number_formats
-            .get(&(sheet.to_string(), row, col))
+    fn about_cell(&self, sheet: &str, row: u32, col: u32, ask: CellAsk) -> Option<CellAnswer> {
+        self.about_cells
+            .get(&(sheet.to_string(), row, col, ask))
             .cloned()
     }
 

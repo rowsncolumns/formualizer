@@ -1881,6 +1881,50 @@ pub trait FunctionProvider: Send + Sync {
     }
 }
 
+/// What a function asks the host about a cell beside its value: `CELL` asks how it looks, and a
+/// function that reads an object standing over cells (a PivotTable) asks for that object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CellAsk {
+    /// The number format code (`"0.00%"`, `"m/d/yyyy"`, `"$#,##0_);[Red]($#,##0)"`), as Excel
+    /// stores it. No answer is General.
+    NumberFormat,
+    /// How wide its column is. No answer is Excel's own default width.
+    Width,
+    /// Whether it is locked. No answer is locked, as a cell is until somebody unlocks it.
+    Locked,
+    /// How it is aligned across. No answer is General.
+    Alignment,
+    /// The object that stands over it or over any other cell of the rectangle to `last`, a row and
+    /// a column. No answer is none.
+    Object { last: (u32, u32) },
+}
+
+/// The host's answer to a [`CellAsk`].
+#[derive(Clone, Debug)]
+pub enum CellAnswer {
+    NumberFormat(String),
+    Width {
+        /// In characters of the default font; 0 for a hidden column.
+        characters: f64,
+        /// Whether the column has the width a column of its sheet has by default.
+        is_default: bool,
+    },
+    Locked(bool),
+    Alignment(CellAlignment),
+    /// Whatever the host and its own functions agree on.
+    Object(Arc<dyn Any + Send + Sync>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellAlignment {
+    /// To the left, or to both sides.
+    Left,
+    /// In the middle of the cell, or of several.
+    Center,
+    Right,
+    Fill,
+}
+
 pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
     /// Get access to the shared thread pool for parallel evaluation
     /// Returns None if parallel evaluation is disabled or unavailable
@@ -1985,10 +2029,9 @@ pub trait EvaluationContext: Resolver + FunctionProvider + SourceResolver {
         None
     }
 
-    /// The number format code of a cell (`"0.00%"`, `"m/d/yyyy"`, `"$#,##0_);[Red]($#,##0)"`), as
-    /// Excel stores it; `row` / `col` are 1-based. `None` when the cell is General or the host
-    /// keeps no formats. `CELL("format" | "color" | "parentheses", ref)` read it.
-    fn cell_number_format(&self, _sheet: &str, _row: u32, _col: u32) -> Option<String> {
+    /// What the host answers `ask` about a cell; `row` / `col` are 1-based. `None` where it keeps
+    /// no such thing, or the cell has what a cell has by default.
+    fn about_cell(&self, _sheet: &str, _row: u32, _col: u32, _ask: CellAsk) -> Option<CellAnswer> {
         None
     }
 
@@ -2252,9 +2295,15 @@ pub trait FunctionContext<'ctx> {
         self.sheet_index_by_name(self.current_sheet())
     }
 
-    /// The number format code of a cell (1-based; `None` sheet = the formula's own sheet). See
-    /// [`EvaluationContext::cell_number_format`].
-    fn cell_number_format(&self, _sheet: Option<&str>, _row: u32, _col: u32) -> Option<String> {
+    /// What the host answers `ask` about a cell (1-based; `None` sheet = the formula's own sheet).
+    /// See [`EvaluationContext::about_cell`].
+    fn about_cell(
+        &self,
+        _sheet: Option<&str>,
+        _row: u32,
+        _col: u32,
+        _ask: CellAsk,
+    ) -> Option<CellAnswer> {
         None
     }
 
@@ -2428,9 +2477,15 @@ impl<'a> FunctionContext<'a> for DefaultFunctionContext<'a> {
         self.base.workbook_identity()
     }
 
-    fn cell_number_format(&self, sheet: Option<&str>, row: u32, col: u32) -> Option<String> {
+    fn about_cell(
+        &self,
+        sheet: Option<&str>,
+        row: u32,
+        col: u32,
+        ask: CellAsk,
+    ) -> Option<CellAnswer> {
         self.base
-            .cell_number_format(sheet.unwrap_or(self.current_sheet), row, col)
+            .about_cell(sheet.unwrap_or(self.current_sheet), row, col, ask)
     }
 
     fn sheet_index_by_name(&self, sheet: &str) -> Option<usize> {

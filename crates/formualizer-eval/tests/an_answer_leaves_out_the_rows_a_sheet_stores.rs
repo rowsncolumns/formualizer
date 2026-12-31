@@ -54,8 +54,7 @@ fn shown(v: Option<LiteralValue>) -> String {
 }
 
 /// Every function whose answer once followed the stored rows, with `SUMIFS`, `AVERAGEIFS`,
-/// `VLOOKUP` and `HLOOKUP` beside them, each with the answer it has in Excel (the four of
-/// `FORECAST.ETS` with the one they have here where no row is missing).
+/// `VLOOKUP` and `HLOOKUP` beside them, each with the answer it has in Excel.
 const ANSWERS: &[(&str, &str)] = &[
     ("COUNTBLANK(H7:H11)", "5"),
     ("COUNTBLANK(F3:G11)", "12"),
@@ -93,8 +92,8 @@ const ANSWERS: &[(&str, &str)] = &[
     ("SUMXMY2(Sheet2!B1:B9,F3:F11)", "14"),
     ("FORECAST.ETS(8,Sheet2!B1:B9,F3:F11)", "16"),
     ("FORECAST.ETS.CONFINT(8,Sheet2!B1:B9,F3:F11)", "0"),
-    ("FORECAST.ETS.SEASONALITY(Sheet2!B1:B9,F3:F11)", "1"),
-    ("FORECAST.ETS.STAT(Sheet2!B1:B9,F3:F11,1)", "0.1"),
+    ("FORECAST.ETS.SEASONALITY(Sheet2!B1:B9,F3:F11)", "0"),
+    ("FORECAST.ETS.STAT(Sheet2!B1:B9,F3:F11,1)", "0.9"),
 ];
 
 /// Each question before and after a formula lower on the sheet is calculated, in one workbook:

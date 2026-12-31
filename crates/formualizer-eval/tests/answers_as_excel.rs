@@ -11,6 +11,10 @@
 //!   `LOOKUP` and `SWITCH`, over cells of every type. A share of some 9,000 asked. They read the
 //!   cells of [`keys_of_every_type`]. A formula after `each: ` is asked for its items and its size:
 //!   `1|#/1x2` is 1 and an error in one row and two columns.
+//! - `forecasts_answer_as_excel.tsv`: the `FORECAST.ETS` family, over arguments of every kind,
+//!   timelines of days, months, quarters and years with points missing and doubled, and histories
+//!   with and without a season. A share of some 13,900 asked, of those answered alike: which season
+//!   a history has when none is named is not always Excel's here.
 
 use formualizer_common::LiteralValue;
 use formualizer_eval::engine::{Engine, EvalConfig};
@@ -113,4 +117,11 @@ fn parts_of_a_loan_and_the_far_tails_of_the_normal_distribution() {
 fn lookups_over_cells_of_every_type() {
     let near = |excel: f64| 1e-9 * excel.abs().max(1.0);
     assert_answers_as_excel(include_str!("lookups_answer_as_excel.tsv"), near);
+}
+
+#[test]
+fn forecasts_over_every_kind_of_history() {
+    // Excel's quantile of the normal distribution, in `FORECAST.ETS.CONFINT`, is right to about this.
+    let near = |excel: f64| 1e-7 * excel.abs().max(1e-6);
+    assert_answers_as_excel(include_str!("forecasts_answer_as_excel.tsv"), near);
 }
