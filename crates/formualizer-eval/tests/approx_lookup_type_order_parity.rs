@@ -6,8 +6,8 @@
 //! every number is smaller than every text, every text smaller than every logical. A value is
 //! looked for among those of its own type: the others are passed over, so
 //! `MATCH("1",{1;2;3},1)` and `VLOOKUP(TRUE,{1,"a";2,"b"},2,TRUE)` are `#N/A` and
-//! `MATCH(5,{TRUE;2;3},1)` is 3. Only `XLOOKUP` and `XMATCH` with search mode 2 or -2 go by the
-//! order across the types, as Excel's saved answer in Apache POI's `xlookup.xlsx` shows. Exact
+//! `MATCH(5,{TRUE;2;3},1)` is 3. `XLOOKUP` and `XMATCH` alone go by the order across the types, in
+//! every search mode (Excel for Mac 16.118; `tests/lookups_answer_as_excel.tsv`). Exact
 //! match (`0` / `FALSE`) is untouched.
 //!
 //! Seed grid (1-based): A1:A10 = 1..10 · C1:C4 = 1,2,"a","c" · D1:D4 = "w","x","y","z".
@@ -139,8 +139,8 @@ fn xlookup_xmatch_approximate_modes_follow_the_same_order() {
     assert_na("=XLOOKUP(\"zz\",{1;2;\"a\"},{\"x\";\"y\";\"z\"},,1,2)");
     assert_num("=XMATCH(\"z\",{1;2;3},-1,2)", 3.0);
     assert_num("=XMATCH(5,{3;2;1},-1,-2)", 1.0);
-    // Search modes 1 and -1 read every cell and pass over the other types.
-    assert_na("=XLOOKUP(\"1\",{1;2;3},{\"a\";\"b\";\"c\"},,-1)");
+    // Search modes 1 and -1, which need no order, have the types in it as well.
+    assert_text("=XLOOKUP(\"1\",{1;2;3},{\"a\";\"b\";\"c\"},,-1)", "c");
     assert_na("=XLOOKUP(1,{TRUE;2;3},{\"a\";\"b\";\"c\"},,-1)");
     assert_num("=XMATCH(\"b\",{1;2;\"a\";\"c\"},-1)", 3.0);
     assert_num("=XMATCH(\"b\",{1;2;\"a\";\"c\"},1)", 4.0);

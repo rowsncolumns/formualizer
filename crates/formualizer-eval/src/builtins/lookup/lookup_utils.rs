@@ -81,8 +81,8 @@ pub fn sort_ordering(a: &LiteralValue, b: &LiteralValue, ascending: bool) -> std
     }
 }
 
-/// Excel's APPROXIMATE-match comparator (`MATCH(…,1|-1)`, `VLOOKUP`/`HLOOKUP(…,TRUE)`, `LOOKUP`,
-/// `XLOOKUP`/`XMATCH` match_mode ±1) — spreadsheet#939 Z-08. The documented sort order of a
+/// Excel's APPROXIMATE-match comparator (`MATCH(…,1|-1)`, `VLOOKUP`/`HLOOKUP(…,TRUE)`, `LOOKUP`) —
+/// spreadsheet#939 Z-08. The documented sort order of a
 /// range_lookup column is `…, -1, 0, 1, …, A–Z, FALSE, TRUE`: values compare by TYPE first
 /// (numbers < text < logicals < errors), then within the type exactly like `cmp_for_sort`, with NO
 /// cross-type coercion — `TRUE` is not 1 and `"1"` is not 1, so `MATCH("1",{1;2;3},1)` is 3 (the text
@@ -174,9 +174,12 @@ impl<'a> PreparedLookupMatcher<'a> {
                 let folded_candidate = candidate_text.to_lowercase();
                 compiled.matches_folded(&folded_candidate)
             }
-            _ => cmp_for_lookup(self.needle, candidate)
-                .map(|o| o == 0)
-                .unwrap_or(false),
+            (Some(_), _) => false,
+            (None, _) => {
+                sort_type_rank(self.needle) == sort_type_rank(candidate)
+                    && (matches!(candidate, LiteralValue::Empty)
+                        || cmp_for_lookup(self.needle, candidate) == Some(0))
+            }
         }
     }
 }
@@ -420,7 +423,7 @@ pub fn find_exact_index(
 
 /// Find index of exact (or wildcard) match in a 1D RangeView; returns first match (Excel semantics).
 /// Supports both single-column (vertical) and single-row (horizontal) views. Only a blank needle
-/// matches a blank cell here (see [`blank_needle_as_zero`] and [`blank_for_zero`]).
+/// matches a blank cell here (see [`blank_needle_as_zero`]).
 pub fn find_exact_index_in_view(
     view: &RangeView<'_>,
     needle: &LiteralValue,
@@ -445,16 +448,6 @@ pub fn find_exact_index_in_view(
         LiteralValue::Error(e) => Err(e.clone()),
         _ => Ok(None),
     }
-}
-
-/// What `XLOOKUP` and `XMATCH` look for when no cell equals `needle`: a blank cell, for a 0.
-pub(crate) fn blank_for_zero(needle: &LiteralValue) -> Option<LiteralValue> {
-    let zero = match needle {
-        LiteralValue::Number(n) => n.abs() < 1e-12,
-        LiteralValue::Int(i) => *i == 0,
-        _ => false,
-    };
-    zero.then_some(LiteralValue::Empty)
 }
 
 fn find_exact_number_in_view(

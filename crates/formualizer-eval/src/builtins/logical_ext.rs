@@ -572,8 +572,10 @@ impl Function for SwitchFn {
                 Ok(value) => value.into_literal(),
                 Err(e) => return Some(Err(e)),
             };
-            if switch_values_equal(&expression, &candidate) {
-                return Some(pair[1].as_range_end());
+            match switch_matches(&args[0], &expression, &candidate) {
+                Ok(true) => return Some(pair[1].as_range_end()),
+                Ok(false) => {}
+                Err(e) => return Some(Err(e)),
             }
         }
         default.map(ArgumentHandle::as_range_end)
@@ -611,7 +613,7 @@ impl Function for SwitchFn {
                 Lifted::Scalar(candidate) => candidate,
                 Lifted::Array(..) => return switch_each_item(args),
             };
-            if switch_values_equal(&expr, &candidate) {
+            if switch_matches(&args[0], &expr, &candidate)? {
                 return chunk[1].value();
             }
         }
@@ -636,7 +638,7 @@ fn switch_each_item<'b>(
         let pairs = rest.chunks_exact(2);
         let default = pairs.remainder().first();
         for pair in pairs {
-            if switch_values_equal(expr, &pair[0]) {
+            if switch_matches(&args[0], expr, &pair[0])? {
                 return Ok(pair[1].clone());
             }
         }
@@ -686,17 +688,30 @@ fn each_item<'b>(
     )))
 }
 
-fn switch_values_equal(a: &LiteralValue, b: &LiteralValue) -> bool {
-    match (a, b) {
-        (LiteralValue::Number(x), LiteralValue::Number(y)) => (x - y).abs() < 1e-12,
-        (LiteralValue::Int(x), LiteralValue::Int(y)) => x == y,
-        (LiteralValue::Number(x), LiteralValue::Int(y)) => (x - *y as f64).abs() < 1e-12,
-        (LiteralValue::Int(x), LiteralValue::Number(y)) => (*x as f64 - y).abs() < 1e-12,
+/// Whether `SWITCH` takes `value` for its expression: as `=` does, numbers to 15 digits and text
+/// whatever its case, but for a blank, which is 0 and neither `""` nor `FALSE`. An error among the
+/// values up to the one that matches is the answer.
+fn switch_matches(
+    arg: &ArgumentHandle<'_, '_>,
+    expr: &LiteralValue,
+    value: &LiteralValue,
+) -> Result<bool, ExcelError> {
+    let number = |v: &LiteralValue| match v {
+        LiteralValue::Empty => Some(0.0),
+        LiteralValue::Boolean(_) | LiteralValue::Text(_) => None,
+        v => v
+            .as_serial_number()
+            .map(crate::coercion::to_excel_precision),
+    };
+    Ok(match (expr, value) {
+        (_, LiteralValue::Error(e)) => return Err(e.clone()),
         (LiteralValue::Boolean(x), LiteralValue::Boolean(y)) => x == y,
-        (LiteralValue::Text(x), LiteralValue::Text(y)) => x.eq_ignore_ascii_case(y),
-        (LiteralValue::Empty, LiteralValue::Empty) => true,
-        _ => false,
-    }
+        (LiteralValue::Text(x), LiteralValue::Text(y)) => {
+            let locale = arg.interp().context.locale();
+            locale.fold_case_invariant(x) == locale.fold_case_invariant(y)
+        }
+        (x, y) => number(x).is_some_and(|x| number(y) == Some(x)),
+    })
 }
 
 pub fn register_builtins() {

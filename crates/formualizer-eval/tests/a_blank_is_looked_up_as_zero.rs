@@ -2,8 +2,8 @@
 //!
 //! Excel reads a blank lookup value of `MATCH`, `VLOOKUP` and `HLOOKUP` as 0, and in their exact
 //! match no lookup value ever finds a blank cell: a blank looked up in blanks is `#N/A`.
-//! `XLOOKUP` and `XMATCH` have a rule of their own: a blank lookup value finds the first blank
-//! cell, and so does a 0 when no cell holds one.
+//! `XLOOKUP` and `XMATCH` have a rule of their own: a blank lookup value finds a blank cell, and a
+//! 0 finds none.
 //!
 //! Each question is asked eight times over a short range and over one long enough to be
 //! indexed (the index is built from the fourth question on), and every answer has to be the same.
@@ -143,12 +143,12 @@ fn xlookup_and_xmatch_keep_their_own_rule() {
         ("=XMATCH(E1,{C})", "#N/A"),
         ("=XLOOKUP(E1,{C},{C})", "#N/A"),
         ("=XMATCH(E1,{C},0,-1)", "#N/A"),
-        // A 0 finds a 0 before it finds a blank.
         ("=XMATCH(0,{B})", "3"),
         ("=XLOOKUP(0,{B},{C})", "3"),
-        ("=XMATCH(0,{A})", "1"),
-        ("=XLOOKUP(0,{A},{C})", "1"),
-        ("=XLOOKUP(0,{ROW A},{ROW C})", "1"),
+        ("=XMATCH(0,{A})", "#N/A"),
+        ("=XMATCH(0,{A},0,-1)", "#N/A"),
+        ("=XLOOKUP(0,{A},{C})", "#N/A"),
+        ("=XLOOKUP(0,{ROW A},{ROW C})", "#N/A"),
     ]);
 }
 

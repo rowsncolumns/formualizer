@@ -1,6 +1,6 @@
 //! The cells a search in order looks at, and where it ends: `MATCH` with 1 or -1, `VLOOKUP` and
-//! `HLOOKUP` with TRUE, `LOOKUP`, and `XLOOKUP` and `XMATCH` for the next smaller or the next
-//! larger item.
+//! `HLOOKUP` with TRUE and `LOOKUP`. `XLOOKUP` and `XMATCH` for the next smaller or the next
+//! larger item look at every cell; they ask here for those that hold something.
 //!
 //! Such a search passes over a blank cell and over an error, wherever they stand in the range,
 //! and over a value of another type than the one looked up: a number is looked for among the
@@ -105,9 +105,10 @@ pub struct SearchedLine {
 enum Cells {
     /// Every cell holds a value of this type.
     Each(usize),
-    /// The positions of each type's values. The rest are blank cells and errors.
+    /// The positions of each type's values and of the errors. The rest are blank cells.
     Listed {
         of_type: [Vec<u32>; TYPES],
+        errors: Vec<u32>,
         /// All of them, once a search over every type asked.
         filled: OnceLock<Vec<u32>>,
     },
@@ -117,19 +118,20 @@ impl SearchedLine {
     pub fn of(line: &Line<'_>) -> Result<Self, ExcelError> {
         let len = line.len();
         let mut of_type: [Vec<u32>; TYPES] = Default::default();
-        line.for_each_filled(&mut |at, value| {
-            if let Some(list) = type_of(value) {
-                of_type[list].push(at as u32);
-            }
+        let mut errors = Vec::new();
+        line.for_each_filled(&mut |at, value| match type_of(value) {
+            Some(list) => of_type[list].push(at as u32),
+            None => errors.push(at as u32),
         })?;
         let cells = match of_type.iter().position(|list| list.len() == len) {
             Some(list) => Cells::Each(list),
             None => {
-                for list in &mut of_type {
+                for list in of_type.iter_mut().chain([&mut errors]) {
                     list.shrink_to_fit();
                 }
                 Cells::Listed {
                     of_type,
+                    errors,
                     filled: OnceLock::new(),
                 }
             }
@@ -167,29 +169,60 @@ impl SearchedLine {
         }
     }
 
-    /// The cells with a value of any type, which are in the order numbers, text, logicals.
+    /// Every cell that is not blank, the errors too.
     pub fn filled(&self) -> Candidates<'_> {
-        let positions = match &self.cells {
-            Cells::Each(_) => None,
-            Cells::Listed { of_type, filled } => Some(
-                match of_type
-                    .iter()
-                    .find(|list| list.len() == of_type.iter().map(Vec::len).sum::<usize>())
-                {
-                    Some(only) => only.as_slice(),
-                    None => filled.get_or_init(|| {
-                        let mut all = of_type.concat();
-                        all.sort_unstable();
-                        all
-                    }),
-                },
-            ),
-        };
         Candidates {
             line_len: self.len,
-            positions,
+            positions: self.filled_positions(),
             runs: None,
         }
+    }
+
+    /// `None`: every cell of the line.
+    fn filled_positions(&self) -> Option<&[u32]> {
+        let Cells::Listed {
+            of_type,
+            errors,
+            filled,
+        } = &self.cells
+        else {
+            return None;
+        };
+        let lists = || of_type.iter().chain([errors]);
+        let all = lists().map(Vec::len).sum::<usize>();
+        Some(match lists().find(|list| list.len() == all) {
+            Some(only) => only,
+            None => filled.get_or_init(|| {
+                let mut positions: Vec<u32> = lists().flatten().copied().collect();
+                positions.sort_unstable();
+                positions
+            }),
+        })
+    }
+
+    /// The first blank cell, or the `last`, of `len` cells of which this line is the first ones.
+    pub fn blank_cell(&self, len: usize, last: bool) -> Option<usize> {
+        if last && len > self.len {
+            return Some(len - 1);
+        }
+        let filled = self.filled_positions();
+        let count = filled.map_or(self.len, <[u32]>::len);
+        // How many blank cells stand before the `i`th filled one.
+        let blanks_before = |i: usize| filled.map_or(0, |filled| filled[i] as usize - i);
+        let blanks = if last { self.len - count } else { 1 };
+        // The filled cells with fewer blank cells before them than that stand before the one
+        // looked for.
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = (low + high) / 2;
+            if blanks_before(middle) < blanks {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let at = (low + blanks).checked_sub(1)?;
+        (blanks > 0 && at < len).then_some(at)
     }
 
     /// What it holds, or will once a search over every type asked. The runs are not
@@ -197,9 +230,12 @@ impl SearchedLine {
     fn bytes(&self) -> usize {
         let positions = match &self.cells {
             Cells::Each(_) => 0,
-            Cells::Listed { of_type, .. } => {
-                let types = of_type.iter().filter(|list| !list.is_empty()).count();
-                types.min(2) * of_type.iter().map(Vec::len).sum::<usize>()
+            Cells::Listed {
+                of_type, errors, ..
+            } => {
+                let lists = || of_type.iter().chain([errors]);
+                let types = lists().filter(|list| !list.is_empty()).count();
+                types.min(2) * lists().map(Vec::len).sum::<usize>()
             }
         };
         positions * size_of::<u32>() + size_of::<Self>() + size_of::<LookupIndexKey>()
@@ -218,15 +254,6 @@ pub struct Candidates<'s> {
 const SHORT_RUN: usize = 32;
 
 impl<'s> Candidates<'s> {
-    /// Every cell of a line of `len` cells, the blank ones and the errors too.
-    pub fn every_cell(len: usize) -> Self {
-        Self {
-            line_len: len,
-            positions: None,
-            runs: None,
-        }
-    }
-
     pub fn into_positions(self) -> impl DoubleEndedIterator<Item = usize> + 's {
         let positions = self.positions;
         (0..self.len()).map(move |i| positions.map_or(i, |p| p[i] as usize))
@@ -320,39 +347,6 @@ impl<'s> Candidates<'s> {
             }
         };
         end - 1
-    }
-
-    /// `XLOOKUP` and `XMATCH` with search mode 2, or -2 with `descending`: the cell that equals
-    /// `needle`, or else the next smaller or the next `larger` one. The search ends between two
-    /// cells, and those are the two it can be.
-    pub fn nearest(
-        &self,
-        line: &Line<'_>,
-        needle: &LiteralValue,
-        larger: bool,
-        descending: bool,
-    ) -> Option<usize> {
-        let halved = self.halve(line, |value| {
-            match (cmp_for_approx_lookup(value, needle), descending) {
-                (Ordering::Less, false) | (Ordering::Greater | Ordering::Equal, true) => {
-                    Ordering::Less
-                }
-                _ => Ordering::Greater,
-            }
-        });
-        let Halved::Between(before) = halved else {
-            return None;
-        };
-        let after = Some(before.map_or(0, |i| i + 1)).filter(|&i| i < self.len());
-        // The equal cells stand after the end of an ascending search, before that of a
-        // descending one.
-        let first = if descending { before } else { after };
-        let equal = first.filter(|&i| {
-            cmp_for_approx_lookup(&line.get(self.position(i)), needle) == Ordering::Equal
-        });
-        equal
-            .or(if larger == descending { before } else { after })
-            .map(|i| self.position(i))
     }
 
     /// Halves the line with all its cells, those passed over too: where the middle is one of
@@ -464,16 +458,6 @@ mod tests {
             .unwrap()
             .candidates(&needle)
             .last_up_to(&line, &needle, descending)
-            .map(|at| at + 1)
-    }
-
-    fn nearest(spec: &str, needle: &str, larger: bool, descending: bool) -> Option<usize> {
-        let (values, needle) = (values(spec), values(needle).remove(0));
-        let line = Line::Values(&values);
-        SearchedLine::of(&line)
-            .unwrap()
-            .filled()
-            .nearest(&line, &needle, larger, descending)
             .map(|at| at + 1)
     }
 
@@ -597,34 +581,34 @@ mod tests {
         assert_eq!(matched(broken.trim_end(), "5", false), Some(100));
     }
 
-    /// The first is Excel's own answer, in Apache POI's `xlookup.xlsx`: 46,523 among
-    /// 9700, "xyz", "xyz", 160726, 204100, 510300, the next larger, is the second.
     #[test]
-    fn a_halving_for_the_next_item_ends_between_two_cells() {
-        let mixed = "9700 xyz xyz 160726 204100 510300";
-        assert_eq!(nearest(mixed, "46523", true, false), Some(2));
-        assert_eq!(nearest(mixed, "46523", false, false), Some(1));
-        let up = "0 1 1 3 3 4 _ E 6";
-        for (needle, smaller, larger) in [
-            ("2", Some(3), Some(4)),
-            ("3", Some(4), Some(4)),
-            ("5", Some(6), Some(9)),
-            ("-1", None, Some(1)),
-            ("7", Some(9), None),
+    fn the_first_and_the_last_blank_cell_are_found() {
+        for (cells, first, last) in [
+            ("_", Some(1), Some(1)),
+            ("5", None, None),
+            ("5 E a T", None, None),
+            ("_ 5", Some(1), Some(1)),
+            ("5 _", Some(2), Some(2)),
+            ("_ _ 5 E _ a _ _", Some(1), Some(8)),
+            ("5 _ E _ _ a T", Some(2), Some(5)),
+            ("5 6 _ 7 8", Some(3), Some(3)),
         ] {
-            assert_eq!(nearest(up, needle, false, false), smaller, "{needle}");
-            assert_eq!(nearest(up, needle, true, false), larger, "{needle}");
-        }
-        let down = "6 _ 4 3 3 1 1 0";
-        for (needle, smaller, larger) in [
-            ("2", Some(6), Some(5)),
-            ("3", Some(5), Some(5)),
-            ("5", Some(3), Some(1)),
-            ("-1", None, Some(8)),
-            ("7", Some(1), None),
-        ] {
-            assert_eq!(nearest(down, needle, false, true), smaller, "{needle}");
-            assert_eq!(nearest(down, needle, true, true), larger, "{needle}");
+            let values = values(cells);
+            let line = SearchedLine::of(&Line::Values(&values)).unwrap();
+            let len = values.len();
+            let blank = |len, last| line.blank_cell(len, last).map(|at| at + 1);
+            assert_eq!(
+                (blank(len, false), blank(len, true)),
+                (first, last),
+                "{cells}"
+            );
+            // The blank cells that follow the stored ones of a whole column.
+            let after = (first.or(Some(len + 1)), Some(len + 9));
+            assert_eq!(
+                (blank(len + 9, false), blank(len + 9, true)),
+                after,
+                "{cells}"
+            );
         }
     }
 }

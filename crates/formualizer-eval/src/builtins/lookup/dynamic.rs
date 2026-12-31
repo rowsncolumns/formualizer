@@ -21,13 +21,13 @@
 use super::super::reference_fns::resolve_reference_bounds;
 use super::super::utils::{coerce_num_for, collapse_if_scalar, logical_arg, whole_number_arg};
 use super::lookup_utils::{
-    PreparedLookupMatcher, blank_for_zero, cmp_for_approx_lookup, find_exact_index_in_view,
-    sort_ordering,
+    PreparedLookupMatcher, cmp_for_sort, find_exact_index_in_view, sort_ordering,
 };
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::builtins::info::error_type_number;
 use crate::engine::lookup_index_cache::LookupAxis;
 use crate::engine::range_view::RangeView;
-use crate::engine::searched_line::{Candidates, Line, SearchedLine};
+use crate::engine::searched_line::SearchedLine;
 use crate::function::Function; // FnCaps imported via macro
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
@@ -77,25 +77,6 @@ fn generated_array_too_large(rows: i64, cols: i64) -> Option<ExcelError> {
 
 pub fn super_wildcard_match(pattern: &str, text: &str) -> bool {
     super::lookup_utils::wildcard_pattern_match(pattern, text)
-}
-
-/// Is `arg` a reference whose extent is not fully declared — a whole-row / whole-column range, or a
-/// table / external / 3-D form the range view sizes on its own? Value arguments (array literals,
-/// function results) are fully sized by their view and return `false`.
-fn is_open_ended_reference(arg: &ArgumentHandle<'_, '_>) -> bool {
-    use formualizer_parse::parser::ReferenceType;
-    match arg.as_reference_or_eval() {
-        Ok(ReferenceType::Cell { .. }) => false,
-        Ok(ReferenceType::Range {
-            start_row,
-            start_col,
-            end_row,
-            end_col,
-            ..
-        }) => start_row.is_none() || start_col.is_none() || end_row.is_none() || end_col.is_none(),
-        Ok(_) => true,
-        Err(_) => false,
-    }
 }
 
 /// `match_mode` 3 (regex match) of XLOOKUP / XMATCH: the first cell — the last when searching
@@ -433,54 +414,31 @@ fn locate<'b>(
         Err(e) => return Ok(Err(e)),
     };
 
-    let (lookup_rows, lookup_cols) = lookup_view.dims();
-    let (ret_rows, ret_cols) = ret_view.dims();
+    let (lookup_rows, lookup_cols) = written_size(&args[1], &lookup_view);
+    let (ret_rows, ret_cols) = written_size(&args[2], &ret_view);
 
-    // XLOOKUP requires a 1-D lookup array (single row or single column).
-    // If the lookup range is completely empty (used-region trimmed to 0),
-    // fall back to the return range's used-region length and treat missing lookup
-    // cells as Empty.
-    let vertical = if lookup_cols == 1 {
-        true
-    } else if lookup_rows == 1 {
-        false
-    } else if lookup_rows == 0 && lookup_cols == 0 {
-        if ret_cols == 1 {
-            true
-        } else if ret_rows == 1 {
-            false
-        } else {
-            return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
-        }
-    } else {
-        return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
+    // XLOOKUP requires a 1-D lookup array (single row or single column). One of a single cell is a
+    // row or a column, whichever the return array fits. One without a cell (a table with no rows)
+    // runs as the return array does, and its cells are blank.
+    let (len, vertical) = match (lookup_rows, lookup_cols) {
+        (1, 1) => (1, ret_rows == 1),
+        (0, 0) if ret_cols == 1 => (ret_rows, true),
+        (0, 0) if ret_rows == 1 => (ret_cols, false),
+        (rows, 1) => (rows, true),
+        (1, cols) => (cols, false),
+        _ => return Ok(Err(ExcelError::new(ExcelErrorKind::Value))),
     };
 
     // Excel: the return array must span the lookup array's length along the lookup axis
-    // (`XLOOKUP(v,A1:A5,B1:B3)` is #VALUE!). Only checked when neither side is a whole-row /
-    // whole-column reference — those views are trimmed to the sheet's used region, so their
-    // dims are not the declared extents.
-    if !is_open_ended_reference(&args[1]) && !is_open_ended_reference(&args[2]) {
-        let (need, have) = if vertical {
-            (lookup_rows, ret_rows)
-        } else {
-            (lookup_cols, ret_cols)
-        };
-        if need > 0 && need != have {
+    // (`XLOOKUP(v,A1:A5,B1:B3)` is #VALUE!).
+    if sizes_are_known(&args[1], &args[2]) {
+        let have = if vertical { ret_rows } else { ret_cols };
+        if len > 0 && len != have {
             return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
         }
     }
 
-    let lookup_len = {
-        let raw = if vertical { lookup_rows } else { lookup_cols };
-        if raw == 0 {
-            if vertical { ret_rows } else { ret_cols }
-        } else {
-            raw
-        }
-    };
-
-    if lookup_len == 0 {
+    if len == 0 {
         return Ok(Err(ExcelError::new(ExcelErrorKind::Na)));
     }
 
@@ -499,84 +457,8 @@ fn locate<'b>(
         return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
     }
 
-    let wildcard = match_mode == 2;
-
-    let mut found: Option<usize> = None;
-    let needle = lookup_value;
-    let prepared_matcher = PreparedLookupMatcher::new(&needle, wildcard);
-    if match_mode == 3 {
-        found = match regex_lookup_index(
-            &lookup_view,
-            vertical,
-            lookup_len,
-            &needle,
-            search_mode < 0,
-        ) {
-            Ok(found) => found,
-            Err(e) => {
-                return Ok(Err(e));
-            }
-        };
-    } else if match_mode == 0 || wildcard {
-        if match_mode == 0 && search_mode == 1 && lookup_rows > 0 && lookup_cols > 0 {
-            let axis = if vertical {
-                LookupAxis::ColumnInView(0)
-            } else {
-                LookupAxis::RowInView(0)
-            };
-            let index = _ctx.get_lookup_index(&lookup_view, axis);
-            let first = |needle: &LiteralValue| match &index {
-                Some(index) => Ok(index.find_first_exact(needle)),
-                None => find_exact_index_in_view(&lookup_view, needle, false),
-            };
-            found = first(&needle)?;
-            if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
-                found = first(&blank)?;
-            }
-        } else if search_mode == 1 && lookup_rows > 0 && lookup_cols > 0 {
-            found = find_exact_index_in_view(&lookup_view, &needle, wildcard)?;
-            if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
-                found = find_exact_index_in_view(&lookup_view, &blank, false)?;
-            }
-        } else if search_mode == -1 {
-            for i in (0..lookup_len).rev() {
-                let cand = if vertical {
-                    lookup_view.get_cell(i, 0)
-                } else {
-                    lookup_view.get_cell(0, i)
-                };
-                if prepared_matcher.matches(&cand) {
-                    found = Some(i);
-                    break;
-                }
-            }
-        } else {
-            // Fallback linear scan (also used when the lookup view is empty and
-            // we are treating missing cells as Empty).
-            for i in 0..lookup_len {
-                let cand = if vertical {
-                    lookup_view.get_cell(i, 0)
-                } else {
-                    lookup_view.get_cell(0, i)
-                };
-                if prepared_matcher.matches(&cand) {
-                    found = Some(i);
-                    break;
-                }
-            }
-        }
-    } else if match_mode == -1 || match_mode == 1 {
-        found = nearest_item(
-            &lookup_view,
-            lookup_len,
-            &needle,
-            match_mode == 1,
-            search_mode,
-            _ctx,
-        )?;
-    } else {
-        return Ok(Err(ExcelError::new(ExcelErrorKind::Value)));
-    }
+    let searched = SearchedCells::new(&lookup_view, len, vertical);
+    let found = searched.find(&lookup_value, match_mode, search_mode, _ctx)?;
 
     Ok(Ok(Located {
         index: found.map(|index| (index, vertical)),
@@ -727,26 +609,19 @@ impl Function for XMatchFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
-        let (lookup_rows, lookup_cols) = lookup_view.dims();
-
         // XMATCH requires a 1-D lookup array (single row or single column).
-        let vertical = if lookup_cols == 1 {
-            true
-        } else if lookup_rows == 1 {
-            false
-        } else if lookup_rows == 0 || lookup_cols == 0 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Na),
-            )));
-        } else {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
+        let (len, vertical) = match written_size(&args[1], &lookup_view) {
+            (rows, 1) => (rows, true),
+            (1, cols) => (cols, false),
+            (0, _) | (_, 0) => (0, true),
+            _ => {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
+                    ExcelError::new(ExcelErrorKind::Value),
+                )));
+            }
         };
 
-        let lookup_len = if vertical { lookup_rows } else { lookup_cols };
-
-        if lookup_len == 0 {
+        if len == 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Na),
             )));
@@ -767,76 +642,8 @@ impl Function for XMatchFn {
             return Err(ExcelError::new(ExcelErrorKind::Value));
         }
 
-        let wildcard = match_mode == 2;
-        let needle = lookup_value;
-        let prepared_matcher = PreparedLookupMatcher::new(&needle, wildcard);
-
-        let mut found: Option<usize> = None;
-
-        if match_mode == 3 {
-            found = match regex_lookup_index(
-                &lookup_view,
-                vertical,
-                lookup_len,
-                &needle,
-                search_mode < 0,
-            ) {
-                Ok(found) => found,
-                Err(e) => {
-                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-                }
-            };
-        } else if match_mode == 0 || wildcard {
-            // Exact match or wildcard match
-            if search_mode == 1 || search_mode == 2 {
-                // Forward search (first to last) or binary ascending (treated as forward for exact)
-                if lookup_rows > 0 && lookup_cols > 0 {
-                    found = find_exact_index_in_view(&lookup_view, &needle, wildcard)?;
-                    if let (None, Some(blank)) = (found, blank_for_zero(&needle)) {
-                        found = find_exact_index_in_view(&lookup_view, &blank, false)?;
-                    }
-                }
-            } else if search_mode == -1 || search_mode == -2 {
-                // Reverse search (last to first) or binary descending (treated as reverse for exact)
-                for i in (0..lookup_len).rev() {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if prepared_matcher.matches(&cand) {
-                        found = Some(i);
-                        break;
-                    }
-                }
-            } else {
-                // Fallback linear scan
-                for i in 0..lookup_len {
-                    let cand = if vertical {
-                        lookup_view.get_cell(i, 0)
-                    } else {
-                        lookup_view.get_cell(0, i)
-                    };
-                    if prepared_matcher.matches(&cand) {
-                        found = Some(i);
-                        break;
-                    }
-                }
-            }
-        } else if match_mode == -1 || match_mode == 1 {
-            found = nearest_item(
-                &lookup_view,
-                lookup_len,
-                &needle,
-                match_mode == 1,
-                search_mode,
-                _ctx,
-            )?;
-        } else {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new(ExcelErrorKind::Value),
-            )));
-        }
+        let searched = SearchedCells::new(&lookup_view, len, vertical);
+        let found = searched.find(&lookup_value, match_mode, search_mode, _ctx)?;
 
         match found {
             Some(idx) => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
@@ -849,66 +656,230 @@ impl Function for XMatchFn {
     }
 }
 
-/// `XLOOKUP` / `XMATCH` with match mode -1 or 1 over the `len` cells of `row_or_column`: the
-/// position of the first cell that equals `needle`, or else of the next smaller or the next
-/// `larger` item, and the last such cell with search mode -1. These two search modes need no
-/// order. Search modes 2 and -2 halve the cells, which ascend or descend; in no order they end
-/// where the halving ends, as in Excel.
-///
-/// Blank cells and errors are passed over (see [`crate::engine::searched_line`]), and so are
-/// values of another type where every cell is read; a halving has them in the order numbers,
-/// text, logicals. A blank lookup value can mean a blank cell here: every cell is looked at.
-fn nearest_item<'b>(
-    row_or_column: &RangeView<'_>,
-    len: usize,
-    needle: &LiteralValue,
-    larger: bool,
-    search_mode: i64,
-    ctx: &dyn FunctionContext<'b>,
-) -> Result<Option<usize>, ExcelError> {
-    use std::cmp::Ordering;
-    let searched = match needle {
-        LiteralValue::Empty => None,
-        _ => Some(SearchedLine::in_view(row_or_column, ctx)?),
+/// The rows and columns of `arg` as it is written. The view of a whole column or row ends with the
+/// last stored cell of the sheet; the blank cells after it are cells of the range too.
+fn written_size(arg: &ArgumentHandle<'_, '_>, view: &RangeView<'_>) -> (usize, usize) {
+    use formualizer_parse::parser::ReferenceType;
+    let side = |first: Option<u32>, last: Option<u32>, of_sheet: u32| {
+        (last.unwrap_or(of_sheet) + 1).saturating_sub(first.unwrap_or(1)) as usize
     };
-    let line = Line::View(row_or_column);
-    if search_mode.abs() == 2 {
-        let cells = match &searched {
-            Some(searched) => searched.filled(),
-            None => Candidates::every_cell(len),
-        };
-        return Ok(cells.nearest(&line, needle, larger, search_mode < 0));
+    match arg.as_reference_or_eval() {
+        Ok(ReferenceType::Range {
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+            ..
+        }) => (
+            side(start_row, end_row, GENERATED_ARRAY_MAX_ROWS as u32),
+            side(start_col, end_col, GENERATED_ARRAY_MAX_COLS as u32),
+        ),
+        _ => view.dims(),
     }
-    let cells = match &searched {
-        Some(searched) => searched.candidates(needle),
-        None => Candidates::every_cell(len),
+}
+
+/// Whether [`written_size`] is the size Excel sees of both arguments. A table, an external and a
+/// 3-D reference are as large as their view says, and so is a value: one worked out over whole
+/// columns (`(A:A=3)*(B:B>0)`) ends with the stored cells, which a whole column beside it doesn't.
+fn sizes_are_known(a: &ArgumentHandle<'_, '_>, b: &ArgumentHandle<'_, '_>) -> bool {
+    use formualizer_parse::parser::ReferenceType;
+    enum Sized {
+        Written,
+        ToTheEnd,
+        Value,
+        ByItsView,
+    }
+    let sized = |arg: &ArgumentHandle<'_, '_>| match arg.as_reference_or_eval() {
+        Ok(ReferenceType::Cell { .. }) => Sized::Written,
+        Ok(ReferenceType::Range {
+            start_row: Some(_),
+            start_col: Some(_),
+            end_row: Some(_),
+            end_col: Some(_),
+            ..
+        }) => Sized::Written,
+        Ok(ReferenceType::Range { .. }) => Sized::ToTheEnd,
+        Ok(_) => Sized::ByItsView,
+        Err(_) => Sized::Value,
     };
-    let positions: Box<dyn Iterator<Item = usize>> = if search_mode == -1 {
-        Box::new(cells.into_positions().rev())
-    } else {
-        Box::new(cells.into_positions())
-    };
-    let (wanted, nearer) = if larger {
-        (Ordering::Greater, Ordering::Less)
-    } else {
-        (Ordering::Less, Ordering::Greater)
-    };
-    let mut best: Option<(usize, LiteralValue)> = None;
-    for at in positions {
-        let value = line.get(at);
-        match cmp_for_approx_lookup(&value, needle) {
-            Ordering::Equal => return Ok(Some(at)),
-            side if side == wanted
-                && best
-                    .as_ref()
-                    .is_none_or(|(_, b)| cmp_for_approx_lookup(&value, b) == nearer) =>
-            {
-                best = Some((at, value.into_owned()));
-            }
-            _ => {}
+    !matches!(
+        (sized(a), sized(b)),
+        (Sized::ByItsView, _)
+            | (_, Sized::ByItsView)
+            | (Sized::Value, Sized::ToTheEnd)
+            | (Sized::ToTheEnd, Sized::Value)
+    )
+}
+
+/// The order `XLOOKUP` and `XMATCH` have all cells in, whatever their modes (Excel for Mac
+/// 16.118): numbers, text, `FALSE`, `TRUE`, the errors by the number `ERROR.TYPE` gives them, and
+/// the blank cells last. Nothing is passed over, so the next larger item than the largest value
+/// of a range is a blank cell of it.
+fn cmp_searched(a: &LiteralValue, b: &LiteralValue) -> std::cmp::Ordering {
+    match (a, b) {
+        (LiteralValue::Error(a), LiteralValue::Error(b)) => {
+            error_type_number(a.kind).cmp(&error_type_number(b.kind))
+        }
+        _ => cmp_for_sort(a, b),
+    }
+}
+
+/// The row or the column of cells `XLOOKUP` or `XMATCH` searches.
+struct SearchedCells<'v> {
+    view: &'v RangeView<'v>,
+    vertical: bool,
+    /// The cells `view` holds. The others of `len` stand after them and are blank.
+    held: usize,
+    len: usize,
+}
+
+impl<'v> SearchedCells<'v> {
+    fn new(view: &'v RangeView<'v>, len: usize, vertical: bool) -> Self {
+        let (rows, cols) = view.dims();
+        let held = if vertical { rows } else { cols };
+        Self {
+            view,
+            vertical,
+            held: if rows == 0 || cols == 0 { 0 } else { held },
+            len,
         }
     }
-    Ok(best.map(|(at, _)| at))
+
+    fn get(&self, at: usize) -> LiteralValue {
+        if self.vertical {
+            self.view.get_cell(at, 0)
+        } else {
+            self.view.get_cell(0, at)
+        }
+    }
+
+    /// The position `needle` is found at, with modes of [`known_modes`].
+    fn find<'b>(
+        &self,
+        needle: &LiteralValue,
+        match_mode: i64,
+        search_mode: i64,
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<Option<usize>, ExcelError> {
+        let from_last = search_mode < 0;
+        match (match_mode, search_mode) {
+            // A pattern is not looked for by halves.
+            (2 | 3, 2 | -2) => Err(ExcelError::new(ExcelErrorKind::Value)),
+            (_, 2 | -2) => Ok(self.halve(needle, match_mode, from_last)),
+            (3, _) => regex_lookup_index(self.view, self.vertical, self.held, needle, from_last),
+            (-1 | 1, _) => self.nearest(needle, match_mode == 1, from_last, ctx),
+            _ => self.equal(needle, match_mode == 2, from_last, ctx),
+        }
+    }
+
+    /// The first cell that equals `needle`, or the last one.
+    fn equal<'b>(
+        &self,
+        needle: &LiteralValue,
+        wildcard: bool,
+        last: bool,
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<Option<usize>, ExcelError> {
+        let blank_after = matches!(needle, LiteralValue::Empty) && self.len > self.held;
+        if last {
+            if blank_after {
+                return Ok(Some(self.len - 1));
+            }
+            let matcher = PreparedLookupMatcher::new(needle, wildcard);
+            return Ok((0..self.held)
+                .rev()
+                .find(|&at| matcher.matches(&self.get(at))));
+        }
+        let found = if self.held == 0 {
+            None
+        } else if wildcard {
+            find_exact_index_in_view(self.view, needle, true)?
+        } else {
+            let axis = if self.vertical {
+                LookupAxis::ColumnInView(0)
+            } else {
+                LookupAxis::RowInView(0)
+            };
+            match ctx.get_lookup_index(self.view, axis) {
+                Some(index) => index.find_first_exact(needle),
+                None => find_exact_index_in_view(self.view, needle, false)?,
+            }
+        };
+        Ok(found.or(blank_after.then_some(self.held)))
+    }
+
+    /// The first cell (the last) that equals `needle`, or else that holds the next smaller or the
+    /// next `larger` item. The cells are in no order: each of them is looked at.
+    fn nearest<'b>(
+        &self,
+        needle: &LiteralValue,
+        larger: bool,
+        last: bool,
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<Option<usize>, ExcelError> {
+        use std::cmp::Ordering;
+        let searched = SearchedLine::in_view(self.view, ctx)?;
+        let blank = searched.blank_cell(self.len, last);
+        if matches!(needle, LiteralValue::Empty) && (larger || blank.is_some()) {
+            return Ok(blank);
+        }
+        let positions: Box<dyn Iterator<Item = usize>> = if last {
+            Box::new(searched.filled().into_positions().rev())
+        } else {
+            Box::new(searched.filled().into_positions())
+        };
+        let (wanted, nearer) = if larger {
+            (Ordering::Greater, Ordering::Less)
+        } else {
+            (Ordering::Less, Ordering::Greater)
+        };
+        let mut best: Option<(usize, LiteralValue)> = None;
+        for at in positions {
+            let value = self.get(at);
+            match cmp_searched(&value, needle) {
+                Ordering::Equal => return Ok(Some(at)),
+                side if side == wanted
+                    && best
+                        .as_ref()
+                        .is_none_or(|(_, b)| cmp_searched(&value, b) == nearer) =>
+                {
+                    best = Some((at, value));
+                }
+                _ => {}
+            }
+        }
+        Ok(best.map(|(at, _)| at).or(blank.filter(|_| larger)))
+    }
+
+    /// The same by halves, for cells that ascend or `descend`. In no order it answers with the last
+    /// equal cell a middle fell on, or else with one of the two cells it ended between, as Excel's
+    /// does.
+    fn halve(&self, needle: &LiteralValue, match_mode: i64, descend: bool) -> Option<usize> {
+        let exact = (match_mode == 0).then(|| PreparedLookupMatcher::new(needle, false));
+        let mut equal = None;
+        let (mut low, mut high) = (0, self.len);
+        while low < high {
+            let middle = low + (high - 1 - low) / 2;
+            let value = self.get(middle);
+            let side = match &exact {
+                Some(exact) if exact.matches(&value) => std::cmp::Ordering::Equal,
+                _ => cmp_searched(&value, needle),
+            };
+            if side.is_eq() {
+                equal = Some(middle);
+            }
+            if side.is_lt() == descend {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        equal.or(match match_mode {
+            0 => None,
+            mode if (mode == 1) == descend => low.checked_sub(1),
+            _ => Some(low).filter(|&at| at < self.len),
+        })
+    }
 }
 
 /// `XLOOKUP`'s and `XMATCH`'s `match_mode` / `search_mode`; one that is left out is `default`.
