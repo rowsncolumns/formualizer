@@ -52,8 +52,9 @@ use crate::engine::eval::Engine;
 use crate::engine::range_view::RangeView;
 use crate::reference::{CellRef, SheetId};
 use crate::traits::{
-    EvaluationContext, FunctionProvider, NamedRangeResolver, Range, RangeResolver, ReferenceInfo,
-    ReferenceResolver, Resolver, SourceResolver, Table, TableResolver,
+    CellAnswer, CellAsk, EvaluationContext, FunctionProvider, NamedRangeResolver, Range,
+    RangeResolver, ReferenceInfo, ReferenceResolver, Resolver, SourceResolver, Table,
+    TableResolver,
 };
 
 /* ───────────────────────── LiveEdgeCollector ───────────────────────── */
@@ -523,8 +524,8 @@ impl<'a, R: EvaluationContext> EvaluationContext for RecordingContext<'a, R> {
     fn formula_text_at_cell(&self, cell: CellRef) -> Result<Option<String>, ExcelError> {
         self.engine.formula_text_at_cell(cell)
     }
-    fn cell_number_format(&self, sheet: &str, row: u32, col: u32) -> Option<String> {
-        self.engine.cell_number_format(sheet, row, col)
+    fn about_cell(&self, sheet: &str, row: u32, col: u32, ask: CellAsk) -> Option<CellAnswer> {
+        self.engine.about_cell(sheet, row, col, ask)
     }
     fn sheet_id_by_name(&self, sheet: &str) -> Option<SheetId> {
         self.engine.sheet_id_by_name(sheet)

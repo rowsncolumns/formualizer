@@ -3,7 +3,9 @@ use crate::function::Function;
 use crate::function_contract::{
     FunctionContextDependence, FunctionDependencyContract, FunctionSemanticContract,
 };
-use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
+use crate::traits::{
+    ArgumentHandle, CalcValue, CellAlignment, CellAnswer, CellAsk, FunctionContext,
+};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
@@ -2056,12 +2058,17 @@ fn date_format_code(tokens: &str) -> String {
 /// format, filename, color, parentheses. With no reference it reports on the formula's own cell
 /// (Excel uses the last-changed cell; the engine has no such notion).
 ///
-/// `format`, `color` and `parentheses` read the cell's number format from the host
-/// ([`EvaluationContext::cell_number_format`](crate::traits::EvaluationContext::cell_number_format);
-/// a host that keeps none answers General: `"G"`, 0, 0); `width` answers Excel's default column
-/// width `8`; `filename` is empty for an unsaved workbook. Unknown info types are `#VALUE!` like Excel.
+/// `format`, `color`, `parentheses`, `prefix`, `protect` and `width` read how the cell looks from
+/// the host ([`EvaluationContext::about_cell`](crate::traits::EvaluationContext::about_cell); one
+/// that keeps none answers as for a cell nobody formatted). `width` is two values side by side: the
+/// width in whole characters, and whether it is the sheet's default. `prefix` is that of a text
+/// somebody typed: a formula's text has none. `filename` is empty for an unsaved workbook. Unknown
+/// info types are `#VALUE!` like Excel.
 #[derive(Debug)]
 pub struct CellFn;
+
+/// How wide a column of a new workbook is, in whole characters, in Excel for Windows.
+const EXCEL_DEFAULT_WIDTH: f64 = 8.0;
 
 static ARG_CELL: std::sync::LazyLock<Vec<ArgSchema>> = std::sync::LazyLock::new(|| {
     vec![
@@ -2104,9 +2111,10 @@ impl Function for CellFn {
         if args.is_empty() || args.len() > 2 {
             return arity_error();
         }
-        let info_type = cell_info_text(&args[0])?.trim().to_ascii_lowercase();
+        let info_type = cell_info_text(&args[0])?.to_ascii_lowercase();
 
         // Resolve the reported cell: (sheet name if not the current sheet, row, col, value).
+        let mut about_reference = None;
         let (sheet, row, col, value): (Option<String>, u32, u32, LiteralValue) = match args.get(1) {
             Some(arg) if !arg.is_skipped() => {
                 let reference = arg
@@ -2139,6 +2147,7 @@ impl Function for CellFn {
                     CalcValue::Range(rv) => rv.get_cell(0, 0),
                     CalcValue::Callable(_) => LiteralValue::Empty,
                 };
+                about_reference = ctx.inspect_reference(&reference)?;
                 let sheet = sheet.filter(|s| !s.eq_ignore_ascii_case(ctx.current_sheet()));
                 (sheet, row, col, value)
             }
@@ -2158,11 +2167,13 @@ impl Function for CellFn {
             }
         };
 
-        // The reported cell's number format (`format`, `color`, `parentheses`), from the host.
-        let number_format = if matches!(info_type.as_str(), "format" | "color" | "parentheses") {
-            ctx.cell_number_format(sheet.as_deref(), row, col)
-        } else {
-            None
+        let about = |ask: CellAsk| ctx.about_cell(sheet.as_deref(), row, col, ask);
+        let look = || {
+            let format = match about(CellAsk::NumberFormat) {
+                Some(CellAnswer::NumberFormat(format)) => Some(format),
+                _ => None,
+            };
+            cell_format_info(format.as_deref())
         };
 
         let result = match info_type.as_str() {
@@ -2188,16 +2199,51 @@ impl Function for CellFn {
                 }
                 .to_string(),
             ),
-            "prefix" => LiteralValue::Text(
-                match value {
-                    LiteralValue::Text(_) => "'",
-                    _ => "",
-                }
-                .to_string(),
-            ),
-            "protect" => LiteralValue::Int(1),
-            "width" => LiteralValue::Int(8),
-            "format" => LiteralValue::Text(cell_format_info(number_format.as_deref()).code),
+            "prefix" => {
+                let is_formula = match about_reference.and_then(|info| info.first_cell) {
+                    Some(cell) => ctx.formula_text_at_cell(cell)?.is_some(),
+                    None => false,
+                };
+                let prefix = if is_formula || !matches!(value, LiteralValue::Text(_)) {
+                    ""
+                } else {
+                    match about(CellAsk::Alignment) {
+                        Some(CellAnswer::Alignment(CellAlignment::Center)) => "^",
+                        Some(CellAnswer::Alignment(CellAlignment::Right)) => "\"",
+                        Some(CellAnswer::Alignment(CellAlignment::Fill)) => "\\",
+                        _ => "'",
+                    }
+                };
+                LiteralValue::Text(prefix.to_string())
+            }
+            // Not in Excel's documentation, but Excel answers it.
+            "sheet" => match about_reference.and_then(|info| info.first_sheet_index) {
+                Some(index) => LiteralValue::Int(index as i64),
+                None => return Ok(error_value(ExcelErrorKind::Value)),
+            },
+            "protect" => {
+                let unlocked = matches!(about(CellAsk::Locked), Some(CellAnswer::Locked(false)));
+                LiteralValue::Int(i64::from(!unlocked))
+            }
+            "width" => {
+                let (characters, is_default) = match about(CellAsk::Width) {
+                    Some(CellAnswer::Width {
+                        characters,
+                        is_default,
+                    }) => (characters.round(), is_default),
+                    _ => (EXCEL_DEFAULT_WIDTH, true),
+                };
+                return Ok(CalcValue::Range(
+                    crate::engine::range_view::RangeView::from_owned_rows(
+                        vec![vec![
+                            LiteralValue::Number(characters),
+                            LiteralValue::Boolean(is_default),
+                        ]],
+                        ctx.date_system(),
+                    ),
+                ));
+            }
+            "format" => LiteralValue::Text(look().code),
             // `{directory}[{file}]{sheet}`, so `MID(CELL("filename"),FIND("]",…)+1,…)` yields the
             // sheet name; an unsaved workbook (no identity) is "" as in Excel.
             "filename" => match ctx.workbook_identity() {
@@ -2209,10 +2255,8 @@ impl Function for CellFn {
                 )),
                 _ => LiteralValue::Text(String::new()),
             },
-            "color" => LiteralValue::Int(cell_format_info(number_format.as_deref()).color as i64),
-            "parentheses" => {
-                LiteralValue::Int(cell_format_info(number_format.as_deref()).parentheses as i64)
-            }
+            "color" => LiteralValue::Int(look().color as i64),
+            "parentheses" => LiteralValue::Int(look().parentheses as i64),
             _ => return Ok(error_value(ExcelErrorKind::Value)),
         };
         Ok(scalar(result))
@@ -2635,9 +2679,19 @@ mod tests {
         let wb = TestWorkbook::new()
             .with_function(std::sync::Arc::new(CellFn))
             .with_cell("Sheet1", 1, 1, LiteralValue::Number(0.25))
-            .with_number_format("Sheet1", 1, 1, "0%")
+            .with_answer_about(
+                "Sheet1",
+                (1, 1),
+                CellAsk::NumberFormat,
+                CellAnswer::NumberFormat("0%".into()),
+            )
             .with_cell("Sheet1", 2, 1, LiteralValue::Number(-5.0))
-            .with_number_format("Sheet1", 2, 1, "$#,##0.00_);[Red]($#,##0.00)")
+            .with_answer_about(
+                "Sheet1",
+                (2, 1),
+                CellAsk::NumberFormat,
+                CellAnswer::NumberFormat("$#,##0.00_);[Red]($#,##0.00)".into()),
+            )
             .with_cell("Sheet1", 3, 1, LiteralValue::Number(1.0));
         let eval = |formula: &str| {
             let mut parser = formualizer_parse::parser::Parser::new(formula).unwrap();
@@ -2657,5 +2711,62 @@ mod tests {
         // A cell the host keeps no format for is General.
         assert_eq!(eval("=CELL(\"format\",A3)"), LiteralValue::Text("G".into()));
         assert_eq!(eval("=CELL(\"color\",A3)"), LiteralValue::Int(0));
+    }
+
+    #[test]
+    fn cell_answers_how_the_cell_looks_as_excel_does() {
+        let text = |text: &str| LiteralValue::Text(text.into());
+        let width = CellAnswer::Width {
+            characters: 12.6,
+            is_default: false,
+        };
+        let mut wb = TestWorkbook::new()
+            .with_function(std::sync::Arc::new(CellFn))
+            .with_cell("Sheet1", 1, 1, text("plain"))
+            .with_cell("Sheet1", 5, 1, LiteralValue::Number(5.0))
+            .with_answer_about("Sheet1", (1, 1), CellAsk::Locked, CellAnswer::Locked(false))
+            .with_answer_about("Sheet1", (1, 1), CellAsk::Width, width);
+        for (row, alignment) in [
+            (2, CellAlignment::Center),
+            (3, CellAlignment::Right),
+            (4, CellAlignment::Fill),
+            (5, CellAlignment::Right),
+        ] {
+            if row < 5 {
+                wb = wb.with_cell("Sheet1", row, 1, text("aligned"));
+            }
+            let answer = CellAnswer::Alignment(alignment);
+            wb = wb.with_answer_about("Sheet1", (row, 1), CellAsk::Alignment, answer);
+        }
+        let eval = |formula: &str| {
+            let mut parser = formualizer_parse::parser::Parser::new(formula).unwrap();
+            let ast = parser.parse().unwrap();
+            interp(&wb).evaluate_ast(&ast).unwrap().into_literal()
+        };
+        // A number has no prefix, however it is aligned.
+        for (cell, prefix) in [
+            ("A1", "'"),
+            ("A2", "^"),
+            ("A3", "\""),
+            ("A4", "\\"),
+            ("A5", ""),
+        ] {
+            assert_eq!(eval(&format!("=CELL(\"prefix\",{cell})")), text(prefix));
+        }
+        assert_eq!(eval("=CELL(\"protect\",A1)"), LiteralValue::Int(0));
+        assert_eq!(eval("=CELL(\"protect\",A2)"), LiteralValue::Int(1));
+        let pair = |width: f64, is_default: bool| {
+            let pair = vec![
+                LiteralValue::Number(width),
+                LiteralValue::Boolean(is_default),
+            ];
+            LiteralValue::Array(vec![pair])
+        };
+        assert_eq!(eval("=CELL(\"width\",A1)"), pair(13.0, false));
+        assert_eq!(eval("=CELL(\"width\",A2)"), pair(EXCEL_DEFAULT_WIDTH, true));
+        assert!(matches!(
+            eval("=CELL(\" width\",A1)"),
+            LiteralValue::Error(_)
+        ));
     }
 }

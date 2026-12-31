@@ -242,6 +242,8 @@ enum Place {
     EachOfList,
     /// `f`: one answer for each item of a list; a range is its first cell.
     EachOrFirstCell,
+    /// `l`: one answer for each item of a list; a range is taken as it is.
+    EachOrWholeRange,
     /// `c`: a column (row) number of the table in the argument before it. One answer for each, and
     /// one error for the whole call when one of them is not in the table.
     LineOfTable,
@@ -280,6 +282,8 @@ const PLACES: &[(&str, &str)] = &[
         "rv",
     ),
     ("RANK.AVG RANK.EQ", "vrv"),
+    ("FORECAST.ETS FORECAST.ETS.CONFINT", "vrrv"),
+    ("FORECAST.ETS.SEASONALITY FORECAST.ETS.STAT", "rrv"),
     ("HLOOKUP VLOOKUP", "rrcv"),
     ("MATCH", "rrf"),
     ("XMATCH", "rrv"),
@@ -291,6 +295,7 @@ const PLACES: &[(&str, &str)] = &[
     ("TEXTJOIN", "rvr"),
     ("TEXTSPLIT", "vr"),
     ("N T", "f"),
+    ("GETPIVOTDATA", "llv"),
     ("DROP EXPAND TAKE TOCOL TOROW WRAPCOLS WRAPROWS", "rv"),
     (
         "HYPERLINK MUNIT RANDARRAY REGEXEXTRACT REGEXREPLACE REGEXTEST SEQUENCE",
@@ -318,6 +323,7 @@ fn place(kinds: &str, index: usize) -> Place {
         Some(b'v') => Place::Each,
         Some(b'u') => Place::EachOfList,
         Some(b'f') => Place::EachOrFirstCell,
+        Some(b'l') => Place::EachOrWholeRange,
         Some(b'c') => Place::LineOfTable,
         _ => Place::Whole,
     }
@@ -380,6 +386,7 @@ pub(crate) fn lift_places<'b>(
                     first.push((index, range.get_cell(0, 0)));
                     continue;
                 }
+                Place::EachOrWholeRange => continue,
                 Place::EachOfList => return refused(ExcelErrorKind::Value),
                 _ => {}
             }

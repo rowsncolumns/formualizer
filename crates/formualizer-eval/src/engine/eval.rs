@@ -74,7 +74,7 @@ use crate::function::FnCaps;
 use crate::interpreter::Interpreter;
 use crate::reference::{CellRef, Coord, RangeRef};
 use crate::traits::FunctionProvider;
-use crate::traits::{EvaluationContext, ReferenceInfo, Resolver};
+use crate::traits::{CellAnswer, CellAsk, EvaluationContext, ReferenceInfo, Resolver};
 use chrono::Timelike;
 use formualizer_common::{
     CoordBuildHasher, LiteralValue, col_letters_from_1based, parse_a1_1based,
@@ -23752,8 +23752,8 @@ where
         self.config.workbook_identity.clone()
     }
 
-    fn cell_number_format(&self, sheet: &str, row: u32, col: u32) -> Option<String> {
-        self.resolver.cell_number_format(sheet, row, col)
+    fn about_cell(&self, sheet: &str, row: u32, col: u32, ask: CellAsk) -> Option<CellAnswer> {
+        self.resolver.about_cell(sheet, row, col, ask)
     }
 
     fn sheet_index_by_name(&self, sheet: &str) -> Option<usize> {

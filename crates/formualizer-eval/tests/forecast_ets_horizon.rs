@@ -4,11 +4,12 @@
 //! B-06: `ForecastEtsFn::eval` used to size a `Vec` by the forecast horizon
 //! (`(target - last_x) / step`), so a target like `1E15` over a unit-step timeline asked for a
 //! `usize::MAX`-length allocation on wasm32 (`capacity overflow` panic → the wasm traps → every
-//! later engine call throws "recursive use of an object detected"). Excel returns a finite
-//! extrapolation for any target after the last timeline point: the forecast is
-//! `level + h·trend + seasonal[h mod m]`, O(1) in `h`.
+//! later engine call throws "recursive use of an object detected"). The forecast is
+//! `level + h·trend + seasonal[h mod m]`, O(1) in `h`. Excel counts the steps in 32 bits: a target
+//! farther away than that is `#NUM!`.
 //!
-//! B-01: Excel fits from as few as two numeric pairs (there was a hard-coded four-pair `#N/A`), and
+//! B-01: Excel fits from as few as two numeric pairs (there was a hard-coded four-pair `#N/A`; one
+//! pair is `#DIV/0!`), and
 //! a perfectly linear history forecasts its exact continuation (the Holt level started *at* the
 //! first value, so `y₀` was predicted as `y₀ + trend` and the grid search absorbed the spurious
 //! residual: `FORECAST.ETS(5,{1,2,3,4},{1,2,3,4})` was 4.916, `…(11, 10..100)` was 109.56).
@@ -43,6 +44,13 @@ fn eval(formula: &str) -> LiteralValue {
     eval_in(&mut e, formula)
 }
 
+fn kind(v: &LiteralValue) -> Option<ExcelErrorKind> {
+    match v {
+        LiteralValue::Error(e) => Some(e.kind),
+        _ => None,
+    }
+}
+
 fn as_num(v: &LiteralValue, formula: &str) -> f64 {
     match v {
         LiteralValue::Number(n) => *n,
@@ -62,35 +70,38 @@ fn assert_close(formula: &str, actual: &LiteralValue, expected: f64) {
 /* ─────────────────────────── B-06 ─────────────────────────── */
 
 #[test]
-fn forecast_ets_far_target_returns_a_finite_extrapolation_in_constant_time() {
+fn forecast_ets_far_target_is_answered_in_constant_time() {
     let started = Instant::now();
     let mut e = engine_with_identity_series(4);
-    let v = eval_in(&mut e, "=FORECAST.ETS(1E15,A1:A4,B1:B4)");
+    let v = eval_in(&mut e, "=FORECAST.ETS(2E9,A1:A4,B1:B4)");
     let elapsed = started.elapsed();
-    // A perfect line continues exactly: 1E15 steps of slope 1 from 4 → 1E15 (h = 1E15 - 4).
-    assert_close("=FORECAST.ETS(1E15,A1:A4,B1:B4)", &v, 1e15);
+    // A perfect line continues exactly.
+    assert_close("=FORECAST.ETS(2E9,A1:A4,B1:B4)", &v, 2e9);
     assert!(
         elapsed < Duration::from_secs(2),
         "FORECAST.ETS over a huge horizon must be O(1) in the horizon, took {elapsed:?}"
     );
     // Array constants take the same path, and so does the confidence interval.
-    let v = eval("=FORECAST.ETS(1E15,{1,2,3,4},{1,2,3,4})");
-    assert_close("=FORECAST.ETS(1E15,{1,2,3,4},{1,2,3,4})", &v, 1e15);
-    let confint = eval("=FORECAST.ETS.CONFINT(1E15,{1,2,3,4},{1,2,3,4})");
+    let v = eval("=FORECAST.ETS(2E9,{1,2,3,4},{1,2,3,4})");
+    assert_close("=FORECAST.ETS(2E9,{1,2,3,4},{1,2,3,4})", &v, 2e9);
+    let confint = eval("=FORECAST.ETS.CONFINT(2E9,{1,2,3,5},{1,2,3,4})");
     assert!(
         as_num(&confint, "confint").is_finite(),
         "CONFINT over a huge horizon is finite: {confint:?}"
     );
+    for formula in [
+        "=FORECAST.ETS(1E15,{1,2,3,4},{1,2,3,4})",
+        "=FORECAST.ETS.CONFINT(1E15,{1,2,3,4},{1,2,3,4})",
+    ] {
+        assert_eq!(kind(&eval(formula)), Some(ExcelErrorKind::Num), "{formula}");
+    }
 }
 
 #[test]
 fn forecast_ets_horizon_beyond_f64_is_num_not_a_panic() {
     // A step so small the horizon overflows f64: Excel's answer is an error, never a hang.
     let v = eval("=FORECAST.ETS(1E308,{1,2,3,4},{1E-300,2E-300,3E-300,4E-300})");
-    match v {
-        LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Num, "{e:?}"),
-        other => panic!("expected #NUM!, got {other:?}"),
-    }
+    assert_eq!(kind(&v), Some(ExcelErrorKind::Num), "{v:?}");
 }
 
 #[test]
@@ -126,8 +137,8 @@ fn forecast_ets_fits_a_three_point_history_like_excel() {
         &eval_in(&mut e, "=FORECAST.ETS(4,A1:A3,B1:B3,1)"),
         4.0,
     );
-    // Two pairs are enough; fewer than two numeric pairs is #N/A; two pairs on the same timeline
-    // point have no step (#NUM!).
+    // Two pairs are enough; fewer than two numeric pairs is #DIV/0!; two pairs on the same
+    // timeline point have no step (#NUM!).
     assert_close(
         "=FORECAST.ETS(3,{1,2},{1,2})",
         &eval("=FORECAST.ETS(3,{1,2},{1,2})"),
@@ -137,15 +148,10 @@ fn forecast_ets_fits_a_three_point_history_like_excel() {
         "=FORECAST.ETS(2,{1},{1})",
         "=FORECAST.ETS(2,{\"a\",2},{1,2})",
     ] {
-        match eval(formula) {
-            LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Na, "{formula}: {e:?}"),
-            other => panic!("{formula}: expected #N/A, got {other:?}"),
-        }
+        assert_eq!(kind(&eval(formula)), Some(ExcelErrorKind::Div), "{formula}");
     }
-    match eval("=FORECAST.ETS(2,{1,2},{1,1})") {
-        LiteralValue::Error(e) => assert_eq!(e.kind, ExcelErrorKind::Num, "{e:?}"),
-        other => panic!("no positive gap: expected #NUM!, got {other:?}"),
-    }
+    let no_step = eval("=FORECAST.ETS(2,{1,2},{1,1})");
+    assert_eq!(kind(&no_step), Some(ExcelErrorKind::Num), "{no_step:?}");
 }
 
 #[test]

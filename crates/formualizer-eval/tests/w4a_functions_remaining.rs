@@ -1,10 +1,7 @@
 //! rowsncolumns/spreadsheet#546 W4-A (A-14, E-41): the remaining function-semantics gaps.
 //!
-//! - `FORECAST.ETS` / `.CONFINT` / `.SEASONALITY` / `.STAT` were `#NAME?`. The port follows the JS
-//!   engine's additive Holt-Winters fitter (grid-searched α/β/γ, SSE-compared seasonality
-//!   detection, jStat's normal quantile), so the expected values below are the JS engine's results
-//!   for the same series — both engines agree to 1e-9. `seasonality` follows Excel: 1 / omitted
-//!   auto-detects, 0 is no seasonality, n > 1 is the period.
+//! - `FORECAST.ETS` / `.CONFINT` / `.SEASONALITY` / `.STAT` were `#NAME?`. How they take their
+//!   arguments is here; the numbers are held to Excel's own in `answers_as_excel.rs`.
 //! - A call with too few arguments (`SUM()`, `IF(1)`, `COUNT()`, `VLOOKUP(1)`) is `#N/A` in both
 //!   engines — Excel refuses to enter such a formula, Google Sheets and the JS engine evaluate a
 //!   stored one to `#N/A` — instead of `0` / `#VALUE!`.
@@ -28,21 +25,6 @@ fn series(name: &str) -> (Vec<f64>, Vec<f64>) {
                 .cycle()
                 .take(12)
                 .collect(),
-            (1..=12).map(|i| i as f64).collect(),
-        ),
-        "noisy" => (
-            vec![
-                12.5, 14.1, 13.2, 17.8, 16.4, 19.9, 18.7, 23.1, 21.6, 25.4, 24.9, 28.3,
-            ],
-            vec![
-                45292.0, 45323.0, 45352.0, 45383.0, 45413.0, 45444.0, 45474.0, 45505.0, 45536.0,
-                45566.0, 45597.0, 45627.0,
-            ],
-        ),
-        "sales" => (
-            vec![
-                120.0, 135.0, 150.0, 165.0, 130.0, 145.0, 160.0, 175.0, 140.0, 155.0, 170.0, 185.0,
-            ],
             (1..=12).map(|i| i as f64).collect(),
         ),
         other => panic!("unknown series {other}"),
@@ -89,357 +71,28 @@ fn assert_error(v: LiteralValue, kind: ExcelErrorKind, formula: &str) {
     }
 }
 
-/// The JS engine's results (`fast-formula-parser`, same series, same arguments after the Excel
-/// `seasonality` spelling), agreed to 1e-9.
-const JS_FIXTURES: &[(&str, &str, f64)] = &[
-    // linear
-    ("linear", "=FORECAST.ETS(11,A1:A10,B1:B10,0)", 110.0),
-    ("linear", "=FORECAST.ETS(13,A1:A10,B1:B10,0)", 130.0),
-    ("linear", "=FORECAST.ETS(11,A1:A10,B1:B10,0)", 110.0),
-    (
-        "linear",
-        "=FORECAST.ETS(11,A1:A10,B1:B10,4)",
-        107.48480853747664,
-    ),
-    (
-        "linear",
-        "=FORECAST.ETS(13,A1:A10,B1:B10,4)",
-        128.50499731090798,
-    ),
-    ("linear", "=FORECAST.ETS(11,A1:A10,B1:B10,1)", 110.0),
-    ("linear", "=FORECAST.ETS(10,A1:A10,B1:B10,0)", 100.0),
-    (
-        "linear",
-        "=FORECAST.ETS.CONFINT(11,A1:A10,B1:B10,0.95,0)",
-        0.0,
-    ),
-    (
-        "linear",
-        "=FORECAST.ETS.CONFINT(13,A1:A10,B1:B10,0.9,4)",
-        31.71265211563925,
-    ),
-    ("linear", "=FORECAST.ETS.SEASONALITY(A1:A10,B1:B10)", 1.0),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,1,0)", 0.1),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,2,0)", 0.1),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,3,0)", 0.0),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,4,0)", 0.0),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,5,0)", 0.0),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,6,0)", 0.0),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,7,0)", 0.0),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,8,0)", 1.0),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,1,4)", 0.3),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,2,4)", 0.1),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,3,4)", 0.9),
-    (
-        "linear",
-        "=FORECAST.ETS.STAT(A1:A10,B1:B10,4,4)",
-        0.8734046106567369,
-    ),
-    (
-        "linear",
-        "=FORECAST.ETS.STAT(A1:A10,B1:B10,5,4)",
-        0.19769252087772174,
-    ),
-    (
-        "linear",
-        "=FORECAST.ETS.STAT(A1:A10,B1:B10,6,4)",
-        8.73404610656737,
-    ),
-    (
-        "linear",
-        "=FORECAST.ETS.STAT(A1:A10,B1:B10,7,4)",
-        11.131269029460851,
-    ),
-    ("linear", "=FORECAST.ETS.STAT(A1:A10,B1:B10,8,4)", 1.0),
-    // seasonal
-    (
-        "seasonal",
-        "=FORECAST.ETS(13,A1:A12,B1:B12,0)",
-        37.985850047209965,
-    ),
-    (
-        "seasonal",
-        "=FORECAST.ETS(15,A1:A12,B1:B12,0)",
-        52.401437108758785,
-    ),
-    (
-        "seasonal",
-        "=FORECAST.ETS(13,A1:A12,B1:B12,0)",
-        37.985850047209965,
-    ),
-    ("seasonal", "=FORECAST.ETS(13,A1:A12,B1:B12,4)", 10.0),
-    ("seasonal", "=FORECAST.ETS(15,A1:A12,B1:B12,4)", 20.0),
-    ("seasonal", "=FORECAST.ETS(13,A1:A12,B1:B12,1)", 10.0),
-    ("seasonal", "=FORECAST.ETS(12,A1:A12,B1:B12,0)", 40.0),
-    (
-        "seasonal",
-        "=FORECAST.ETS.CONFINT(13,A1:A12,B1:B12,0.95,0)",
-        36.338753033657824,
-    ),
-    (
-        "seasonal",
-        "=FORECAST.ETS.CONFINT(15,A1:A12,B1:B12,0.9,4)",
-        0.0,
-    ),
-    ("seasonal", "=FORECAST.ETS.SEASONALITY(A1:A12,B1:B12)", 4.0),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,1,0)", 0.5),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,2,0)", 0.9),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,3,0)", 0.0),
-    (
-        "seasonal",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,4,0)",
-        0.727969441962325,
-    ),
-    (
-        "seasonal",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,5,0)",
-        0.5095331032657088,
-    ),
-    (
-        "seasonal",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,6,0)",
-        13.897598437462568,
-    ),
-    (
-        "seasonal",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,7,0)",
-        18.54052080563381,
-    ),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,8,0)", 1.0),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,1,4)", 0.1),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,2,4)", 0.1),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,3,4)", 0.1),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,4,4)", 0.0),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,5,4)", 0.0),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,6,4)", 0.0),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,7,4)", 0.0),
-    ("seasonal", "=FORECAST.ETS.STAT(A1:A12,B1:B12,8,4)", 1.0),
-    // noisy
-    (
-        "noisy",
-        "=FORECAST.ETS(45658,A1:A12,B1:B12,0)",
-        28.089109146002784,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS(45720,A1:A12,B1:B12,0)",
-        30.757956020835433,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS(45658,A1:A12,B1:B12,0)",
-        28.089109146002784,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS(45658,A1:A12,B1:B12,4)",
-        27.101986996643497,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS(45720,A1:A12,B1:B12,4)",
-        29.69449166187702,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS(45658,A1:A12,B1:B12,1)",
-        27.569614770133377,
-    ),
-    ("noisy", "=FORECAST.ETS(45627,A1:A12,B1:B12,0)", 28.3),
-    (
-        "noisy",
-        "=FORECAST.ETS.CONFINT(45658,A1:A12,B1:B12,0.95,0)",
-        2.830574900239169,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS.CONFINT(45720,A1:A12,B1:B12,0.9,4)",
-        3.937295321363165,
-    ),
-    ("noisy", "=FORECAST.ETS.SEASONALITY(A1:A12,B1:B12)", 2.0),
-    ("noisy", "=FORECAST.ETS.STAT(A1:A12,B1:B12,1,0)", 0.1),
-    ("noisy", "=FORECAST.ETS.STAT(A1:A12,B1:B12,2,0)", 0.9),
-    ("noisy", "=FORECAST.ETS.STAT(A1:A12,B1:B12,3,0)", 0.0),
-    (
-        "noisy",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,4,0)",
-        0.4956000460966044,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,5,0)",
-        0.06163119122720647,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,6,0)",
-        1.2074619304899092,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,7,0)",
-        1.4441974049351836,
-    ),
-    ("noisy", "=FORECAST.ETS.STAT(A1:A12,B1:B12,8,0)", 31.0),
-    ("noisy", "=FORECAST.ETS.STAT(A1:A12,B1:B12,1,4)", 0.3),
-    ("noisy", "=FORECAST.ETS.STAT(A1:A12,B1:B12,2,4)", 0.1),
-    ("noisy", "=FORECAST.ETS.STAT(A1:A12,B1:B12,3,4)", 0.9),
-    (
-        "noisy",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,4,4)",
-        0.4545639549628752,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,5,4)",
-        0.06053514705995866,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,6,4)",
-        1.1074830902731871,
-    ),
-    (
-        "noisy",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,7,4)",
-        1.3820065666761867,
-    ),
-    ("noisy", "=FORECAST.ETS.STAT(A1:A12,B1:B12,8,4)", 31.0),
-    // sales
-    (
-        "sales",
-        "=FORECAST.ETS(13,A1:A12,B1:B12,0)",
-        180.8381168378906,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS(15,A1:A12,B1:B12,0)",
-        191.24266992773434,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS(13,A1:A12,B1:B12,0)",
-        180.8381168378906,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS(13,A1:A12,B1:B12,4)",
-        149.80169475674302,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS(15,A1:A12,B1:B12,4)",
-        179.38058339625363,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS(13,A1:A12,B1:B12,1)",
-        149.80169475674302,
-    ),
-    ("sales", "=FORECAST.ETS(12,A1:A12,B1:B12,0)", 185.0),
-    (
-        "sales",
-        "=FORECAST.ETS.CONFINT(13,A1:A12,B1:B12,0.95,0)",
-        39.049330822456554,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS.CONFINT(15,A1:A12,B1:B12,0.9,4)",
-        7.256951634254313,
-    ),
-    ("sales", "=FORECAST.ETS.SEASONALITY(A1:A12,B1:B12)", 4.0),
-    ("sales", "=FORECAST.ETS.STAT(A1:A12,B1:B12,1,0)", 0.5),
-    ("sales", "=FORECAST.ETS.STAT(A1:A12,B1:B12,2,0)", 0.3),
-    ("sales", "=FORECAST.ETS.STAT(A1:A12,B1:B12,3,0)", 0.0),
-    (
-        "sales",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,4,0)",
-        0.6761990086223324,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,5,0)",
-        0.07889874451415939,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,6,0)",
-        12.601890615234376,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,7,0)",
-        19.923494069519993,
-    ),
-    ("sales", "=FORECAST.ETS.STAT(A1:A12,B1:B12,8,0)", 1.0),
-    ("sales", "=FORECAST.ETS.STAT(A1:A12,B1:B12,1,4)", 0.3),
-    ("sales", "=FORECAST.ETS.STAT(A1:A12,B1:B12,2,4)", 0.1),
-    ("sales", "=FORECAST.ETS.STAT(A1:A12,B1:B12,3,4)", 0.9),
-    (
-        "sales",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,4,4)",
-        0.10113838937923268,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,5,4)",
-        0.012652153156481667,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,6,4)",
-        1.8848518020675182,
-    ),
-    (
-        "sales",
-        "=FORECAST.ETS.STAT(A1:A12,B1:B12,7,4)",
-        2.547219345771265,
-    ),
-    ("sales", "=FORECAST.ETS.STAT(A1:A12,B1:B12,8,4)", 1.0),
-];
-
-#[test]
-fn forecast_ets_family_matches_the_js_engine_to_1e_9() {
-    for (name, formula, expected) in JS_FIXTURES {
-        let mut e = engine_with_series(name);
-        let actual = as_num(&eval_in(&mut e, formula), formula);
-        let tolerance = 1e-9 * expected.abs().max(1.0);
-        assert!(
-            (actual - expected).abs() <= tolerance,
-            "{name}: {formula} expected {expected}, got {actual}"
-        );
-    }
-}
-
 #[test]
 fn forecast_ets_seasonality_defaults_to_auto_detection() {
     let mut e = engine_with_series("seasonal");
-    // Omitted and 1 both auto-detect (period 4 here); 0 is Holt's linear method.
-    let auto = as_num(&eval_in(&mut e, "=FORECAST.ETS(13,A1:A12,B1:B12)"), "auto");
-    let one = as_num(&eval_in(&mut e, "=FORECAST.ETS(13,A1:A12,B1:B12,1)"), "one");
-    let four = as_num(
-        &eval_in(&mut e, "=FORECAST.ETS(13,A1:A12,B1:B12,4)"),
-        "four",
-    );
-    let none = as_num(
-        &eval_in(&mut e, "=FORECAST.ETS(13,A1:A12,B1:B12,0)"),
-        "none",
-    );
-    assert_eq!(auto, four);
-    assert_eq!(one, four);
-    assert!(
-        (four - 10.0).abs() < 1e-9,
-        "next cycle restarts at 10: {four}"
-    );
-    assert!((none - 37.985850047209965).abs() < 1e-9, "{none}");
+    let mut next = |seasonality: &str| {
+        let formula = format!("=FORECAST.ETS(13,A1:A12,B1:B12{seasonality})");
+        as_num(&eval_in(&mut e, &formula), &formula)
+    };
+    // Excel's answers. Left out, skipped and 1 all mean the season it finds: two steps in this
+    // history, though the whole of it repeats after four. 0 is none.
+    for (seasonality, excel) in [
+        ("", 17.298579433529262),
+        (",1", 17.298579433529262),
+        (",,1,1", 17.298579433529262),
+        (",2", 17.298579433529262),
+        (",4", 10.0),
+        (",0", 30.648790896465115),
+    ] {
+        let here = next(seasonality);
+        assert!((here - excel).abs() < 1e-9, "{seasonality}: {here}");
+    }
     let period = eval_in(&mut e, "=FORECAST.ETS.SEASONALITY(A1:A12,B1:B12)");
-    assert_eq!(as_num(&period, "seasonality"), 4.0);
-    // Skipped slots take the defaults.
-    let skipped = as_num(
-        &eval_in(&mut e, "=FORECAST.ETS(13,A1:A12,B1:B12,,1,1)"),
-        "skipped",
-    );
-    assert_eq!(skipped, four);
+    assert_eq!(as_num(&period, "seasonality"), 2.0);
 }
 
 #[test]
@@ -473,7 +126,7 @@ fn forecast_ets_accepts_inline_arrays_and_unsorted_timelines() {
 #[test]
 fn forecast_ets_error_kinds() {
     let mut e = engine_with_series("linear");
-    // Mismatched series sizes and fewer than two numeric pairs are #N/A; three points fit
+    // Mismatched series sizes are #N/A and fewer than two numeric pairs #DIV/0!; three points fit
     // (rowsncolumns/spreadsheet#642 B-01: Excel has no four-point floor).
     assert_error(
         eval_in(&mut e, "=FORECAST.ETS(11,A1:A10,B1:B9)"),
@@ -482,7 +135,7 @@ fn forecast_ets_error_kinds() {
     );
     assert_error(
         eval_in(&mut e, "=FORECAST.ETS(30,A20:A21,B20:B21)"),
-        ExcelErrorKind::Na,
+        ExcelErrorKind::Div,
         "no numeric pairs",
     );
     let three = as_num(
@@ -493,22 +146,22 @@ fn forecast_ets_error_kinds() {
         (three - 40.0).abs() < 1e-9,
         "three points of 10,20,30 → 40: {three}"
     );
-    // A target before the end of the history is #NUM!.
+    // A target inside the history is counted back from its end; one before it is #NUM!.
+    let inside = eval_in(&mut e, "=FORECAST.ETS(3,A1:A10,B1:B10)");
+    assert!((as_num(&inside, "in-history target") - 30.0).abs() < 1e-9);
     assert_error(
-        eval_in(&mut e, "=FORECAST.ETS(3,A1:A10,B1:B10)"),
+        eval_in(&mut e, "=FORECAST.ETS(0,A1:A10,B1:B10)"),
         ExcelErrorKind::Num,
-        "in-history target",
+        "a target before the history",
     );
-    // seasonality outside 0..=8760, data_completion outside {0,1}, aggregation outside 1..=7.
+    // A season longer than the history can show is none: 8760 is only what Excel's help names.
+    let long = eval_in(&mut e, "=FORECAST.ETS(11,A1:A10,B1:B10,8761)");
+    assert!((as_num(&long, "a long season") - 110.0).abs() < 1e-9);
+    // A negative seasonality, data_completion outside {0,1}, aggregation outside 1..=7.
     assert_error(
         eval_in(&mut e, "=FORECAST.ETS(11,A1:A10,B1:B10,-1)"),
         ExcelErrorKind::Num,
         "negative seasonality",
-    );
-    assert_error(
-        eval_in(&mut e, "=FORECAST.ETS(11,A1:A10,B1:B10,8761)"),
-        ExcelErrorKind::Num,
-        "seasonality cap",
     );
     assert_error(
         eval_in(&mut e, "=FORECAST.ETS(11,A1:A10,B1:B10,1,2)"),
@@ -520,17 +173,14 @@ fn forecast_ets_error_kinds() {
         ExcelErrorKind::Num,
         "aggregation",
     );
-    // CONFINT's confidence level is strictly inside (0, 1).
+    // CONFINT's confidence level runs from 0, which leaves no width, up to but not 1.
     assert_error(
         eval_in(&mut e, "=FORECAST.ETS.CONFINT(11,A1:A10,B1:B10,1)"),
         ExcelErrorKind::Num,
         "confidence 1",
     );
-    assert_error(
-        eval_in(&mut e, "=FORECAST.ETS.CONFINT(11,A1:A10,B1:B10,0)"),
-        ExcelErrorKind::Num,
-        "confidence 0",
-    );
+    let none = eval_in(&mut e, "=FORECAST.ETS.CONFINT(11,A1:A10,B1:B10,0)");
+    assert_eq!(as_num(&none, "confidence 0"), 0.0);
     // STAT's statistic_type is 1..=8.
     assert_error(
         eval_in(&mut e, "=FORECAST.ETS.STAT(A1:A10,B1:B10,9)"),
