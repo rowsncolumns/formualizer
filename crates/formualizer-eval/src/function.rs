@@ -209,7 +209,16 @@ pub trait Function: Send + Sync + 'static {
         // before the arguments are checked one by one (a list is no number).
         if args.len() >= self.min_args()
             && let Some(kinds) = crate::lift::places(self.name())
-            && let Some(lifted) = crate::lift::lift_places(self, kinds, args, ctx)?
+            && let Some(lifted) = crate::lift::lift_places(
+                &crate::lift::Lifting {
+                    name: self.name(),
+                    kinds,
+                    schema: self.arg_schema(),
+                    min_args: self.min_args(),
+                },
+                args,
+                &|args| self.eval(args, ctx),
+            )?
         {
             return Ok(lifted);
         }
@@ -235,7 +244,7 @@ pub trait Function: Send + Sync + 'static {
         // them). Functions opt in with `ELEMENTWISE`; every other function keeps seeing
         // its range arguments whole.
         if self.caps().contains(FnCaps::ELEMENTWISE)
-            && let Some(lifted) = crate::lift::lift_elementwise(self, args, ctx)?
+            && let Some(lifted) = crate::lift::lift_elementwise(args, &|args| self.eval(args, ctx))?
         {
             return Ok(lifted);
         }
