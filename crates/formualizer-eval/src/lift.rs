@@ -9,10 +9,9 @@
 //! places and a range in others, or that treats a range otherwise than a list, says so by place
 //! ([`places`]).
 
-use crate::args::{ValidationOptions, validate_and_prepare};
+use crate::args::{ArgSchema, ValidationOptions, validate_and_prepare};
 use crate::array_size::check_held;
-use crate::function::Function;
-use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
+use crate::traits::{ArgumentHandle, CalcValue};
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::{ASTNode, ASTNodeType};
 use rustc_hash::FxHashMap;
@@ -108,7 +107,7 @@ pub(crate) fn pick(rows: &[Vec<LiteralValue>], shape: Shape, i: usize, j: usize)
 pub(crate) fn lift_array_arguments<'a, 'b>(
     args: &[ArgumentHandle<'a, 'b>],
     positions: &[usize],
-    eval: &dyn for<'x> Fn(&[ArgumentHandle<'x, 'b>]) -> Result<CalcValue<'b>, ExcelError>,
+    eval: &Eval<'_, 'b>,
 ) -> Result<Option<CalcValue<'b>>, ExcelError> {
     let mut arrays: Vec<(usize, Vec<Vec<LiteralValue>>, Shape)> = Vec::new();
     let mut shapes: Vec<Shape> = Vec::new();
@@ -163,13 +162,17 @@ pub(crate) fn lift_array_arguments<'a, 'b>(
     Ok(Some(CalcValue::Scalar(LiteralValue::Array(out))))
 }
 
-/// Evaluate `fun` once per broadcast element when at least one argument is a multi-cell
+/// A function's own `eval`. Handed over as a callback and not as a type, so that what goes through
+/// lists is compiled once and not once for each function: a browser downloads and compiles it.
+type Eval<'e, 'b> =
+    dyn for<'x> Fn(&[ArgumentHandle<'x, 'b>]) -> Result<CalcValue<'b>, ExcelError> + 'e;
+
+/// Call `eval` once per broadcast element when at least one argument is a multi-cell
 /// array or range. Returns `None` when every argument is scalar-shaped so the caller can
 /// take the normal path.
-pub(crate) fn lift_elementwise<'a, 'b, 'c, F: Function + ?Sized>(
-    fun: &F,
-    args: &'c [ArgumentHandle<'a, 'b>],
-    ctx: &dyn FunctionContext<'b>,
+pub(crate) fn lift_elementwise<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    eval: &Eval<'_, 'b>,
 ) -> Result<Option<CalcValue<'b>>, ExcelError> {
     if args.is_empty() {
         return Ok(None);
@@ -204,7 +207,7 @@ pub(crate) fn lift_elementwise<'a, 'b, 'c, F: Function + ?Sized>(
                 .iter()
                 .map(|n| ArgumentHandle::new(n, interp.clone()))
                 .collect();
-            let cell = match fun.eval(&handles, ctx) {
+            let cell = match eval(&handles) {
                 Ok(cv) => match cv.into_literal() {
                     // A function that itself produced an array for one element keeps
                     // the result shape sane by contributing its top-left value.
@@ -325,23 +328,30 @@ pub(crate) fn goes_through(name: &str, index: usize) -> bool {
     places(&name.to_ascii_uppercase()).is_some_and(|kinds| place(kinds, index) != Place::Whole)
 }
 
-/// The call `fun(args)` with every list and range where its `kinds` say one value is taken gone
+/// What [`lift_places`] asks of the function it calls.
+pub(crate) struct Lifting {
+    pub name: &'static str,
+    pub kinds: &'static str,
+    pub schema: &'static [ArgSchema],
+    pub min_args: usize,
+}
+
+/// The call of a function with every list and range where its `kinds` say one value is taken gone
 /// through as Excel does. `None` when there is none: the caller takes its normal path.
 ///
 /// A whole column or row written in such a place (`SLN(A:A,…)`) is left to the function: in a
 /// file from before dynamic arrays it is the one cell on the formula's own row.
-pub(crate) fn lift_places<'a, 'b, F: Function + ?Sized>(
-    fun: &F,
-    kinds: &str,
-    args: &[ArgumentHandle<'a, 'b>],
-    ctx: &dyn FunctionContext<'b>,
+pub(crate) fn lift_places<'b>(
+    fun: &Lifting,
+    args: &[ArgumentHandle<'_, 'b>],
+    eval: &Eval<'_, 'b>,
 ) -> Result<Option<CalcValue<'b>>, ExcelError> {
     // `AGGREGATE` takes a k with the functions that have one, 14 to 19; with any other, what stands
     // there is a further range.
-    let kinds = if fun.name() == "AGGREGATE" && !aggregates_by_rank(args) {
+    let kinds = if fun.name == "AGGREGATE" && !aggregates_by_rank(args) {
         "vvr"
     } else {
-        kinds
+        fun.kinds
     };
     let refused = |kind| {
         Ok(Some(CalcValue::Scalar(LiteralValue::Error(
@@ -378,7 +388,7 @@ pub(crate) fn lift_places<'a, 'b, F: Function + ?Sized>(
             continue;
         };
         if place == Place::LineOfTable
-            && let Some(kind) = line_not_in_the_table(fun.name(), args, &rows)
+            && let Some(kind) = line_not_in_the_table(fun.name, args, &rows)
         {
             return refused(kind);
         }
@@ -415,13 +425,13 @@ pub(crate) fn lift_places<'a, 'b, F: Function + ?Sized>(
             .collect();
         validate_and_prepare(
             &handles,
-            fun.arg_schema(),
+            fun.schema,
             ValidationOptions {
                 warn_only: false,
-                min_args: fun.min_args(),
+                min_args: fun.min_args,
             },
         )?;
-        fun.eval(&handles, ctx)
+        eval(&handles)
     };
     if each.is_empty() {
         return Ok(Some(match answer(0, 0) {
