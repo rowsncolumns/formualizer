@@ -9,7 +9,7 @@
 //! (Σ A_i / NL_i) anchored on the odd coupon date, as Excel documents for ACCRINT and the ODD*
 //! functions.
 
-use super::super::utils::toolpak_num_for;
+use super::super::utils::{given, toolpak_num_for};
 use super::accrued_interest::accrued_periods;
 use super::odd_period::{FirstPeriod, LastPeriod, Terms};
 use crate::args::ArgSchema;
@@ -313,11 +313,11 @@ impl Function for AccrintFn {
         let first_interest = serial_to_date_for(args[1].date_system(), coerce_num(&args[1])?)?;
         let settlement = serial_to_date_for(args[2].date_system(), coerce_num(&args[2])?)?;
         let rate = coerce_num(&args[3])?;
-        let par = coerce_num(&args[4])?;
+        let par = given(args, 4).map_or(Ok(1000.0), coerce_num)?;
         let frequency = coerce_num(&args[5])?.trunc() as i32;
         let basis_int = opt_num(args, 6)?.map_or(0, |v| v.trunc() as i32);
         // Never read from a text, not even "TRUE".
-        let from_issue = match args.get(7).filter(|arg| !arg.is_skipped()) {
+        let from_issue = match given(args, 7) {
             None => true,
             Some(method) => match method.value()?.into_literal() {
                 LiteralValue::Error(e) => return Err(e),
@@ -450,7 +450,7 @@ impl Function for AccrintmFn {
         let issue_serial = coerce_num(&args[0])?;
         let settlement_serial = coerce_num(&args[1])?;
         let rate = coerce_num(&args[2])?;
-        let par = coerce_num(&args[3])?;
+        let par = given(args, 3).map_or(Ok(1000.0), coerce_num)?;
         let basis_int = if args.len() > 4 {
             coerce_num(&args[4])?.trunc() as i32
         } else {

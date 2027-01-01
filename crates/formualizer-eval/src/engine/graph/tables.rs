@@ -155,7 +155,7 @@ impl DependencyGraph {
                 self.store.kind(dependent),
                 VertexKind::FormulaScalar | VertexKind::FormulaArray
             ) && let Some(ast) = self.get_formula(dependent)
-                && crate::engine::range_envelope::has_range_operator(&ast)
+                && crate::engine::range_envelope::has_envelope(&ast)
             {
                 self.rebuild_formula_dependencies(dependent, &ast);
             }

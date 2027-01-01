@@ -2833,82 +2833,25 @@ fn parse_complex(s: &str) -> Result<(f64, f64, char), ExcelError> {
     }
 }
 
-/// Clean up floating point noise by rounding values very close to integers
-fn clean_float(val: f64) -> f64 {
-    let rounded = val.round();
-    if (val - rounded).abs() < 1e-10 {
-        rounded
-    } else {
-        val
+/// A complex number as Excel spells it, each part in 15 significant digits and a part of 0 left
+/// out, however small the other: `IMSQRT("-1")` is `6.12323399573677E-17+i`. `#NUM!` when a part
+/// is no number.
+fn format_complex(real: f64, imag: f64, suffix: char) -> Result<String, ExcelError> {
+    if !(real.is_finite() && imag.is_finite()) {
+        return Err(ExcelError::new_num());
     }
+    Ok(formualizer_common::complex_to_excel_text(
+        real, imag, suffix,
+    ))
 }
 
-/// A non-integer complex component the way Excel spells it: 15 significant digits
-/// (`IMEXP("1+i")` → `1.46869393991589+2.28735528717884i`), never the 17-digit `f64` print.
-fn excel_part(v: f64) -> String {
-    formualizer_common::number_to_excel_text(v)
-}
-
-/// Format a complex number as a string
-fn format_complex(real: f64, imag: f64, suffix: char) -> String {
-    // Clean up floating point noise
-    let real = clean_float(real);
-    let imag = clean_float(imag);
-
-    // Handle special cases for cleaner output
-    let real_is_zero = real.abs() < 1e-15;
-    let imag_is_zero = imag.abs() < 1e-15;
-
-    if real_is_zero && imag_is_zero {
-        return "0".to_string();
-    }
-
-    if imag_is_zero {
-        // Purely real
-        if real == real.trunc() && real.abs() < 1e15 {
-            return format!("{}", real as i64);
-        }
-        return excel_part(real);
-    }
-
-    if real_is_zero {
-        // Purely imaginary
-        if (imag - 1.0).abs() < 1e-15 {
-            return format!("{}", suffix);
-        }
-        if (imag + 1.0).abs() < 1e-15 {
-            return format!("-{}", suffix);
-        }
-        if imag == imag.trunc() && imag.abs() < 1e15 {
-            return format!("{}{}", imag as i64, suffix);
-        }
-        return format!("{}{}", excel_part(imag), suffix);
-    }
-
-    // Both parts are non-zero
-    let real_str = if real == real.trunc() && real.abs() < 1e15 {
-        format!("{}", real as i64)
+/// The sine and the cosine of an angle; no number for one as far out as `SIN` refuses.
+fn sine_and_cosine(angle: f64) -> (f64, f64) {
+    if angle.abs() >= 134_217_728.0 {
+        (f64::NAN, f64::NAN)
     } else {
-        excel_part(real)
-    };
-
-    let imag_str = if (imag - 1.0).abs() < 1e-15 {
-        format!("+{}", suffix)
-    } else if (imag + 1.0).abs() < 1e-15 {
-        format!("-{}", suffix)
-    } else if imag > 0.0 {
-        if imag == imag.trunc() && imag.abs() < 1e15 {
-            format!("+{}{}", imag as i64, suffix)
-        } else {
-            format!("+{}{}", excel_part(imag), suffix)
-        }
-    } else if imag == imag.trunc() && imag.abs() < 1e15 {
-        format!("{}{}", imag as i64, suffix)
-    } else {
-        format!("{}{}", excel_part(imag), suffix)
-    };
-
-    format!("{}{}", real_str, imag_str)
+        angle.sin_cos()
+    }
 }
 
 /// Coerce a LiteralValue to a complex number string
@@ -3033,7 +2976,7 @@ impl Function for ComplexFn {
             'i'
         };
 
-        let result = format_complex(real, imag, suffix);
+        let result = format_complex(real, imag, suffix)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
     }
 }
@@ -3265,8 +3208,9 @@ impl Function for ImAbsFn {
             Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
         };
 
-        let abs = (real * real + imag * imag).sqrt();
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(abs)))
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            real.hypot(imag),
+        )))
     }
 }
 
@@ -3344,7 +3288,7 @@ impl Function for ImArgumentFn {
         };
 
         // Excel returns #DIV/0! for IMARGUMENT(0)
-        if real.abs() < 1e-15 && imag.abs() < 1e-15 {
+        if real == 0.0 && imag == 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_div(),
             )));
@@ -3413,23 +3357,7 @@ impl Function for ImConjugateFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let inumber = match args[0].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => match coerce_complex_str(&other) {
-                Ok(s) => s,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-            },
-        };
-
-        let (real, imag, suffix) = match parse_complex(&inumber) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
-        let result = format_complex(real, -imag, suffix);
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+        eval_complex_unary(args, |real, imag| Ok((real, -imag)))
     }
 }
 
@@ -3540,7 +3468,7 @@ impl Function for ImSumFn {
             sum_imag += imag;
         }
 
-        let result = format_complex(sum_real, sum_imag, result_suffix);
+        let result = format_complex(sum_real, sum_imag, result_suffix)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
     }
 }
@@ -3634,7 +3562,7 @@ impl Function for ImSubFn {
         };
 
         let result_suffix = check_suffix_compatibility(suffix1, suffix2)?;
-        let result = format_complex(real1 - real2, imag1 - imag2, result_suffix);
+        let result = format_complex(real1 - real2, imag1 - imag2, result_suffix)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
     }
 }
@@ -3705,7 +3633,11 @@ impl Function for ImProductFn {
         let mut result_suffix = 'i';
         let mut first = true;
 
-        for arg in args {
+        // A place left empty is no factor.
+        for arg in args
+            .iter()
+            .filter(|arg| args.len() == 1 || !arg.is_skipped())
+        {
             let inumber = match arg.value()?.into_literal() {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
@@ -3736,7 +3668,7 @@ impl Function for ImProductFn {
             }
         }
 
-        let result = format_complex(prod_real, prod_imag, result_suffix);
+        let result = format_complex(prod_real, prod_imag, result_suffix)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
     }
 }
@@ -3831,7 +3763,7 @@ impl Function for ImDivFn {
 
         // Division by zero check - returns #DIV/0! for Excel compatibility
         let denom = c * c + d * d;
-        if denom.abs() < 1e-15 {
+        if c == 0.0 && d == 0.0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new_div(),
             )));
@@ -3843,7 +3775,7 @@ impl Function for ImDivFn {
         let real = (a * c + b * d) / denom;
         let imag = (b * c - a * d) / denom;
 
-        let result = format_complex(real, imag, result_suffix);
+        let result = format_complex(real, imag, result_suffix)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
     }
 }
@@ -3907,28 +3839,11 @@ impl Function for ImExpFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let inumber = match args[0].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => match coerce_complex_str(&other) {
-                Ok(s) => s,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-            },
-        };
-
-        let (a, b, suffix) = match parse_complex(&inumber) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
         // e^(a+bi) = e^a * (cos(b) + i*sin(b))
-        let exp_a = a.exp();
-        let real = exp_a * b.cos();
-        let imag = exp_a * b.sin();
-
-        let result = format_complex(real, imag, suffix);
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+        eval_complex_unary(args, |a, b| {
+            let (sin_b, cos_b) = sine_and_cosine(b);
+            Ok((a.exp() * cos_b, a.exp() * sin_b))
+        })
     }
 }
 
@@ -3990,35 +3905,8 @@ impl Function for ImLnFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let inumber = match args[0].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => match coerce_complex_str(&other) {
-                Ok(s) => s,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-            },
-        };
-
-        let (a, b, suffix) = match parse_complex(&inumber) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
-        // ln(0) is undefined
-        let modulus = (a * a + b * b).sqrt();
-        if modulus < 1e-15 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
-            )));
-        }
-
         // ln(z) = ln(|z|) + i*arg(z)
-        let real = modulus.ln();
-        let imag = b.atan2(a);
-
-        let result = format_complex(real, imag, suffix);
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+        eval_complex_unary(args, |a, b| Ok(logarithm(a, b, 1.0)))
     }
 }
 
@@ -4080,36 +3968,8 @@ impl Function for ImLog10Fn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let inumber = match args[0].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => match coerce_complex_str(&other) {
-                Ok(s) => s,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-            },
-        };
-
-        let (a, b, suffix) = match parse_complex(&inumber) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
-        // log10(0) is undefined
-        let modulus = (a * a + b * b).sqrt();
-        if modulus < 1e-15 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
-            )));
-        }
-
-        // log10(z) = ln(z) / ln(10) = (ln(|z|) + i*arg(z)) / ln(10)
-        let ln10 = 10.0_f64.ln();
-        let real = modulus.ln() / ln10;
-        let imag = b.atan2(a) / ln10;
-
-        let result = format_complex(real, imag, suffix);
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+        // log10(z) = ln(z) / ln(10)
+        eval_complex_unary(args, |a, b| Ok(logarithm(a, b, std::f64::consts::LN_10)))
     }
 }
 
@@ -4171,36 +4031,8 @@ impl Function for ImLog2Fn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let inumber = match args[0].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => match coerce_complex_str(&other) {
-                Ok(s) => s,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-            },
-        };
-
-        let (a, b, suffix) = match parse_complex(&inumber) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
-        // log2(0) is undefined
-        let modulus = (a * a + b * b).sqrt();
-        if modulus < 1e-15 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_num(),
-            )));
-        }
-
-        // log2(z) = ln(z) / ln(2) = (ln(|z|) + i*arg(z)) / ln(2)
-        let ln2 = 2.0_f64.ln();
-        let real = modulus.ln() / ln2;
-        let imag = b.atan2(a) / ln2;
-
-        let result = format_complex(real, imag, suffix);
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+        // log2(z) = ln(z) / ln(2)
+        eval_complex_unary(args, |a, b| Ok(logarithm(a, b, std::f64::consts::LN_2)))
     }
 }
 
@@ -4288,7 +4120,7 @@ impl Function for ImPowerFn {
         let theta = b.atan2(a);
 
         // Handle 0^n cases
-        if modulus < 1e-15 {
+        if modulus == 0.0 {
             if n > 0.0 {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
                     "0".to_string(),
@@ -4307,7 +4139,7 @@ impl Function for ImPowerFn {
         let real = r_n * n_theta.cos();
         let imag = r_n * n_theta.sin();
 
-        let result = format_complex(real, imag, suffix);
+        let result = format_complex(real, imag, suffix)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
     }
 }
@@ -4370,32 +4202,11 @@ impl Function for ImSqrtFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let inumber = match args[0].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => match coerce_complex_str(&other) {
-                Ok(s) => s,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-            },
-        };
-
-        let (a, b, suffix) = match parse_complex(&inumber) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
-        let modulus = (a * a + b * b).sqrt();
-        let theta = b.atan2(a);
-
         // sqrt(z) = sqrt(|z|) * (cos(theta/2) + i*sin(theta/2))
-        let sqrt_r = modulus.sqrt();
-        let half_theta = theta / 2.0;
-        let real = sqrt_r * half_theta.cos();
-        let imag = sqrt_r * half_theta.sin();
-
-        let result = format_complex(real, imag, suffix);
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+        eval_complex_unary(args, |a, b| {
+            let (size, half) = (a.hypot(b).sqrt(), b.atan2(a) / 2.0);
+            Ok((size * half.cos(), size * half.sin()))
+        })
     }
 }
 
@@ -4456,27 +4267,11 @@ impl Function for ImSinFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let inumber = match args[0].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => match coerce_complex_str(&other) {
-                Ok(s) => s,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-            },
-        };
-
-        let (a, b, suffix) = match parse_complex(&inumber) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
         // sin(a+bi) = sin(a)*cosh(b) + i*cos(a)*sinh(b)
-        let real = a.sin() * b.cosh();
-        let imag = a.cos() * b.sinh();
-
-        let result = format_complex(real, imag, suffix);
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+        eval_complex_unary(args, |a, b| {
+            let (sin_a, cos_a) = sine_and_cosine(a);
+            Ok((sin_a * b.cosh(), cos_a * b.sinh()))
+        })
     }
 }
 
@@ -4537,64 +4332,37 @@ impl Function for ImCosFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let inumber = match args[0].value()?.into_literal() {
-            LiteralValue::Error(e) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            other => match coerce_complex_str(&other) {
-                Ok(s) => s,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-            },
-        };
-
-        let (a, b, suffix) = match parse_complex(&inumber) {
-            Ok(c) => c,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        };
-
         // cos(a+bi) = cos(a)*cosh(b) - i*sin(a)*sinh(b)
-        let real = a.cos() * b.cosh();
-        let imag = -a.sin() * b.sinh();
-
-        let result = format_complex(real, imag, suffix);
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+        eval_complex_unary(args, |a, b| {
+            let (sin_a, cos_a) = sine_and_cosine(a);
+            Ok((cos_a * b.cosh(), -sin_a * b.sinh()))
+        })
     }
 }
 
-fn eval_complex_unary<'a, 'b, 'c, F>(
+fn eval_complex_unary<'a, 'b, 'c>(
     args: &'c [ArgumentHandle<'a, 'b>],
-    f: F,
-) -> Result<crate::traits::CalcValue<'b>, ExcelError>
-where
-    F: FnOnce(f64, f64, char) -> Result<(f64, f64, char), ExcelError>,
-{
-    if args.len() != 1 {
-        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value(),
-        )));
-    }
-    let inumber = match args[0].value()?.into_literal() {
-        LiteralValue::Error(e) => {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-        }
-        other => match coerce_complex_str(&other) {
-            Ok(s) => s,
-            Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-        },
+    f: impl FnOnce(f64, f64) -> Result<(f64, f64), ExcelError>,
+) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    let [inumber] = args else {
+        return Err(ExcelError::new_value());
     };
-    let (a, b, suffix) = match parse_complex(&inumber) {
-        Ok(c) => c,
-        Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
-    };
-    let (real, imag, suffix) = f(a, b, suffix)?;
-    if real.is_nan() || imag.is_nan() || real.is_infinite() || imag.is_infinite() {
-        return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_num(),
-        )));
-    }
-    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(
-        format_complex(real, imag, suffix),
-    )))
+    let text = coerce_complex_str(&inumber.value()?.into_literal())?;
+    let (a, b, suffix) = parse_complex(&text)?;
+    let (real, imag) = f(a, b)?;
+    let result = format_complex(real, imag, suffix)?;
+    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Text(result)))
+}
+
+/// The logarithm of `a + bi` to the base whose natural one is `of_base`; infinite for 0.
+fn logarithm(a: f64, b: f64, of_base: f64) -> (f64, f64) {
+    (a.hypot(b).ln() / of_base, b.atan2(a) / of_base)
+}
+
+/// Whether the hyperbolic cosine is too large for a number. One over a cosine or a sine with such a
+/// part is 0: `IMSEC("1E5i")`.
+fn past_every_number(hyperbolic: f64) -> bool {
+    hyperbolic.cosh().is_infinite()
 }
 
 /// Returns the hyperbolic cosine of a complex number.
@@ -4649,8 +4417,9 @@ impl Function for ImCoshFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_complex_unary(args, |a, b, suffix| {
-            Ok((a.cosh() * b.cos(), a.sinh() * b.sin(), suffix))
+        eval_complex_unary(args, |a, b| {
+            let (sin_b, cos_b) = sine_and_cosine(b);
+            Ok((a.cosh() * cos_b, a.sinh() * sin_b))
         })
     }
 }
@@ -4703,8 +4472,9 @@ impl Function for ImSinhFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_complex_unary(args, |a, b, suffix| {
-            Ok((a.sinh() * b.cos(), a.cosh() * b.sin(), suffix))
+        eval_complex_unary(args, |a, b| {
+            let (sin_b, cos_b) = sine_and_cosine(b);
+            Ok((a.sinh() * cos_b, a.cosh() * sin_b))
         })
     }
 }
@@ -4756,13 +4526,14 @@ impl Function for ImSecFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_complex_unary(args, |a, b, suffix| {
-            let cos_a = a.cos();
-            let sin_a = a.sin();
-            let cosh_b = b.cosh();
-            let sinh_b = b.sinh();
+        eval_complex_unary(args, |a, b| {
+            if past_every_number(b) {
+                return Ok((0.0, 0.0));
+            }
+            let (sin_a, cos_a) = sine_and_cosine(a);
+            let (cosh_b, sinh_b) = (b.cosh(), b.sinh());
             let denom = cos_a * cos_a * cosh_b * cosh_b + sin_a * sin_a * sinh_b * sinh_b;
-            Ok((cos_a * cosh_b / denom, sin_a * sinh_b / denom, suffix))
+            Ok((cos_a * cosh_b / denom, sin_a * sinh_b / denom))
         })
     }
 }
@@ -4814,13 +4585,14 @@ impl Function for ImSechFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_complex_unary(args, |a, b, suffix| {
-            let cosh_a = a.cosh();
-            let sinh_a = a.sinh();
-            let cos_b = b.cos();
-            let sin_b = b.sin();
+        eval_complex_unary(args, |a, b| {
+            if past_every_number(a) {
+                return Ok((0.0, 0.0));
+            }
+            let (cosh_a, sinh_a) = (a.cosh(), a.sinh());
+            let (sin_b, cos_b) = sine_and_cosine(b);
             let denom = cosh_a * cosh_a * cos_b * cos_b + sinh_a * sinh_a * sin_b * sin_b;
-            Ok((cosh_a * cos_b / denom, -sinh_a * sin_b / denom, suffix))
+            Ok((cosh_a * cos_b / denom, -sinh_a * sin_b / denom))
         })
     }
 }
@@ -4872,13 +4644,14 @@ impl Function for ImCscFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_complex_unary(args, |a, b, suffix| {
-            let cos_a = a.cos();
-            let sin_a = a.sin();
-            let cosh_b = b.cosh();
-            let sinh_b = b.sinh();
+        eval_complex_unary(args, |a, b| {
+            if past_every_number(b) {
+                return Ok((0.0, 0.0));
+            }
+            let (sin_a, cos_a) = sine_and_cosine(a);
+            let (cosh_b, sinh_b) = (b.cosh(), b.sinh());
             let denom = sin_a * sin_a * cosh_b * cosh_b + cos_a * cos_a * sinh_b * sinh_b;
-            Ok((sin_a * cosh_b / denom, -cos_a * sinh_b / denom, suffix))
+            Ok((sin_a * cosh_b / denom, -cos_a * sinh_b / denom))
         })
     }
 }
@@ -4930,13 +4703,14 @@ impl Function for ImCschFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_complex_unary(args, |a, b, suffix| {
-            let cosh_a = a.cosh();
-            let sinh_a = a.sinh();
-            let cos_b = b.cos();
-            let sin_b = b.sin();
+        eval_complex_unary(args, |a, b| {
+            if past_every_number(a) {
+                return Ok((0.0, 0.0));
+            }
+            let (cosh_a, sinh_a) = (a.cosh(), a.sinh());
+            let (sin_b, cos_b) = sine_and_cosine(b);
             let denom = sinh_a * sinh_a * cos_b * cos_b + cosh_a * cosh_a * sin_b * sin_b;
-            Ok((sinh_a * cos_b / denom, -cosh_a * sin_b / denom, suffix))
+            Ok((sinh_a * cos_b / denom, -cosh_a * sin_b / denom))
         })
     }
 }
@@ -4989,14 +4763,12 @@ impl Function for ImTanFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_complex_unary(args, |a, b, suffix| {
-            let tan_a = a.tan();
-            let tanh_b = b.tanh();
+        eval_complex_unary(args, |a, b| {
+            let (tan_a, tanh_b) = (a.tan(), b.tanh());
             let denom = 1.0 + tan_a * tan_a * tanh_b * tanh_b;
             Ok((
-                (tan_a - tan_a * tanh_b * tanh_b) / denom,
+                tan_a / b.cosh().powi(2) / denom,
                 (tanh_b + tan_a * tan_a * tanh_b) / denom,
-                suffix,
             ))
         })
     }
@@ -5050,20 +4822,19 @@ impl Function for ImCotFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        eval_complex_unary(args, |a, b, suffix| {
+        eval_complex_unary(args, |a, b| {
             if a == 0.0 && b != 0.0 {
-                return Ok((0.0, -1.0 / b.tanh(), suffix));
+                return Ok((0.0, -1.0 / b.tanh()));
             }
             if b == 0.0 {
-                return Ok((1.0 / a.tan(), 0.0, suffix));
+                return Ok((1.0 / a.tan(), 0.0));
             }
             let cot_a = 1.0 / a.tan();
             let coth_b = 1.0 / b.tanh();
             let denom = cot_a * cot_a + coth_b * coth_b;
             Ok((
-                (cot_a * coth_b * coth_b - cot_a) / denom,
+                cot_a / b.sinh().powi(2) / denom,
                 (-cot_a * cot_a * coth_b - coth_b) / denom,
-                suffix,
             ))
         })
     }
@@ -5490,7 +5261,7 @@ mod tests {
         assert_eq!(eval("=IMSEC(\"0\")"), LiteralValue::Text("1".into()));
         assert_eq!(
             eval("=IMCOT(\"1\")"),
-            LiteralValue::Text(format_complex(1.0 / 1.0f64.tan(), 0.0, 'i'))
+            LiteralValue::Text(format_complex(1.0 / 1.0f64.tan(), 0.0, 'i').unwrap())
         );
         assert_eq!(
             eval("=IMCSC(\"1.5707963267948966\")"),

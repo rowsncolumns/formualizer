@@ -414,7 +414,7 @@ impl DependencyGraph {
                     self.store.kind(vertex_id),
                     VertexKind::FormulaScalar | VertexKind::FormulaArray
                 ) && let Some(ast) = self.get_formula(vertex_id)
-                    && crate::engine::range_envelope::has_range_operator(&ast)
+                    && crate::engine::range_envelope::has_envelope(&ast)
                 {
                     self.rebuild_formula_dependencies(vertex_id, &ast);
                     self.mark_vertex_dirty(vertex_id);

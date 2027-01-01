@@ -124,8 +124,13 @@ fn find_element(
         let Some(start) = start_of(ctx, start_num)? else {
             return Ok(LiteralValue::Error(ExcelError::new_value()));
         };
+        // No text is found wherever the search starts, the end of the text included.
         if needle.is_empty() {
-            return Ok(LiteralValue::Int(1));
+            return Ok(if start <= hay.chars().count() {
+                LiteralValue::Int((start + 1) as i64)
+            } else {
+                LiteralValue::Error(ExcelError::new_value())
+            });
         }
         // FIND renvoie une position en CARACTERES (pas en octets) : indexer par char
         // evite la panique "char boundary" sur l'accentue et donne la position Excel.
@@ -226,8 +231,13 @@ fn search_element(
         let Some(start) = start_of(ctx, start_num)? else {
             return Ok(LiteralValue::Error(ExcelError::new_value()));
         };
+        // No text is found at every character, and not past the last one.
         if needle.is_empty() {
-            return Ok(LiteralValue::Int(1));
+            return Ok(if start < hay.chars().count() {
+                LiteralValue::Int((start + 1) as i64)
+            } else {
+                LiteralValue::Error(ExcelError::new_value())
+            });
         }
         // SEARCH renvoie une position en CARACTERES et accepte les jokers * et ?.
         // On indexe par char (pas par octet) -> pas de panique "char boundary" sur

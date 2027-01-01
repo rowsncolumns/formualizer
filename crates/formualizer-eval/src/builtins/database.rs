@@ -17,6 +17,7 @@
 //! Field argument:
 //! - String matching a column header (case-insensitive)
 //! - Number representing 1-based column index
+//! - Left empty, `DCOUNT` and `DCOUNTA` count the records themselves
 //!
 //! Criteria structure:
 //! - First row contains column headers (subset of database headers)
@@ -24,8 +25,10 @@
 //! - Multiple columns in same row have AND relationship
 //! - Supports comparison operators (>, <, >=, <=, <>), wildcards (*, ?)
 
-use super::utils::{ARG_ANY_ONE, coerce_num, criteria_match};
+use super::math::criteria_aggregates::counted_range;
+use super::utils::{ARG_ANY_ONE, criteria_match, given};
 use crate::args::{ArgSchema, CriteriaPredicate, parse_criteria};
+use crate::engine::range_view::RangeView;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use formualizer_common::{ExcelError, LiteralValue};
@@ -42,325 +45,250 @@ enum DAggregate {
     Product,
 }
 
-/// Resolve the field argument to a 0-based column index within the database.
-/// Field can be:
-/// - A string matching a column header (case-insensitive)
-/// - A number representing 1-based column index
+/// Names, of a field or of a header, that are compared without case and by what the cell holds: a
+/// column headed 2023 is found as `"2023"`, one headed by a date as the text of its number.
+fn name_of(value: &LiteralValue) -> String {
+    crate::coercion::to_text_invariant(value).to_lowercase()
+}
+
+fn column_named(name: &LiteralValue, headers: &[LiteralValue]) -> Option<usize> {
+    let name = name_of(name);
+    headers
+        .iter()
+        .position(|header| !matches!(header, LiteralValue::Empty) && name_of(header) == name)
+}
+
+/// The column of the database that `field` names: a text by its header, a number by its place.
 fn resolve_field_index(
     field: &LiteralValue,
     headers: &[LiteralValue],
 ) -> Result<usize, ExcelError> {
     match field {
-        LiteralValue::Text(name) => {
-            let name_lower = name.to_lowercase();
-            for (i, h) in headers.iter().enumerate() {
-                if let LiteralValue::Text(hdr) = h
-                    && hdr.to_lowercase() == name_lower
-                {
-                    return Ok(i);
-                }
-            }
-            Err(ExcelError::new_value()
-                .with_message(format!("Field '{}' not found in database headers", name)))
-        }
-        LiteralValue::Number(n) => {
-            let idx = *n as i64;
-            if idx < 1 || idx as usize > headers.len() {
-                return Err(ExcelError::new_value().with_message(format!(
-                    "Field index {} out of range (1-{})",
-                    idx,
-                    headers.len()
-                )));
-            }
-            Ok((idx - 1) as usize)
-        }
-        LiteralValue::Int(i) => {
-            if *i < 1 || *i as usize > headers.len() {
-                return Err(ExcelError::new_value().with_message(format!(
-                    "Field index {} out of range (1-{})",
-                    i,
-                    headers.len()
-                )));
-            }
-            Ok((*i - 1) as usize)
-        }
-        _ => Err(ExcelError::new_value().with_message("Field must be text or number")),
-    }
-}
-
-/// Parse criteria range into a list of criteria rows.
-/// Each row is a vector of (column_index, predicate) pairs.
-/// Multiple rows have OR relationship; columns within a row have AND relationship.
-fn parse_criteria_range(
-    criteria_view: &crate::engine::range_view::RangeView<'_>,
-    db_headers: &[LiteralValue],
-) -> Result<Vec<Vec<(usize, CriteriaPredicate)>>, ExcelError> {
-    // Rows and columns past the ones the sheet reaches are blank, and a blank cell is no criterion.
-    let (crit_rows, crit_cols) = criteria_view.stored_dims();
-    if crit_rows < 1 || crit_cols < 1 {
-        return Ok(vec![]);
-    }
-
-    // First row is criteria headers - map to database column indices. A criteria column whose
-    // header names no database column sets no criterion.
-    let mut crit_col_map: Vec<(usize, usize)> = Vec::new();
-    for c in 0..crit_cols {
-        if let LiteralValue::Text(name) = &criteria_view.get_cell(0, c) {
-            let name_lower = name.to_lowercase();
-            let found = db_headers.iter().position(
-                |h| matches!(h, LiteralValue::Text(hdr) if hdr.to_lowercase() == name_lower),
-            );
-            crit_col_map.extend(found.map(|db_col| (c, db_col)));
-        }
-    }
-
-    // Parse criteria rows (starting from row 1)
-    let mut criteria_rows = Vec::new();
-    for r in 1..crit_rows {
-        let mut row_criteria = Vec::new();
-        let mut has_any_criteria = false;
-
-        for &(c, db_col) in &crit_col_map {
-            let crit_val = criteria_view.get_cell(r, c);
-            if matches!(crit_val, LiteralValue::Empty) {
-                continue;
-            }
-
-            let pred = parse_criteria(&crit_val)?;
-            row_criteria.push((db_col, pred));
-            has_any_criteria = true;
-        }
-
-        if has_any_criteria {
-            criteria_rows.push(row_criteria);
-        }
-    }
-
-    Ok(criteria_rows)
-}
-
-/// Check if a database row matches any of the criteria rows (OR relationship).
-/// Each criteria row is a list of (column_index, predicate) pairs (AND relationship).
-fn row_matches_criteria(
-    db_view: &crate::engine::range_view::RangeView<'_>,
-    row: usize,
-    criteria_rows: &[Vec<(usize, CriteriaPredicate)>],
-) -> bool {
-    // If no criteria, all rows match
-    if criteria_rows.is_empty() {
-        return true;
-    }
-
-    // OR relationship between criteria rows
-    for crit_row in criteria_rows {
-        let mut all_match = true;
-        // AND relationship within a criteria row
-        for (col_idx, pred) in crit_row {
-            let cell_val = db_view.get_cell(row, *col_idx);
-            if !criteria_match(pred, &cell_val) {
-                all_match = false;
-                break;
-            }
-        }
-        if all_match {
-            return true;
-        }
-    }
-
-    false
-}
-
-/// Records what a D-function takes from the records of its database: the columns its criteria
-/// test, and the field of each record that matches. A total kept under the field's column does not
-/// read itself. The header row is recorded by the caller, before the field is looked up in it.
-fn record_matching_records<'b>(
-    ctx: &dyn FunctionContext<'b>,
-    db_view: &crate::engine::range_view::RangeView<'b>,
-    criteria_rows: &[Vec<(usize, CriteriaPredicate)>],
-    field_idx: usize,
-) {
-    if !ctx.records_reads() {
-        return;
-    }
-    let (rows, _) = db_view.dims();
-    let tested: std::collections::BTreeSet<usize> = criteria_rows
-        .iter()
-        .flatten()
-        .map(|(col, _)| *col)
-        .collect();
-    for col in tested {
-        ctx.record_read(&db_view.sub_view(0, col, rows, 1));
-    }
-    // Neighbouring records are recorded together.
-    let mut first = None;
-    for row in 1..=rows {
-        let holds = row < rows && row_matches_criteria(db_view, row, criteria_rows);
-        match first {
-            None if holds => first = Some(row),
-            Some(start) if !holds => {
-                ctx.record_read(&db_view.sub_view(start, field_idx, row - start, 1));
-                first = None;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Core evaluation function for all D-functions.
-fn eval_d_function<'a, 'b>(
-    args: &[ArgumentHandle<'a, 'b>],
-    ctx: &dyn FunctionContext<'b>,
-    agg_type: DAggregate,
-) -> Result<CalcValue<'b>, ExcelError> {
-    if args.len() != 3 {
-        return Ok(CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value().with_message(format!(
-                "D-function expects 3 arguments, got {}",
-                args.len()
-            )),
-        )));
-    }
-
-    // Get database range
-    let db_view = match args[0].range_view_unread() {
-        Ok(v) => v,
-        Err(_) => {
-            // Try to get as array literal
-            let val = args[0].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Database must be a range or array"),
-                )));
-            }
-        }
-    };
-
-    let (db_rows, db_cols) = db_view.dims();
-    if db_rows < 2 || db_cols < 1 {
-        return Ok(CalcValue::Scalar(LiteralValue::Error(
+        LiteralValue::Text(name) => column_named(field, headers).ok_or_else(|| {
             ExcelError::new_value()
-                .with_message("Database must have headers and at least one data row"),
-        )));
-    }
-
-    // Get database headers (first row)
-    ctx.record_read(&db_view.sub_view(0, 0, 1, db_cols));
-    let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
-
-    // Get field argument and resolve to column index
-    let field_val = args[1].value()?.into_literal();
-    let field_idx = resolve_field_index(&field_val, &headers)?;
-
-    // Get criteria range
-    let crit_view = match args[2].range_view() {
-        Ok(v) => v,
-        Err(_) => {
-            let val = args[2].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Criteria must be a range or array"),
+                .with_message(format!("Field '{name}' not found in database headers"))
+        }),
+        LiteralValue::Error(e) => Err(e.clone()),
+        other => {
+            let place = other.as_serial_number().map_or(0, |n| n as i64);
+            if place < 1 || place as usize > headers.len() {
+                return Err(ExcelError::new_value().with_message(format!(
+                    "Field index {place} out of range (1-{})",
+                    headers.len()
                 )));
             }
+            Ok((place - 1) as usize)
         }
-    };
+    }
+}
 
-    // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
-    record_matching_records(ctx, &db_view, &criteria_rows, field_idx);
+/// The criteria of one row, which all have to hold. None of them is a row every record meets.
+type Criteria = Vec<(usize, CriteriaPredicate)>;
 
-    // Collect matching values from the field column
-    let mut values: Vec<f64> = Vec::new();
+/// The rows of a criteria range, one of which has to hold.
+///
+/// A blank cell, or an empty text, is no criterion, so a row of nothing but those is met by every
+/// record, and so is the database by a criteria range that reaches one row too far: a whole column
+/// does. Under a header that names no field stands not a criterion but what is true of a record or
+/// is not, for which Excel takes a formula written of the first one. Here it is read as it stands.
+fn parse_criteria_range(
+    criteria_view: &RangeView<'_>,
+    db_headers: &[LiteralValue],
+) -> Result<Vec<Criteria>, ExcelError> {
+    let (rows, _) = criteria_view.dims();
+    if rows < 2 {
+        return Err(ExcelError::new_value()
+            .with_message("Criteria must have a header row and a row of criteria"));
+    }
+    // Rows and columns past the ones the sheet reaches are blank.
+    let (stored_rows, stored_cols) = criteria_view.stored_dims();
+    let fields: Vec<Option<usize>> = (0..stored_cols)
+        .map(|c| match &criteria_view.get_cell(0, c) {
+            LiteralValue::Empty => None,
+            header => column_named(header, db_headers),
+        })
+        .collect();
 
-    // Iterate over data rows (starting from row 1, skipping header)
-    for row in 1..db_rows {
-        if row_matches_criteria(&db_view, row, &criteria_rows) {
-            let cell_val = db_view.get_cell(row, field_idx);
+    let mut alternatives = Vec::new();
+    'rows: for r in 1..rows.min(stored_rows.max(1) + 1) {
+        let mut criteria = Vec::new();
+        for (c, field) in fields.iter().enumerate() {
+            let criterion = criteria_view.get_cell(r, c);
+            match (&criterion, field) {
+                (LiteralValue::Empty, _) => {}
+                (LiteralValue::Text(text), _) if text.is_empty() => {}
+                (_, Some(field)) => criteria.push((*field, parse_criteria(&criterion)?)),
+                (said, None) if said.as_serial_number().is_some_and(|n| n != 0.0) => {}
+                (_, None) => continue 'rows,
+            }
+        }
+        alternatives.push(criteria);
+    }
+    Ok(alternatives)
+}
 
-            // For DCOUNT, only count numeric cells
-            // For other functions, try to coerce to number
-            match &cell_val {
-                LiteralValue::Number(n) => values.push(*n),
-                LiteralValue::Int(i) => values.push(*i as f64),
-                LiteralValue::Boolean(b) => {
-                    // Include booleans for DCOUNT only when explicitly numeric context
-                    if agg_type != DAggregate::Count {
-                        values.push(if *b { 1.0 } else { 0.0 });
-                    }
-                }
-                LiteralValue::Empty => {
-                    // Empty cells are skipped for all D-functions
-                }
-                LiteralValue::Text(s) => {
-                    // Try numeric coercion for text
-                    if let Ok(n) = coerce_num(&cell_val) {
-                        values.push(n);
-                    }
-                    // Non-numeric text is skipped
-                }
-                LiteralValue::Error(e) => {
-                    // Propagate errors
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e.clone())));
+/// The cells of a range or of an array, `what` in the message where it is neither.
+fn cells_of<'b>(
+    arg: &ArgumentHandle<'_, 'b>,
+    view: Result<RangeView<'b>, ExcelError>,
+    what: &str,
+) -> Result<RangeView<'b>, ExcelError> {
+    view.or_else(|_| match arg.value()?.into_literal() {
+        LiteralValue::Array(rows) => Ok(RangeView::from_owned_rows(
+            rows,
+            crate::engine::DateSystem::Excel1900,
+        )),
+        LiteralValue::Error(e) => Err(e),
+        _ => Err(ExcelError::new_value().with_message(format!("{what} must be a range or array"))),
+    })
+}
+
+/// The database of a D-function, the field it takes and the criteria its records have to meet.
+struct Records<'b> {
+    database: RangeView<'b>,
+    /// `None` where the place of `field` is left empty.
+    field: Option<usize>,
+    criteria: Vec<Criteria>,
+}
+
+impl<'b> Records<'b> {
+    fn of(
+        args: &[ArgumentHandle<'_, 'b>],
+        ctx: &dyn FunctionContext<'b>,
+    ) -> Result<Self, ExcelError> {
+        if args.len() != 3 {
+            return Err(ExcelError::new_value()
+                .with_message(format!("Expected 3 arguments, got {}", args.len())));
+        }
+        let database = cells_of(&args[0], args[0].range_view_unread(), "Database")?;
+        let (rows, cols) = database.dims();
+        if rows < 2 || cols < 1 {
+            return Err(ExcelError::new_value()
+                .with_message("Database must have headers and at least one data row"));
+        }
+        ctx.record_read(&database.sub_view(0, 0, 1, cols));
+        let headers: Vec<LiteralValue> = (0..cols).map(|c| database.get_cell(0, c)).collect();
+        let field = match given(args, 1) {
+            Some(field) => Some(resolve_field_index(
+                &field.value()?.into_literal(),
+                &headers,
+            )?),
+            None => None,
+        };
+        let criteria = cells_of(&args[2], counted_range(&args[2], ctx), "Criteria")?;
+        let records = Self {
+            criteria: parse_criteria_range(&criteria, &headers)?,
+            database,
+            field,
+        };
+        records.record_reads(ctx);
+        Ok(records)
+    }
+
+    /// Whether a record meets one of the rows of criteria.
+    fn meets(&self, row: usize) -> bool {
+        self.criteria.iter().any(|criteria| {
+            criteria.iter().all(|(col, criterion)| {
+                criteria_match(criterion, &self.database.get_cell(row, *col))
+            })
+        })
+    }
+
+    /// The rows that meet the criteria, each with how many records it stands for: the blank ones
+    /// past the last the sheet reaches are all alike, and are one row here.
+    fn matching(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (rows, _) = self.database.dims();
+        let stored = self.database.stored_dims().0.clamp(1, rows);
+        (1..stored)
+            .map(|row| (row, 1))
+            .chain((stored < rows).then_some((stored, rows - stored)))
+            .filter(|(row, _)| self.meets(*row))
+    }
+
+    /// What the field holds in each record that meets the criteria.
+    fn values(&self) -> Result<impl Iterator<Item = (LiteralValue, usize)> + '_, ExcelError> {
+        let field = self
+            .field
+            .ok_or_else(|| ExcelError::new_value().with_message("A field is needed"))?;
+        Ok(self
+            .matching()
+            .map(move |(row, times)| (self.database.get_cell(row, field), times)))
+    }
+
+    /// The numbers and the errors among them. A text that reads as a number is not one, nor is TRUE.
+    fn numbers(&self) -> Result<impl Iterator<Item = Result<f64, ExcelError>> + '_, ExcelError> {
+        Ok(self.values()?.filter_map(|(value, _)| match value {
+            LiteralValue::Error(e) => Some(Err(e)),
+            LiteralValue::Text(_) | LiteralValue::Boolean(_) => None,
+            value => value.as_serial_number().map(Ok),
+        }))
+    }
+
+    /// Records what the function takes from the records of its database: the columns its criteria
+    /// test, and the field of each record that matches. A total kept under the field's column does
+    /// not read itself.
+    fn record_reads(&self, ctx: &dyn FunctionContext<'b>) {
+        if !ctx.records_reads() {
+            return;
+        }
+        let (rows, _) = self.database.dims();
+        let tested: std::collections::BTreeSet<usize> = self
+            .criteria
+            .iter()
+            .flatten()
+            .map(|(col, _)| *col)
+            .collect();
+        for col in tested {
+            ctx.record_read(&self.database.sub_view(0, col, rows, 1));
+        }
+        let Some(field) = self.field else {
+            return;
+        };
+        // Neighbouring records are recorded together.
+        let mut first = None;
+        for row in 1..=rows {
+            let holds = row < rows && self.meets(row);
+            match first {
+                None if holds => first = Some(row),
+                Some(start) if !holds => {
+                    ctx.record_read(&self.database.sub_view(start, field, row - start, 1));
+                    first = None;
                 }
                 _ => {}
             }
         }
     }
+}
 
-    // Compute aggregate result
-    let result = match agg_type {
-        DAggregate::Sum => {
-            let sum: f64 = values.iter().sum();
-            LiteralValue::Number(sum)
-        }
-        DAggregate::Average => {
-            if values.is_empty() {
-                LiteralValue::Error(ExcelError::new_div())
-            } else {
-                let sum: f64 = values.iter().sum();
-                LiteralValue::Number(sum / values.len() as f64)
-            }
-        }
-        DAggregate::Count => {
-            // DCOUNT counts only numeric cells
-            LiteralValue::Number(values.len() as f64)
-        }
-        DAggregate::Max => {
-            if values.is_empty() {
-                LiteralValue::Number(0.0)
-            } else {
-                let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                LiteralValue::Number(max)
-            }
-        }
-        DAggregate::Min => {
-            if values.is_empty() {
-                LiteralValue::Number(0.0)
-            } else {
-                let min = values.iter().cloned().fold(f64::INFINITY, f64::min);
-                LiteralValue::Number(min)
-            }
-        }
-        DAggregate::Product => {
-            if values.is_empty() {
-                LiteralValue::Number(0.0)
-            } else {
-                let product: f64 = values.iter().product();
-                LiteralValue::Number(product)
-            }
-        }
+/// What a D-function makes of the numbers of its field.
+fn eval_d_function<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
+    ctx: &dyn FunctionContext<'b>,
+    aggregate: DAggregate,
+) -> Result<CalcValue<'b>, ExcelError> {
+    let records = Records::of(args, ctx)?;
+    if aggregate == DAggregate::Count {
+        return counted(match records.field {
+            Some(_) => records.numbers()?.filter(Result::is_ok).count(),
+            None => records.matching().map(|(_, times)| times).sum(),
+        });
+    }
+    let numbers = records.numbers()?.collect::<Result<Vec<f64>, _>>()?;
+    let result = match aggregate {
+        DAggregate::Count => unreachable!("counted above"),
+        DAggregate::Average if numbers.is_empty() => return Err(ExcelError::new_div()),
+        _ if numbers.is_empty() => 0.0,
+        DAggregate::Sum => numbers.iter().sum(),
+        DAggregate::Average => numbers.iter().sum::<f64>() / numbers.len() as f64,
+        DAggregate::Max => numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        DAggregate::Min => numbers.iter().copied().fold(f64::INFINITY, f64::min),
+        DAggregate::Product => numbers.iter().product(),
     };
+    Ok(CalcValue::Scalar(LiteralValue::Number(result)))
+}
 
-    Ok(CalcValue::Scalar(result))
+fn counted<'b>(count: usize) -> Result<CalcValue<'b>, ExcelError> {
+    Ok(CalcValue::Scalar(LiteralValue::Number(count as f64)))
 }
 
 /// Statistical operation type for database variance/stdev functions
@@ -372,330 +300,59 @@ enum DStatOp {
     StdevPop,    // DSTDEVP - population standard deviation (n denominator)
 }
 
-/// Core evaluation function for database statistical functions (DVAR, DVARP, DSTDEV, DSTDEVP).
-fn eval_d_stat_function<'a, 'b>(
-    args: &[ArgumentHandle<'a, 'b>],
+/// `DVAR`, `DVARP`, `DSTDEV` and `DSTDEVP`.
+fn eval_d_stat_function<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
     ctx: &dyn FunctionContext<'b>,
     stat_op: DStatOp,
 ) -> Result<CalcValue<'b>, ExcelError> {
-    if args.len() != 3 {
-        return Ok(CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value().with_message(format!(
-                "D-function expects 3 arguments, got {}",
-                args.len()
-            )),
-        )));
+    let records = Records::of(args, ctx)?;
+    let numbers = records.numbers()?.collect::<Result<Vec<f64>, _>>()?;
+    let of_sample = matches!(stat_op, DStatOp::VarSample | DStatOp::StdevSample);
+    if numbers.len() < 1 + usize::from(of_sample) {
+        return Err(ExcelError::new_div());
     }
-
-    // Get database range
-    let db_view = match args[0].range_view_unread() {
-        Ok(v) => v,
-        Err(_) => {
-            let val = args[0].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Database must be a range or array"),
-                )));
-            }
-        }
-    };
-
-    let (db_rows, db_cols) = db_view.dims();
-    if db_rows < 2 || db_cols < 1 {
-        return Ok(CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value()
-                .with_message("Database must have headers and at least one data row"),
-        )));
-    }
-
-    // Get database headers (first row)
-    ctx.record_read(&db_view.sub_view(0, 0, 1, db_cols));
-    let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
-
-    // Get field argument and resolve to column index
-    let field_val = args[1].value()?.into_literal();
-    let field_idx = resolve_field_index(&field_val, &headers)?;
-
-    // Get criteria range
-    let crit_view = match args[2].range_view() {
-        Ok(v) => v,
-        Err(_) => {
-            let val = args[2].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Criteria must be a range or array"),
-                )));
-            }
-        }
-    };
-
-    // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
-    record_matching_records(ctx, &db_view, &criteria_rows, field_idx);
-
-    // Collect matching numeric values from the field column
-    let mut values: Vec<f64> = Vec::new();
-
-    for row in 1..db_rows {
-        if row_matches_criteria(&db_view, row, &criteria_rows) {
-            let cell_val = db_view.get_cell(row, field_idx);
-
-            match &cell_val {
-                LiteralValue::Number(n) => values.push(*n),
-                LiteralValue::Int(i) => values.push(*i as f64),
-                LiteralValue::Boolean(b) => {
-                    values.push(if *b { 1.0 } else { 0.0 });
-                }
-                LiteralValue::Text(s) => {
-                    if let Ok(n) = coerce_num(&cell_val) {
-                        values.push(n);
-                    }
-                }
-                LiteralValue::Error(e) => {
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e.clone())));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Compute statistical result
-    let result = match stat_op {
-        DStatOp::VarSample | DStatOp::StdevSample => {
-            // Sample variance/stdev requires at least 2 values
-            if values.len() < 2 {
-                LiteralValue::Error(ExcelError::new_div())
-            } else {
-                let n = values.len() as f64;
-                let mean = values.iter().sum::<f64>() / n;
-                let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
-                if matches!(stat_op, DStatOp::VarSample) {
-                    LiteralValue::Number(variance)
-                } else {
-                    LiteralValue::Number(variance.sqrt())
-                }
-            }
-        }
-        DStatOp::VarPop | DStatOp::StdevPop => {
-            // Population variance/stdev requires at least 1 value
-            if values.is_empty() {
-                LiteralValue::Error(ExcelError::new_div())
-            } else {
-                let n = values.len() as f64;
-                let mean = values.iter().sum::<f64>() / n;
-                let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-                if matches!(stat_op, DStatOp::VarPop) {
-                    LiteralValue::Number(variance)
-                } else {
-                    LiteralValue::Number(variance.sqrt())
-                }
-            }
-        }
-    };
-
-    Ok(CalcValue::Scalar(result))
+    let count = numbers.len() as f64;
+    let mean = numbers.iter().sum::<f64>() / count;
+    let squares = numbers.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
+    let variance = squares / if of_sample { count - 1.0 } else { count };
+    Ok(CalcValue::Scalar(LiteralValue::Number(match stat_op {
+        DStatOp::VarSample | DStatOp::VarPop => variance,
+        DStatOp::StdevSample | DStatOp::StdevPop => variance.sqrt(),
+    })))
 }
 
-/// Core evaluation function for DGET - returns single value matching criteria.
-fn eval_dget<'a, 'b>(
-    args: &[ArgumentHandle<'a, 'b>],
+/// `DGET`: what the field holds in the one record that meets the criteria. `#VALUE!` where none
+/// does or it holds nothing, `#NUM!` where several do.
+fn eval_dget<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
     ctx: &dyn FunctionContext<'b>,
 ) -> Result<CalcValue<'b>, ExcelError> {
-    if args.len() != 3 {
-        return Ok(CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value()
-                .with_message(format!("DGET expects 3 arguments, got {}", args.len())),
-        )));
-    }
-
-    // Get database range
-    let db_view = match args[0].range_view_unread() {
-        Ok(v) => v,
-        Err(_) => {
-            let val = args[0].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Database must be a range or array"),
-                )));
-            }
+    let records = Records::of(args, ctx)?;
+    let mut values = records.values()?;
+    match (values.next(), values.next()) {
+        (None, _) | (Some((LiteralValue::Empty, 1)), None) => {
+            Err(ExcelError::new_value().with_message("No record matches criteria"))
         }
-    };
-
-    let (db_rows, db_cols) = db_view.dims();
-    if db_rows < 2 || db_cols < 1 {
-        return Ok(CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value()
-                .with_message("Database must have headers and at least one data row"),
-        )));
+        (Some((value, 1)), None) => Ok(CalcValue::Scalar(value)),
+        _ => Err(ExcelError::new_num().with_message("More than one record matches criteria")),
     }
-
-    // Get database headers (first row)
-    ctx.record_read(&db_view.sub_view(0, 0, 1, db_cols));
-    let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
-
-    // Get field argument and resolve to column index
-    let field_val = args[1].value()?.into_literal();
-    let field_idx = resolve_field_index(&field_val, &headers)?;
-
-    // Get criteria range
-    let crit_view = match args[2].range_view() {
-        Ok(v) => v,
-        Err(_) => {
-            let val = args[2].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Criteria must be a range or array"),
-                )));
-            }
-        }
-    };
-
-    // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
-    record_matching_records(ctx, &db_view, &criteria_rows, field_idx);
-
-    // Find matching values
-    let mut matching_values: Vec<LiteralValue> = Vec::new();
-
-    for row in 1..db_rows {
-        if row_matches_criteria(&db_view, row, &criteria_rows) {
-            matching_values.push(db_view.get_cell(row, field_idx));
-        }
-    }
-
-    // DGET returns:
-    // - #VALUE! if no match
-    // - #NUM! if more than one match
-    // - The single value if exactly one match
-    let result = if matching_values.is_empty() {
-        LiteralValue::Error(ExcelError::new_value().with_message("No record matches criteria"))
-    } else if matching_values.len() > 1 {
-        LiteralValue::Error(
-            ExcelError::new_num().with_message("More than one record matches criteria"),
-        )
-    } else {
-        matching_values.into_iter().next().unwrap()
-    };
-
-    Ok(CalcValue::Scalar(result))
 }
 
-/// Core evaluation function for DCOUNTA - counts non-blank cells matching criteria.
-fn eval_dcounta<'a, 'b>(
-    args: &[ArgumentHandle<'a, 'b>],
+/// `DCOUNTA`: how many of the records that meet the criteria hold something in the field, an error
+/// and an empty text too, or how many there are where no field is given.
+fn eval_dcounta<'b>(
+    args: &[ArgumentHandle<'_, 'b>],
     ctx: &dyn FunctionContext<'b>,
 ) -> Result<CalcValue<'b>, ExcelError> {
-    if args.len() != 3 {
-        return Ok(CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value()
-                .with_message(format!("DCOUNTA expects 3 arguments, got {}", args.len())),
-        )));
-    }
-
-    // Get database range
-    let db_view = match args[0].range_view_unread() {
-        Ok(v) => v,
-        Err(_) => {
-            let val = args[0].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Database must be a range or array"),
-                )));
-            }
-        }
-    };
-
-    let (db_rows, db_cols) = db_view.dims();
-    if db_rows < 2 || db_cols < 1 {
-        return Ok(CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_value()
-                .with_message("Database must have headers and at least one data row"),
-        )));
-    }
-
-    // Get database headers (first row)
-    ctx.record_read(&db_view.sub_view(0, 0, 1, db_cols));
-    let headers: Vec<LiteralValue> = (0..db_cols).map(|c| db_view.get_cell(0, c)).collect();
-
-    // Get field argument and resolve to column index
-    let field_val = args[1].value()?.into_literal();
-    let field_idx = resolve_field_index(&field_val, &headers)?;
-
-    // Get criteria range
-    let crit_view = match args[2].range_view() {
-        Ok(v) => v,
-        Err(_) => {
-            let val = args[2].value()?.into_literal();
-            if let LiteralValue::Array(arr) = val {
-                crate::engine::range_view::RangeView::from_owned_rows(
-                    arr,
-                    crate::engine::DateSystem::Excel1900,
-                )
-            } else {
-                return Ok(CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_value().with_message("Criteria must be a range or array"),
-                )));
-            }
-        }
-    };
-
-    // Parse criteria
-    let criteria_rows = parse_criteria_range(&crit_view, &headers)?;
-    record_matching_records(ctx, &db_view, &criteria_rows, field_idx);
-
-    // Count non-blank cells in matching rows
-    let mut count = 0;
-
-    for row in 1..db_rows {
-        if row_matches_criteria(&db_view, row, &criteria_rows) {
-            let cell_val = db_view.get_cell(row, field_idx);
-
-            // DCOUNTA counts all non-blank cells (unlike DCOUNT which only counts numbers)
-            match &cell_val {
-                LiteralValue::Empty => {
-                    // Empty cells are NOT counted
-                }
-                LiteralValue::Text(s) if s.is_empty() => {
-                    // Empty strings are treated as blank and NOT counted
-                }
-                LiteralValue::Error(e) => {
-                    // Propagate errors
-                    return Ok(CalcValue::Scalar(LiteralValue::Error(e.clone())));
-                }
-                _ => {
-                    // All other values (numbers, non-empty text, booleans) are counted
-                    count += 1;
-                }
-            }
-        }
-    }
-
-    Ok(CalcValue::Scalar(LiteralValue::Number(count as f64)))
+    let records = Records::of(args, ctx)?;
+    counted(match records.field {
+        Some(_) => records
+            .values()?
+            .filter(|(value, _)| !matches!(value, LiteralValue::Empty))
+            .count(),
+        None => records.matching().map(|(_, times)| times).sum(),
+    })
 }
 
 /* ─────────────────────────── DSUM ──────────────────────────── */
@@ -709,7 +366,7 @@ pub struct DSumFn;
 /// # Remarks
 /// - Criteria rows are evaluated with OR semantics; populated criteria columns within one row are ANDed.
 /// - `field` resolves by case-insensitive header text or 1-based column index; unknown headers and out-of-range indexes return `#VALUE!`.
-/// - Non-numeric values in the target field are ignored unless they coerce to numbers.
+/// - Only numbers in the target field count: text is ignored, `"5"` too, and so are logical values.
 ///
 /// # Examples
 ///
@@ -2523,8 +2180,11 @@ mod tests {
     }
 
     fn make_criteria_all() -> LiteralValue {
-        // Criteria that matches all (just header, no criteria values)
-        LiteralValue::Array(vec![vec![LiteralValue::Text("Name".into())]])
+        // A blank row under the header is met by every record.
+        LiteralValue::Array(vec![
+            vec![LiteralValue::Text("Name".into())],
+            vec![LiteralValue::Empty],
+        ])
     }
 
     fn make_criteria_age_30() -> LiteralValue {

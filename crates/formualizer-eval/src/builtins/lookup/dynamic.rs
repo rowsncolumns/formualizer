@@ -19,7 +19,9 @@
 //! - PERFORMANCE: streaming FILTER without full materialization; UNIQUE using smallvec for tiny sets.
 
 use super::super::reference_fns::resolve_reference_bounds;
-use super::super::utils::{coerce_num_for, collapse_if_scalar, logical_arg, whole_number_arg};
+use super::super::utils::{
+    coerce_num_for, collapse_if_scalar, given, logical_arg, whole_number_arg,
+};
 use super::lookup_utils::{
     PreparedLookupMatcher, cmp_for_sort, find_exact_index_in_view, sort_ordering,
 };
@@ -1542,18 +1544,10 @@ impl Function for RandArrayFn {
         // Extract numbers (allow float but coerce to i64 for dimensions)
         let num = |a: &ArgumentHandle| coerce_num_for(a, &a.value()?.into_literal());
 
-        let rows = if !args.is_empty() {
-            num(&args[0])? as i64
-        } else {
-            1
-        };
-        let cols = if args.len() >= 2 {
-            num(&args[1])? as i64
-        } else {
-            1
-        };
-        let min_val = if args.len() >= 3 { num(&args[2])? } else { 0.0 };
-        let max_val = if args.len() >= 4 { num(&args[3])? } else { 1.0 };
+        let rows = given(args, 0).map_or(Ok(1.0), num)? as i64;
+        let cols = given(args, 1).map_or(Ok(1.0), num)? as i64;
+        let min_val = given(args, 2).map_or(Ok(0.0), num)?;
+        let max_val = given(args, 3).map_or(Ok(1.0), num)?;
         let whole_number = if args.len() >= 5 {
             logical_arg(&args[4])?
         } else {
@@ -1774,8 +1768,8 @@ impl Function for FilterFn {
         }
 
         if result.is_empty() {
-            if args.len() >= 3 {
-                return args[2].value();
+            if let Some(if_empty) = given(args, 2) {
+                return if_empty.value();
             }
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Calc),
@@ -2053,16 +2047,11 @@ impl Function for SequenceFn {
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         // Extract numbers (allow float but coerce to i64 for dimensions)
         let num = |a: &ArgumentHandle| coerce_num_for(a, &a.value()?.into_literal());
-        let rows_f = num(&args[0])?;
-        let rows = rows_f as i64;
-        let given = |at: usize| args.get(at).filter(|arg| !arg.is_skipped());
-        let cols = if let Some(cols) = given(1) {
-            num(cols)? as i64
-        } else {
-            1
-        };
-        let start = given(2).map_or(Ok(1.0), num)?;
-        let step = given(3).map_or(Ok(1.0), num)?;
+        let or_one = |at: usize| given(args, at).map_or(Ok(1.0), num);
+        let rows = or_one(0)? as i64;
+        let cols = or_one(1)? as i64;
+        let start = or_one(2)?;
+        let step = or_one(3)?;
         // Excel: a zero-sized SEQUENCE is an empty array (#CALC!); negative dims are #VALUE!.
         if rows < 0 || cols < 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(

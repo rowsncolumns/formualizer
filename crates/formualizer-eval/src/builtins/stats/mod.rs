@@ -23,6 +23,7 @@ mod forecast_ets;
 mod regression;
 
 use super::super::builtins::utils::{ARG_RANGE_NUM_LENIENT_ONE, coerce_num_for, logical_arg};
+use crate::adding::Adding;
 use crate::args::ArgSchema;
 use crate::filled_cells::FilledCells;
 use crate::function::Function;
@@ -1785,6 +1786,17 @@ impl Function for ProductFn {
 /// ```
 #[derive(Debug)]
 pub struct GeomeanFn;
+
+/// The `n`-th root of a positive number. `1 / n` is seldom a double, and a power by the one beside
+/// it is some units off in the last place: a step of Newton's takes those back.
+fn nth_root(x: f64, n: usize) -> f64 {
+    let root = x.powf(1.0 / n as f64);
+    let Ok(n) = i32::try_from(n) else {
+        return root;
+    };
+    let nearer = root - (root.powi(n) - x) / (f64::from(n) * root.powi(n - 1));
+    if nearer.is_finite() { nearer } else { root }
+}
 /// [formualizer-docgen:schema:start]
 /// Name: GEOMEAN
 /// Type: GeomeanFn
@@ -1826,10 +1838,14 @@ impl Function for GeomeanFn {
                 ExcelError::new_num(),
             )));
         }
-        // Geometric mean = (x1 * x2 * ... * xn)^(1/n)
-        // Use log to avoid overflow: exp(mean(ln(x)))
-        let log_sum: f64 = nums.iter().map(|x| x.ln()).sum();
-        let result = (log_sum / nums.len() as f64).exp();
+        // The root of the product, as Excel takes it; of a product no double holds, by logarithms.
+        let product: f64 = nums.iter().product();
+        let result = if product.is_normal() {
+            nth_root(product, nums.len())
+        } else {
+            let log_sum: f64 = nums.iter().map(|x| x.ln()).sum();
+            (log_sum / nums.len() as f64).exp()
+        };
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             result,
         )))
@@ -8136,8 +8152,10 @@ impl Function for AverageAFn {
                 ExcelError::new_div(),
             )));
         }
-        let avg = nums.iter().sum::<f64>() / nums.len() as f64;
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(avg)))
+        let sum = nums.iter().copied().collect::<Adding>().total();
+        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
+            sum / nums.len() as f64,
+        )))
     }
 }
 

@@ -7,7 +7,7 @@
 //! - sheet_text: optional sheet name to include
 
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
-use crate::builtins::utils::{logical_arg, whole_number_for};
+use crate::builtins::utils::{given, logical_arg, whole_number_for};
 use crate::coercion::to_text_invariant;
 use crate::function::Function;
 use crate::number_text::script_digit;
@@ -238,14 +238,14 @@ impl Function for AddressFn {
         }
 
         // Get abs_num (default 1 = absolute)
-        let abs_num = if args.len() > 2 {
-            let abs_val = args[2].value()?.into_literal();
-            if let LiteralValue::Error(e) = abs_val {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
-            }
-            whole_number_for(&args[2], &abs_val)?
-        } else {
-            1
+        let abs_num = match given(args, 2) {
+            Some(arg) => match arg.value()?.into_literal() {
+                LiteralValue::Error(e) => {
+                    return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
+                }
+                value => whole_number_for(arg, &value)?,
+            },
+            None => 1,
         };
 
         if !(1..=4).contains(&abs_num) {
@@ -255,14 +255,10 @@ impl Function for AddressFn {
         }
 
         // Get a1 (default TRUE = A1 notation)
-        let a1_style = if args.len() > 3 {
-            logical_arg(&args[3])?
-        } else {
-            true
-        };
+        let a1_style = given(args, 3).map_or(Ok(true), logical_arg)?;
 
         // Get sheet name (optional)
-        let sheet_name = match args.get(4).filter(|arg| !arg.is_skipped()) {
+        let sheet_name = match given(args, 4) {
             Some(arg) => match arg.value()?.into_literal() {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));

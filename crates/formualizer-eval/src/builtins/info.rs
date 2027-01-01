@@ -2374,7 +2374,10 @@ impl Function for AreasFn {
             // A parenthesised union `(A1,B2)` is one area per operand.
             Ok(areas) => Ok(scalar(LiteralValue::Int(areas.len() as i64))),
             Err(_) if args[0].as_named_cells().is_ok() => Ok(scalar(LiteralValue::Int(1))),
-            Err(_) => Ok(error_value(ExcelErrorKind::Value)),
+            Err(_) => match args[0].value()?.into_literal() {
+                LiteralValue::Error(e) => Err(e),
+                _ => Ok(error_value(ExcelErrorKind::Value)),
+            },
         }
     }
 }

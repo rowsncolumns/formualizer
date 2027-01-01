@@ -1715,7 +1715,7 @@
       "description": "DSUM with Age=30 criteria"
     },
     {
-      "formula": "=DSUM({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},3,{\"Name\"})",
+      "formula": "=DSUM({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},3,{\"Name\";\"\"})",
       "result": 210000,
       "result_type": "int",
       "description": "DSUM all records with field as column number"
@@ -1739,13 +1739,13 @@
       "description": "DCOUNT with Age=30 criteria"
     },
     {
-      "formula": "=DCOUNT({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\"})",
+      "formula": "=DCOUNT({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\";\"\"})",
       "result": 4,
       "result_type": "int",
       "description": "DCOUNT all records"
     },
     {
-      "formula": "=DMAX({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\"})",
+      "formula": "=DMAX({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\";\"\"})",
       "result": 60000,
       "result_type": "int",
       "description": "DMAX all records"
@@ -1757,7 +1757,7 @@
       "description": "DMAX with Age=30 criteria"
     },
     {
-      "formula": "=DMIN({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\"})",
+      "formula": "=DMIN({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\";\"\"})",
       "result": 45000,
       "result_type": "int",
       "description": "DMIN all records"
@@ -1866,7 +1866,7 @@
     },
     {
       "formula": "=IMPOWER(\"1+i\", 2)",
-      "result": "2i",
+      "result": "1.22464679914735E-16+2i",
       "result_type": "str",
       "description": "IMPOWER (1+i)^2 = 2i"
     },
@@ -1884,7 +1884,7 @@
     },
     {
       "formula": "=IMSQRT(\"-1\")",
-      "result": "i",
+      "result": "6.12323399573677E-17+i",
       "result_type": "str",
       "description": "IMSQRT square root of -1"
     },
@@ -2051,7 +2051,7 @@
       "description": "DPRODUCT text criteria"
     },
     {
-      "formula": "=DPRODUCT({\"X\",\"Y\";\"A\",1;\"B\",2;\"C\",3},\"Y\",{\"X\"})",
+      "formula": "=DPRODUCT({\"X\",\"Y\";\"A\",1;\"B\",2;\"C\",3},\"Y\",{\"X\";\"\"})",
       "result": 6,
       "result_type": "int",
       "description": "DPRODUCT all records"
@@ -2063,13 +2063,13 @@
       "description": "DSTDEV sample standard deviation Age=30"
     },
     {
-      "formula": "=DSTDEV({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\"})",
+      "formula": "=DSTDEV({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\";\"\"})",
       "result": 6454.972243679028,
       "result_type": "float",
       "description": "DSTDEV sample standard deviation all"
     },
     {
-      "formula": "=DSTDEV({\"X\",\"Y\";\"A\",10;\"B\",20;\"C\",30},\"Y\",{\"X\"})",
+      "formula": "=DSTDEV({\"X\",\"Y\";\"A\",10;\"B\",20;\"C\",30},\"Y\",{\"X\";\"\"})",
       "result": 10,
       "result_type": "int",
       "description": "DSTDEV simple values"
@@ -2081,13 +2081,13 @@
       "description": "DSTDEVP population standard deviation Age=30"
     },
     {
-      "formula": "=DSTDEVP({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\"})",
+      "formula": "=DSTDEVP({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\";\"\"})",
       "result": 5590.169943749474,
       "result_type": "float",
       "description": "DSTDEVP population standard deviation all"
     },
     {
-      "formula": "=DSTDEVP({\"X\",\"Y\";\"A\",10;\"B\",20;\"C\",30},\"Y\",{\"X\"})",
+      "formula": "=DSTDEVP({\"X\",\"Y\";\"A\",10;\"B\",20;\"C\",30},\"Y\",{\"X\";\"\"})",
       "result": 8.16496580927726,
       "result_type": "float",
       "description": "DSTDEVP simple values"
@@ -2099,13 +2099,13 @@
       "description": "DVAR sample variance Age=30"
     },
     {
-      "formula": "=DVAR({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\"})",
+      "formula": "=DVAR({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\";\"\"})",
       "result": 41666666.666666664,
       "result_type": "float",
       "description": "DVAR sample variance all"
     },
     {
-      "formula": "=DVAR({\"X\",\"Y\";\"A\",10;\"B\",20;\"C\",30},\"Y\",{\"X\"})",
+      "formula": "=DVAR({\"X\",\"Y\";\"A\",10;\"B\",20;\"C\",30},\"Y\",{\"X\";\"\"})",
       "result": 100,
       "result_type": "int",
       "description": "DVAR simple values"
@@ -2117,13 +2117,13 @@
       "description": "DVARP population variance Age=30"
     },
     {
-      "formula": "=DVARP({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\"})",
+      "formula": "=DVARP({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Salary\",{\"Name\";\"\"})",
       "result": 31250000,
       "result_type": "int",
       "description": "DVARP population variance all"
     },
     {
-      "formula": "=DVARP({\"X\",\"Y\";\"A\",10;\"B\",20;\"C\",30},\"Y\",{\"X\"})",
+      "formula": "=DVARP({\"X\",\"Y\";\"A\",10;\"B\",20;\"C\",30},\"Y\",{\"X\";\"\"})",
       "result": 66.66666666666667,
       "result_type": "float",
       "description": "DVARP simple values"
@@ -2159,16 +2159,16 @@
       "description": "DCOUNTA counts text cells"
     },
     {
-      "formula": "=DCOUNTA({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Name\",{\"Name\"})",
+      "formula": "=DCOUNTA({\"Name\",\"Age\",\"Salary\";\"Alice\",30,50000;\"Bob\",25,45000;\"Carol\",35,60000;\"Dave\",30,55000},\"Name\",{\"Name\";\"\"})",
       "result": 4,
       "result_type": "int",
       "description": "DCOUNTA all text values"
     },
     {
-      "formula": "=DCOUNTA({\"A\",\"B\";\"text\",1;\"more\",2;\"\",3},\"A\",{\"A\"})",
-      "result": 2,
+      "formula": "=DCOUNTA({\"A\",\"B\";\"text\",1;\"more\",2;\"\",3},\"A\",{\"A\";\"\"})",
+      "result": 3,
       "result_type": "int",
-      "description": "DCOUNTA skips empty strings (treats them as blank cells)"
+      "description": "DCOUNTA counts an empty text"
     },
     {
       "formula": "=PERCENTRANK.INC({1,2,3,4,5},1)",

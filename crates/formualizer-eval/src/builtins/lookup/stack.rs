@@ -127,6 +127,9 @@ impl Function for HStackFn {
                 crate::engine::range_view::RangeView::from_owned_rows(vec![], ctx.date_system()),
             ));
         }
+        if args.iter().any(ArgumentHandle::is_skipped) {
+            return Err(ExcelError::new_value());
+        }
 
         let mut entries = Vec::with_capacity(args.len());
         let mut target_rows: Option<usize> = None;
@@ -279,6 +282,9 @@ impl Function for VStackFn {
             return Ok(crate::traits::CalcValue::Range(
                 crate::engine::range_view::RangeView::from_owned_rows(vec![], ctx.date_system()),
             ));
+        }
+        if args.iter().any(ArgumentHandle::is_skipped) {
+            return Err(ExcelError::new_value());
         }
 
         let mut target_width: Option<usize> = None;

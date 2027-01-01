@@ -335,6 +335,7 @@ impl Function for AscFn {
             LiteralValue::Text(t) => t,
             LiteralValue::Empty => String::new(),
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+            LiteralValue::Number(n) => formualizer_common::number_to_excel_text(n),
             other => other.to_string(),
         };
         Ok(CalcValue::Scalar(LiteralValue::Text(asc_convert(&s))))
@@ -541,6 +542,7 @@ impl Function for ReptFn {
             LiteralValue::Text(t) => t,
             LiteralValue::Empty => String::new(),
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+            LiteralValue::Number(n) => formualizer_common::number_to_excel_text(n),
             other => other.to_string(),
         };
 

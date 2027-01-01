@@ -169,18 +169,20 @@ impl Function for LookupFn {
             return Ok(CalcValue::Scalar(LiteralValue::Error(e)));
         }
 
-        let has_result_vector = args.len() >= 3;
-
         let lookup = Cells::of(&args[1], ctx)?;
+        let result = match args.get(2) {
+            Some(arg) => Some(Cells::of(arg, ctx)?),
+            None => None,
+        };
         let (rows, cols) = lookup.dims();
         // The vector form searches the one row or column it is given (a block row by row), the
         // array form the first row of a block wider than tall and else its first column.
-        let across = if has_result_vector {
+        let across = if result.is_some() {
             rows == 1
         } else {
             cols > rows
         };
-        let found = if has_result_vector && rows != 1 && cols != 1 {
+        let found = if result.is_some() && rows != 1 && cols != 1 {
             lookup.read(ctx, 0, 0, rows, cols);
             search(&Line::Values(&lookup.flat()), &lookup_value)?
         } else {
@@ -197,8 +199,7 @@ impl Function for LookupFn {
             ))));
         };
 
-        Ok(CalcValue::Scalar(if has_result_vector {
-            let result = Cells::of(&args[2], ctx)?;
+        Ok(CalcValue::Scalar(if let Some(result) = result {
             match result.dims() {
                 (1, _) => result.take(ctx, 0, at),
                 (_, 1) => result.take(ctx, at, 0),
@@ -234,6 +235,7 @@ impl<'b> Cells<'b> {
         }
         Ok(Self::Rows(match arg.value()?.into_literal() {
             LiteralValue::Array(rows) => rows,
+            LiteralValue::Error(e) => return Err(e),
             other => vec![vec![other]],
         }))
     }

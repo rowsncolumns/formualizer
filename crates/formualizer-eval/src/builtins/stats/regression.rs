@@ -7,7 +7,7 @@
 
 use formualizer_common::{ExcelError, LiteralValue};
 
-use crate::builtins::utils::logical_arg;
+use crate::builtins::utils::{given, logical_arg};
 use crate::filled_cells::FilledCells;
 use crate::traits::{ArgumentHandle, CalcValue};
 
@@ -99,13 +99,6 @@ struct Known {
     y: Numbers,
     x: Vec<Vec<f64>>,
     variables: Variables,
-}
-
-fn given<'x, 'a, 'b>(
-    args: &'x [ArgumentHandle<'a, 'b>],
-    index: usize,
-) -> Option<&'x ArgumentHandle<'a, 'b>> {
-    args.get(index).filter(|arg| !arg.is_skipped())
 }
 
 /// A yes/no argument; one left out is `default`.

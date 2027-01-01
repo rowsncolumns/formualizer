@@ -50,6 +50,16 @@ pub(crate) fn coerce_num_for(
     arg.lenient_number(value)
 }
 
+/// The argument at `index`, or `None` where the call ends before it or leaves its place empty
+/// (`ADDRESS(5,3,,TRUE)`): Excel then takes the function's own default. A blank cell is an argument
+/// like any other.
+pub(crate) fn given<'h, 'a, 'b>(
+    args: &'h [crate::traits::ArgumentHandle<'a, 'b>],
+    index: usize,
+) -> Option<&'h crate::traits::ArgumentHandle<'a, 'b>> {
+    args.get(index).filter(|arg| !arg.is_skipped())
+}
+
 /// The whole number a count, a position or an index argument gives: the number Excel reads, cut
 /// toward zero (`as i64` saturates).
 pub(crate) fn whole_number_for(

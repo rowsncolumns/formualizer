@@ -337,9 +337,10 @@ impl<'a> IngestPipeline<'a> {
         }
     }
 
-    /// The rectangles the range-operator expressions on `ast`'s left spine can cover (see
-    /// `range_envelope`): `A1:INDEX(B1:B3,n)` reads inside `A1:B3` whatever `n` is.
-    fn range_operator_envelopes(
+    /// The rectangles `ast` reads beyond its operands (see `range_envelope`):
+    /// `A1:INDEX(B1:B3,n)` reads inside `A1:B3` whatever `n` is, and `SUMIF(A1:A5,"x",B1)` adds
+    /// `B1:B5`.
+    fn envelopes(
         &self,
         ast: &ASTNode,
         current_sheet_id: SheetId,
@@ -355,42 +356,18 @@ impl<'a> IngestPipeline<'a> {
                 NamedTarget::Range(range) => (range.start, range.end),
                 NamedTarget::Other => return None,
             };
-            Some(ReferenceType::Range {
-                sheet: Some(self.sheet_registry.name(start.sheet_id).to_string()),
-                start_row: Some(start.coord.row() + 1),
-                start_col: Some(start.coord.col() + 1),
-                end_row: Some(end.coord.row() + 1),
-                end_col: Some(end.coord.col() + 1),
-                start_row_abs: true,
-                start_col_abs: true,
-                end_row_abs: true,
-                end_col_abs: true,
-            })
+            Some(written_range(self.sheet_registry, start, end))
         };
         let table_range = |name: &str| {
             let range = self.tables.resolve(name)?.range;
-            Some(ReferenceType::Range {
-                sheet: Some(self.sheet_registry.name(range.start.sheet_id).to_string()),
-                start_row: Some(range.start.coord.row() + 1),
-                start_col: Some(range.start.coord.col() + 1),
-                end_row: Some(range.end.coord.row() + 1),
-                end_col: Some(range.end.coord.col() + 1),
-                start_row_abs: true,
-                start_col_abs: true,
-                end_row_abs: true,
-                end_col_abs: true,
-            })
+            Some(written_range(self.sheet_registry, range.start, range.end))
         };
         let ends = crate::engine::range_envelope::Ends {
             name: &name_definition,
             table: &table_range,
         };
         let current_sheet = self.sheet_registry.name(current_sheet_id);
-        crate::engine::range_envelope::range_operators_on_left_spine(ast)
-            .filter_map(|node| {
-                crate::engine::range_envelope::range_operator_envelope(node, current_sheet, &ends)
-            })
-            .collect()
+        crate::engine::range_envelope::envelopes(ast, current_sheet, &ends)
     }
 
     fn collect_dependencies_tree(
@@ -405,7 +382,7 @@ impl<'a> IngestPipeline<'a> {
                 self.collect_reference(reference, current_sheet_id, plan, local_scopes)
             }
             ASTNodeType::BinaryOp { .. } => {
-                for envelope in self.range_operator_envelopes(ast, current_sheet_id, local_scopes) {
+                for envelope in self.envelopes(ast, current_sheet_id, local_scopes) {
                     self.collect_reference(&envelope, current_sheet_id, plan, local_scopes)?;
                 }
                 ast.try_for_each_chain_operand(|operand| {
@@ -416,6 +393,9 @@ impl<'a> IngestPipeline<'a> {
                 self.collect_dependencies_tree(expr, current_sheet_id, plan, local_scopes)
             }
             ASTNodeType::Function { name, args } => {
+                for envelope in self.envelopes(ast, current_sheet_id, local_scopes) {
+                    self.collect_reference(&envelope, current_sheet_id, plan, local_scopes)?;
+                }
                 use crate::function_contract::FunctionArgumentDependencyContract as Arguments;
                 let argument_contract = self
                     .function_provider
@@ -1319,6 +1299,22 @@ fn compute_read_projections(
                 {
                     return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
                 }
+                // `SUMIF(A1:A5,"x",B1)` reads cells no argument names.
+                let name_definition = |name: &str| {
+                    let (start, end) = match names.resolve(name, placement.sheet_id)?.target {
+                        NamedTarget::Cell(at) => (at, at),
+                        NamedTarget::Range(range) => (range.start, range.end),
+                        NamedTarget::Other => return None,
+                    };
+                    Some(written_range(sheet_registry, start, end))
+                };
+                let ends = crate::engine::range_envelope::Ends {
+                    name: &name_definition,
+                    table: &|_| None,
+                };
+                if crate::engine::range_envelope::resized_value_range(name, args, &ends).is_some() {
+                    return Err(ProjectionFallbackReason::UnsupportedDependencySummary);
+                }
                 for (arg_index, arg) in args.iter().enumerate() {
                     let arg_context = function_argument_context(&function, arg_index);
                     let accepts_range = matches!(
@@ -1391,6 +1387,21 @@ pub(crate) fn span_read_summary_from_projections(
         result_region,
         dependencies,
     })
+}
+
+/// The cells from `start` to `end` as a reference written in full.
+fn written_range(sheets: &SheetRegistry, start: CellRef, end: CellRef) -> ReferenceType {
+    ReferenceType::Range {
+        sheet: Some(sheets.name(start.sheet_id).to_string()),
+        start_row: Some(start.coord.row() + 1),
+        start_col: Some(start.coord.col() + 1),
+        end_row: Some(end.coord.row() + 1),
+        end_col: Some(end.coord.col() + 1),
+        start_row_abs: true,
+        start_col_abs: true,
+        end_row_abs: true,
+        end_col_abs: true,
+    }
 }
 
 fn missing_ast_error() -> ExcelError {

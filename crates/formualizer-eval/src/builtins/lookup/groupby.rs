@@ -44,6 +44,27 @@ fn rows_of(arg: &ArgumentHandle<'_, '_>) -> Result<Vec<Vec<LiteralValue>>, Liter
         .collect())
 }
 
+/// The cells of `row_fields`, `col_fields` or `values`, or `None` where its place is left empty:
+/// `PIVOTBY(rows,,values,SUM)` groups as `GROUPBY` does.
+fn fields_of(arg: &ArgumentHandle<'_, '_>) -> Result<Option<Vec<Vec<LiteralValue>>>, LiteralValue> {
+    if arg.is_skipped() {
+        return Ok(None);
+    }
+    rows_of(arg).map(Some)
+}
+
+/// The number of records in the fields and the values that are given, which is the same in all.
+fn records_in(given: &[&Option<Vec<Vec<LiteralValue>>>]) -> Result<usize, LiteralValue> {
+    let mut lengths = given.iter().filter_map(|rows| rows.as_ref().map(Vec::len));
+    match lengths.next() {
+        Some(records) if lengths.all(|other| other == records) => Ok(records),
+        _ => Err(error_value(
+            ExcelErrorKind::Value,
+            "The fields and the values must have the same number of rows",
+        )),
+    }
+}
+
 /// An optional integer argument: `None` when missing, skipped or blank.
 fn opt_int(args: &[ArgumentHandle<'_, '_>], idx: usize) -> Result<Option<i64>, LiteralValue> {
     let Some(arg) = args.get(idx) else {
@@ -365,7 +386,7 @@ impl Slot {
                     }
                 })
                 .collect(),
-            Slot::Grand => (0..fields.max(1))
+            Slot::Grand => (0..fields)
                 .map(|c| {
                     if c == 0 {
                         LiteralValue::Text(TOTAL_LABEL.to_string())
@@ -579,13 +600,17 @@ fn summarize(
         )
     };
     let row_order = sort_groups(&row_groups, rf, vc, row_sort, row_totals.0, &row_value)?;
-    let row_plan = plan(
-        &row_order,
-        &row_groups,
-        row_totals.0,
-        row_totals.1,
-        row_totals.2,
-    );
+    let row_plan = if rf == 0 {
+        vec![Slot::Grand]
+    } else {
+        plan(
+            &row_order,
+            &row_groups,
+            row_totals.0,
+            row_totals.1,
+            row_totals.2,
+        )
+    };
 
     let col_plan = if col_keys.is_some() {
         let col_value = |g: usize, j: usize| {
@@ -798,18 +823,14 @@ impl Function for GroupByFn {
             )));
         }
         let out = (|| {
-            let keys = rows_of(&args[0])?;
-            let values = rows_of(&args[1])?;
-            if keys.len() != values.len() {
-                return Err(error_value(
-                    ExcelErrorKind::Value,
-                    "row_fields and values must have the same number of rows",
-                ));
-            }
-            let mut values = values;
+            let keys = fields_of(&args[0])?;
+            let values = fields_of(&args[1])?;
+            let records = records_in(&[&keys, &values])?;
+            let keys = keys.unwrap_or_else(|| vec![Vec::new(); records]);
+            let mut values = values.unwrap_or_else(|| vec![Vec::new(); records]);
             let aggs = Aggregator::all(&args[2])?;
             if aggs.len() > 1 {
-                if width(&values) > 1 {
+                if width(&values) != 1 {
                     return Err(error_value(
                         ExcelErrorKind::Value,
                         "Several functions summarize one value column",
@@ -931,20 +952,23 @@ impl Function for PivotByFn {
             )));
         }
         let out = (|| {
-            let row_keys = rows_of(&args[0])?;
-            let col_keys = rows_of(&args[1])?;
-            let values = rows_of(&args[2])?;
-            if row_keys.len() != values.len() || col_keys.len() != values.len() {
-                return Err(error_value(
-                    ExcelErrorKind::Value,
-                    "row_fields, col_fields and values must have the same number of rows",
-                ));
-            }
+            let row_keys = fields_of(&args[0])?;
+            let col_keys = fields_of(&args[1])?;
+            let values = fields_of(&args[2])?;
+            let records = records_in(&[&row_keys, &col_keys, &values])?;
+            let no_values = values.is_none();
+            let row_keys = row_keys.unwrap_or_else(|| vec![Vec::new(); records]);
+            // Under column fields there is a column of values all the same, a blank one.
+            let values = values.unwrap_or_else(|| match &col_keys {
+                Some(_) => vec![vec![LiteralValue::Empty]; records],
+                None => vec![Vec::new(); records],
+            });
             let agg = Aggregator::new(&args[3])?;
             let (has, show) = header_mode(opt_int(args, 4)?, &values)?;
             let row_totals = total_mode(opt_int(args, 5)?, width(&row_keys))?;
             let row_sort = opt_int_list(args, 6)?;
-            let col_totals = total_mode(opt_int(args, 7)?, width(&col_keys))?;
+            let col_fields = col_keys.as_deref().map_or(0, width);
+            let col_totals = total_mode(opt_int(args, 7)?, col_fields)?;
             let col_sort = opt_int_list(args, 8)?;
             let data_start = usize::from(has);
             let rows = filtered_rows(args, 9, data_start, values.len())?;
@@ -955,10 +979,10 @@ impl Function for PivotByFn {
             if rows.is_empty() {
                 return Err(error_value(ExcelErrorKind::Calc, "No rows to group"));
             }
-            summarize(
+            let mut out = summarize(
                 std::slice::from_ref(&agg),
                 &row_keys,
-                Some(&col_keys),
+                col_keys.as_deref(),
                 &values,
                 &rows,
                 has,
@@ -968,7 +992,14 @@ impl Function for PivotByFn {
                 col_totals,
                 col_sort.as_deref(),
                 relative_to,
-            )
+            )?;
+            if no_values && col_fields > 0 {
+                let headers = out.len().min(col_fields);
+                for row in &mut out[headers..] {
+                    row[width(&row_keys)..].fill(LiteralValue::Empty);
+                }
+            }
+            Ok(out)
         })();
         Ok(result(out, ctx))
     }

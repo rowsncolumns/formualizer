@@ -4517,3 +4517,72 @@ mod external_range_operand {
         }
     }
 }
+
+/// `=A1-B1` and `=(A1-B1)` are two formulas to Excel, which settles the last step of the first
+/// alone: see `Parser::parse_whole`.
+#[cfg(test)]
+mod brackets_around_a_whole_formula {
+    use crate::parser::{ASTNode, ASTNodeType, parse};
+
+    fn root(formula: &str) -> ASTNodeType {
+        parse(formula).unwrap().node_type.clone()
+    }
+
+    fn is_plus_before_a_sum(node: &ASTNodeType) -> bool {
+        let ASTNodeType::UnaryOp { op, expr } = node else {
+            return false;
+        };
+        op == "+"
+            && matches!(&expr.node_type, ASTNodeType::BinaryOp { op, .. } if op == "+" || op == "-")
+    }
+
+    #[test]
+    fn stay_as_the_plus_that_changes_nothing() {
+        for formula in [
+            "=(A1-B1)",
+            "=( A1 + B1 )",
+            "= (A1-B1) ",
+            "=((A1-B1))",
+            "=((A1)-(B1))",
+            "=+(A1-B1)",
+        ] {
+            assert!(is_plus_before_a_sum(&root(formula)), "{formula}");
+        }
+    }
+
+    #[test]
+    fn are_dropped_where_they_change_nothing() {
+        for formula in [
+            "=A1-B1",
+            "=(A1)-(B1)",
+            "=(A1-B1)-(C1-D1)",
+            "=(A1-B1)-C1",
+            "=A1-(B1-C1)",
+        ] {
+            assert!(
+                matches!(root(formula), ASTNodeType::BinaryOp { op, .. } if op == "-"),
+                "{formula}"
+            );
+        }
+        assert!(matches!(root("=(A1*B1)"), ASTNodeType::BinaryOp { op, .. } if op == "*"));
+        assert!(matches!(root("=(A1)"), ASTNodeType::Reference { .. }));
+        assert!(matches!(root("=(A1-B1)%"), ASTNodeType::UnaryOp { op, .. } if op == "%"));
+    }
+
+    #[test]
+    fn stay_around_the_body_of_a_lambda_too() {
+        let last = |formula: &str| -> ASTNode {
+            let ASTNodeType::Function { mut args, .. } = root(formula) else {
+                panic!("{formula}");
+            };
+            args.pop().unwrap()
+        };
+        assert!(is_plus_before_a_sum(&last("=LAMBDA(a,b,(a-b))").node_type));
+        assert!(is_plus_before_a_sum(
+            &last("=_xlfn.LAMBDA(a, b, (a-b) )").node_type
+        ));
+        assert!(!is_plus_before_a_sum(&last("=LAMBDA(a,b,a-b)").node_type));
+        // Any other argument is never the last step of anything.
+        assert!(!is_plus_before_a_sum(&last("=ABS((A1-B1))").node_type));
+    }
+}
