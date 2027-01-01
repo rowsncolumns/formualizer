@@ -1,5 +1,9 @@
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
+use crate::coercion::compare_as_shown;
+use crate::compute_prelude::{boolean, cmp};
+use arrow_array::{BooleanArray, Float64Array};
 use formualizer_common::{ExcelError, LiteralValue};
+use std::cmp::Ordering;
 use std::sync::LazyLock;
 
 /// Small epsilon used to detect near-zero denominators in trig/hyperbolic functions.
@@ -528,7 +532,7 @@ pub fn collapse_if_scalar(
 /// values the fast path cannot classify it falls back here per cell.
 ///
 /// Excel semantics: numeric criteria compare against numbers (and numeric
-/// text for `=`/`<>`); booleans only equal booleans; text equality is
+/// text for `=`/`<>`), as both read at 15 digits; booleans only equal booleans; text equality is
 /// case-insensitive and never matches numbers; wildcards match text only;
 /// `<>` is the exact complement of `=` (so it also matches blanks and cells of
 /// another type).
@@ -543,10 +547,10 @@ pub fn criteria_match(pred: &crate::args::CriteriaPredicate, v: &LiteralValue) -
             numeric_cell(v).is_none() || !criteria_equal(t, v)
         }
         P::Ne(t) => !criteria_equal(t, v),
-        P::Gt(n) => numeric_cell(v).is_some_and(|x| x > *n),
-        P::Ge(n) => numeric_cell(v).is_some_and(|x| x >= *n),
-        P::Lt(n) => numeric_cell(v).is_some_and(|x| x < *n),
-        P::Le(n) => numeric_cell(v).is_some_and(|x| x <= *n),
+        P::Gt(n) => compared_number(v, *n).is_some_and(Ordering::is_gt),
+        P::Ge(n) => compared_number(v, *n).is_some_and(Ordering::is_ge),
+        P::Lt(n) => compared_number(v, *n).is_some_and(Ordering::is_lt),
+        P::Le(n) => compared_number(v, *n).is_some_and(Ordering::is_le),
         P::TextGt(s) => text_cell(v).is_some_and(|t| text_cmp(t, s).is_gt()),
         P::TextGe(s) => text_cell(v).is_some_and(|t| text_cmp(t, s).is_ge()),
         P::TextLt(s) => text_cell(v).is_some_and(|t| text_cmp(t, s).is_lt()),
@@ -567,6 +571,47 @@ pub fn criteria_match(pred: &crate::args::CriteriaPredicate, v: &LiteralValue) -
         P::IsText => matches!(v, LiteralValue::Text(_)),
         P::IsLogical => matches!(v, LiteralValue::Boolean(_)),
     }
+}
+
+/// [`criteria_match`] for a column of numbers at once, null where the cell holds none: those are
+/// matched one by one. `None` for a criterion that compares with no number.
+pub(crate) fn numbers_match(
+    pred: &crate::args::CriteriaPredicate,
+    numbers: &Float64Array,
+) -> Option<BooleanArray> {
+    use crate::args::CriteriaPredicate as P;
+    let bounds = |n: f64| {
+        let (low, high) = crate::coercion::read_alike(n);
+        (
+            Float64Array::new_scalar(low),
+            Float64Array::new_scalar(high),
+        )
+    };
+    let equal = |n: f64| {
+        let (low, high) = bounds(n);
+        boolean::and(&cmp::gt_eq(numbers, &low)?, &cmp::lt_eq(numbers, &high)?)
+    };
+    let number = |v: &LiteralValue| match v {
+        LiteralValue::Number(n) => Some(*n),
+        LiteralValue::Int(i) => Some(*i as f64),
+        _ => None,
+    };
+    match pred {
+        P::Gt(n) => cmp::gt(numbers, &bounds(*n).1),
+        P::Ge(n) => cmp::gt_eq(numbers, &bounds(*n).0),
+        P::Lt(n) => cmp::lt(numbers, &bounds(*n).0),
+        P::Le(n) => cmp::lt_eq(numbers, &bounds(*n).1),
+        P::Eq(v) => equal(number(v)?),
+        P::EqYearless { serial, .. } => equal(*serial),
+        P::Ne(v) => equal(number(v)?).and_then(|equal| boolean::not(&equal)),
+        _ => return None,
+    }
+    .ok()
+}
+
+/// How the number a cell holds compares with a criterion's.
+fn compared_number(cell: &LiteralValue, number: f64) -> Option<Ordering> {
+    numeric_cell(cell).and_then(|held| compare_as_shown(held, number))
 }
 
 /// Numeric view of a cell for criteria comparisons: numbers and date/time
@@ -611,7 +656,8 @@ fn equals_number(number: f64, cell: &LiteralValue, today: Option<chrono::NaiveDa
         LiteralValue::Text(t) => text_number(t, today),
         other => numeric_cell(other),
     };
-    held.is_some_and(|held| (number - held).abs() < 1e-12)
+    held.and_then(|held| compare_as_shown(held, number))
+        .is_some_and(Ordering::is_eq)
 }
 
 /// `=` semantics of a criterion value against a cell value.
@@ -632,7 +678,7 @@ fn criteria_equal(criterion: &LiteralValue, cell: &LiteralValue) -> bool {
         },
         LiteralValue::Error(e) => matches!(cell, LiteralValue::Error(f) if f.kind == e.kind),
         other => match (other.as_serial_number(), numeric_cell(cell)) {
-            (Some(a), Some(b)) => (a - b).abs() < 1e-12,
+            (Some(a), Some(b)) => compare_as_shown(a, b).is_some_and(Ordering::is_eq),
             _ => other == cell,
         },
     }

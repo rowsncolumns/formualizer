@@ -1,7 +1,7 @@
-use super::super::utils::{ARG_ANY_ONE, coerce_num, criteria_match};
+use super::super::utils::{ARG_ANY_ONE, coerce_num, criteria_match, numbers_match};
 use crate::adding::Adding;
-use crate::args::ArgSchema;
-use crate::compute_prelude::{boolean, cmp, filter_array};
+use crate::args::{ArgSchema, CriteriaPredicate};
+use crate::compute_prelude::{boolean, filter_array};
 use crate::function::Function;
 use crate::function_contract::{CriteriaValueRange, FunctionArityRule, FunctionDependencyContract};
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -564,182 +564,27 @@ fn eval_if_family<'a, 'b>(
                     // Compute mask for this chunk
                     let num_col = crit_specs[j].0.as_ref().and_then(|v| numbers_of(v, c));
 
-                    let m = match (pred, num_col.as_ref()) {
-                        (crate::args::CriteriaPredicate::Gt(n), Some(nc)) => {
-                            cmp::gt(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
-                        }
-                        (crate::args::CriteriaPredicate::Ge(n), Some(nc)) => {
-                            cmp::gt_eq(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
-                        }
-                        (crate::args::CriteriaPredicate::Lt(n), Some(nc)) => {
-                            cmp::lt(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
-                        }
-                        (crate::args::CriteriaPredicate::Le(n), Some(nc)) => {
-                            cmp::lt_eq(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
-                        }
-                        (
-                            crate::args::CriteriaPredicate::Eq(_)
-                            | crate::args::CriteriaPredicate::EqYearless { .. },
-                            nc,
-                        ) => {
-                            let number = match pred {
-                                crate::args::CriteriaPredicate::Eq(LiteralValue::Number(n)) => {
-                                    Some(*n)
-                                }
-                                crate::args::CriteriaPredicate::Eq(LiteralValue::Int(n)) => {
-                                    Some(*n as f64)
-                                }
-                                crate::args::CriteriaPredicate::EqYearless { serial, .. } => {
-                                    Some(*serial)
-                                }
-                                _ => None,
-                            };
-                            let held = number.zip(nc).map(|(n, nc)| {
-                                cmp::eq(nc.as_ref(), &Float64Array::new_scalar(n)).unwrap()
-                            });
-                            match held {
-                                Some(held) if held.null_count() == 0 => held,
-                                // The cells that hold no number are matched one by one: a text may
-                                // read as the number ("1"), and a blank equals no number but "".
-                                held => {
-                                    let view = crit_specs[j].0.as_ref().unwrap();
-                                    (0..row_len)
-                                        .map(|i| match &held {
-                                            Some(held) if held.is_valid(i) => Some(held.value(i)),
-                                            _ => Some(criteria_match(
-                                                pred,
-                                                &view.get_cell(row_start + i, c),
-                                            )),
-                                        })
-                                        .collect()
-                                }
-                            }
-                        }
-                        (crate::args::CriteriaPredicate::Ne(v), nc) => match v {
-                            LiteralValue::Number(x) => {
-                                let nx = *x;
-                                if let Some(nc) = nc {
-                                    let m0 = cmp::neq(nc.as_ref(), &Float64Array::new_scalar(nx))
-                                        .unwrap();
-                                    if m0.null_count() == 0 {
-                                        m0
-                                    } else {
-                                        let view = crit_specs[j].0.as_ref().unwrap();
-                                        let mut bb =
-                                            arrow_array::builder::BooleanBuilder::with_capacity(
-                                                row_len,
-                                            );
-                                        for i in 0..row_len {
-                                            if m0.is_valid(i) {
-                                                bb.append_value(m0.value(i));
-                                            } else {
-                                                bb.append_value(criteria_match(
-                                                    pred,
-                                                    &view.get_cell(row_start + i, c),
-                                                ));
-                                            }
-                                        }
-                                        bb.finish()
-                                    }
-                                } else {
-                                    let mut bb =
-                                        arrow_array::builder::BooleanBuilder::with_capacity(
-                                            row_len,
-                                        );
-                                    let view = crit_specs[j].0.as_ref().unwrap();
-                                    for i in 0..row_len {
-                                        bb.append_value(criteria_match(
-                                            pred,
-                                            &view.get_cell(row_start + i, c),
-                                        ));
-                                    }
-                                    bb.finish()
-                                }
-                            }
-                            LiteralValue::Int(x) => {
-                                let nx = *x as f64;
-                                if let Some(nc) = nc {
-                                    let m0 = cmp::neq(nc.as_ref(), &Float64Array::new_scalar(nx))
-                                        .unwrap();
-                                    if m0.null_count() == 0 {
-                                        m0
-                                    } else {
-                                        let view = crit_specs[j].0.as_ref().unwrap();
-                                        let mut bb =
-                                            arrow_array::builder::BooleanBuilder::with_capacity(
-                                                row_len,
-                                            );
-                                        for i in 0..row_len {
-                                            if m0.is_valid(i) {
-                                                bb.append_value(m0.value(i));
-                                            } else {
-                                                bb.append_value(criteria_match(
-                                                    pred,
-                                                    &view.get_cell(row_start + i, c),
-                                                ));
-                                            }
-                                        }
-                                        bb.finish()
-                                    }
-                                } else {
-                                    let mut bb =
-                                        arrow_array::builder::BooleanBuilder::with_capacity(
-                                            row_len,
-                                        );
-                                    let view = crit_specs[j].0.as_ref().unwrap();
-                                    for i in 0..row_len {
-                                        bb.append_value(criteria_match(
-                                            pred,
-                                            &view.get_cell(row_start + i, c),
-                                        ));
-                                    }
-                                    bb.finish()
-                                }
-                            }
-                            _ => {
-                                let mut bb =
-                                    arrow_array::builder::BooleanBuilder::with_capacity(row_len);
-                                let view = crit_specs[j].0.as_ref().unwrap();
-                                for i in 0..row_len {
-                                    bb.append_value(criteria_match(
-                                        pred,
-                                        &view.get_cell(row_start + i, c),
-                                    ));
-                                }
-                                bb.finish()
-                            }
-                        },
-                        (crate::args::CriteriaPredicate::TextLike { .. }, _) => {
-                            let mut bb =
-                                arrow_array::builder::BooleanBuilder::with_capacity(row_len);
-                            let view = crit_specs[j].0.as_ref().unwrap();
-                            for i in 0..row_len {
-                                bb.append_value(criteria_match(
-                                    pred,
-                                    &view.get_cell(row_start + i, c),
-                                ));
-                            }
-                            bb.finish()
-                        }
-                        _ => {
-                            // Fallback for any other case
-                            let mut bb =
-                                arrow_array::builder::BooleanBuilder::with_capacity(row_len);
-                            if let Some(ref view) = crit_specs[j].0 {
-                                for i in 0..row_len {
-                                    bb.append_value(criteria_match(
-                                        pred,
-                                        &view.get_cell(row_start + i, c),
-                                    ));
-                                }
-                            } else {
-                                let val = scalar_val.as_ref().unwrap_or(&LiteralValue::Empty);
-                                let matches = criteria_match(pred, val);
-                                for _ in 0..row_len {
-                                    bb.append_value(matches);
-                                }
-                            }
-                            bb.finish()
+                    let held = num_col.and_then(|numbers| numbers_match(pred, &numbers));
+                    // `<` and its like take numbers only. The others are asked of each cell that
+                    // holds none: a text may read as the number ("1"), a blank equals no number.
+                    let orders = matches!(
+                        pred,
+                        CriteriaPredicate::Gt(_)
+                            | CriteriaPredicate::Ge(_)
+                            | CriteriaPredicate::Lt(_)
+                            | CriteriaPredicate::Le(_)
+                    );
+                    let m: BooleanArray = match (held, &crit_specs[j].0) {
+                        (Some(held), _) if orders || held.null_count() == 0 => held,
+                        (held, Some(view)) => (0..row_len)
+                            .map(|i| match &held {
+                                Some(held) if held.is_valid(i) => Some(held.value(i)),
+                                _ => Some(criteria_match(pred, &view.get_cell(row_start + i, c))),
+                            })
+                            .collect(),
+                        (_, None) => {
+                            let value = scalar_val.as_ref().unwrap_or(&LiteralValue::Empty);
+                            BooleanArray::from(vec![criteria_match(pred, value); row_len])
                         }
                     };
 

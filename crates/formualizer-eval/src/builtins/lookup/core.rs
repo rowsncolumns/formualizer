@@ -2,13 +2,13 @@
 //!
 //! Implementation notes:
 //! - MATCH supports match_type: 0 exact, 1 approximate (largest <= lookup), -1 approximate (smallest >= lookup)
-//! - The approximate modes search by halving, over the cells `engine::searched_line` names: blank cells, errors and values of another type are passed over. They assume data sorted ascending (1) or descending (-1) and do not check it: in no order the answer is the one Excel's halving ends at.
+//! - The approximate modes search the cells `engine::searched_line` names: blank cells, errors and values of another type are passed over. They assume data sorted ascending (1, searched by halving) or descending (-1, searched from the first cell on) and do not check it: in no order the answer is the cell Excel's search ends at.
 //! - VLOOKUP/HLOOKUP wrap MATCH logic; VLOOKUP: vertical first column; HLOOKUP: horizontal first row.
 //! - Error propagation: if lookup_value is error -> propagate. If table/range contains errors in non-deciding positions, they don't matter unless selected.
 //! - Type coercion: current simple: numbers vs numeric text coerced; text comparison case-insensitive? Excel is case-insensitive for MATCH (without wildcards). We implement case-insensitive for now.
 //!   TODO(excel-nuance): refine boolean/text/number coercion differences.
 
-use super::lookup_utils::{blank_needle_as_zero, find_exact_index};
+use super::lookup_utils::{blank_needle_as_zero, find_exact_index, written_size};
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::builtins::utils::{coerce_num_for, logical_arg, whole_count_arg};
 use crate::engine::lookup_index_cache::LookupAxis;
@@ -21,15 +21,14 @@ use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
 /// The position of `needle` in a row or a column searched in order: the last value that is not
-/// above it in ascending ones, or with `descending` the last that is not below it.
+/// above it in ascending ones, or with `descending` the first that equals it, or else the last
+/// before one below it.
 fn search_in_order(
     line: &Line<'_>,
     needle: &LiteralValue,
     descending: bool,
 ) -> Result<Option<usize>, ExcelError> {
-    Ok(SearchedLine::of(line)?
-        .candidates(needle)
-        .last_up_to(line, needle, descending))
+    Ok(search(&SearchedLine::of(line)?, line, needle, descending))
 }
 
 /// [`search_in_order`] over a view of one row or one column.
@@ -39,10 +38,22 @@ fn search_view_in_order<'b>(
     descending: bool,
     ctx: &dyn FunctionContext<'b>,
 ) -> Result<Option<usize>, ExcelError> {
-    let line = Line::View(view);
-    Ok(SearchedLine::in_view(view, ctx)?
-        .candidates(needle)
-        .last_up_to(&line, needle, descending))
+    let searched = SearchedLine::in_view(view, ctx)?;
+    Ok(search(&searched, &Line::View(view), needle, descending))
+}
+
+fn search(
+    searched: &SearchedLine,
+    line: &Line<'_>,
+    needle: &LiteralValue,
+    descending: bool,
+) -> Option<usize> {
+    let cells = searched.candidates(needle);
+    if descending {
+        cells.last_down_to(line, needle)
+    } else {
+        cells.last_up_to(line, needle)
+    }
 }
 
 #[derive(Debug)]
@@ -224,9 +235,10 @@ impl Function for MatchFn {
                         )));
                     }
 
-                    let (rows, cols) = rv.dims();
+                    let (rows, cols) = written_size(&r, &rv);
                     let idx = if rows == 1 || cols == 1 {
-                        match search_view_in_order(&rv, &lookup_value, mt < 0, ctx) {
+                        let line = rv.expand_to(rows, cols);
+                        match search_view_in_order(&line, &lookup_value, mt < 0, ctx) {
                             Ok(found) => found,
                             Err(e) => {
                                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -250,10 +262,10 @@ impl Function for MatchFn {
                         // in order, and else has no answer.
                         let line = Line::Values(&values);
                         let searched = SearchedLine::of(&line)?;
-                        let cells = searched.candidates(&lookup_value);
-                        cells
+                        searched
+                            .candidates(&lookup_value)
                             .in_order(&line, mt < 0)
-                            .then(|| cells.last_up_to(&line, &lookup_value, mt < 0))
+                            .then(|| search(&searched, &line, &lookup_value, mt < 0))
                             .flatten()
                     };
                     match idx {
@@ -497,7 +509,9 @@ impl Function for VLookupFn {
                     )?
                 }
             } else {
-                search_view_in_order(&first_col_view, &lookup_value, false, ctx)?
+                let (rows, _) = written_size(&table_ref, &rv);
+                let line = first_col_view.expand_to(rows, 1);
+                search_view_in_order(&line, &lookup_value, false, ctx)?
             };
 
             match row_idx_opt {
@@ -729,7 +743,9 @@ impl Function for HLookupFn {
             let first_row_view = rv.sub_view(0, 0, 1, cols);
             ctx.record_read(&first_row_view);
             let col_idx_opt = if approximate {
-                search_view_in_order(&first_row_view, &lookup_value, false, ctx)?
+                let (_, cols) = written_size(&table_ref, &rv);
+                let line = first_row_view.expand_to(1, cols);
+                search_view_in_order(&line, &lookup_value, false, ctx)?
             } else {
                 let wildcard_mode = matches!(lookup_value, LiteralValue::Text(ref s) if s.contains('*') || s.contains('?') || s.contains('~'));
                 if !wildcard_mode
@@ -948,7 +964,7 @@ mod tests {
             .unwrap()
             .into_literal();
         assert_eq!(v_unsorted, LiteralValue::Int(3));
-        // In no order, descending, 50, 30, 40, 20, 10: right at 40 and left at 20.
+        // Descending cells are read from the first one on: 30 stands second in 50, 30, 40, 20, 10.
         let wb4 = TestWorkbook::new()
             .with_function(Arc::new(MatchFn))
             .with_cell_a1("Sheet1", "A1", LiteralValue::Int(50))
@@ -973,7 +989,7 @@ mod tests {
             .dispatch(&args_unsorted_desc, &ctx4.function_context(None))
             .unwrap()
             .into_literal();
-        assert_eq!(v_unsorted_desc, LiteralValue::Int(3));
+        assert_eq!(v_unsorted_desc, LiteralValue::Int(2));
     }
 
     #[test]

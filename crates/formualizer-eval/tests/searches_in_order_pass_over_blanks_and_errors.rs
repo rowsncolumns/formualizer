@@ -1,7 +1,7 @@
 //! `LOOKUP`, `VLOOKUP` and `HLOOKUP` with TRUE and `MATCH` with 1 and -1 pass over the blank cells
 //! and the errors of the range they search, and the position they find is a position in the whole
 //! range. They pass over the values of another type than the one looked up as well, and in a range
-//! in no order they end where Excel's halving ends.
+//! in no order they end where Excel's search ends: by halving, or with -1 from the first cell on.
 //!
 //! `XLOOKUP` and `XMATCH` for the next smaller or the next larger item pass over nothing: they have
 //! every cell in one order, numbers, text, logicals, errors and blank cells.
@@ -179,9 +179,13 @@ fn a_name_a_table_column_and_an_array_are_searched_the_same_way() {
             ("=XMATCH(5,TABLE[key],-1)", "#N/A"),
             ("=VLOOKUP(35,HSTACK(C1:C20,D1:D20),2)", "v3"),
             ("=MATCH(35,TAKE(C1:C20,15))", "3"),
-            // Ascending values searched as descending ones.
-            ("=MATCH(35,TAKE(C1:C20,15),-1)", "6"),
-            ("=MATCH(35,C1:C20,-1)", "6"),
+            // Ascending values read as descending ones: the first is below 35 already.
+            ("=MATCH(35,TAKE(C1:C20,15),-1)", "#N/A"),
+            ("=MATCH(35,C1:C20,-1)", "#N/A"),
+            ("=MATCH(5,C1:C20,-1)", "6"),
+            ("=MATCH(35,C20:C1)", "3"),
+            ("=VLOOKUP(35,D20:C1,2)", "v3"),
+            ("=LOOKUP(35,C20:C1,D20:D1)", "v3"),
             ("=LOOKUP(35,TAKE(C1:C20,15),D1:D15)", "v3"),
             ("=XMATCH(5,TAKE(C1:C20,15),-1)", "#N/A"),
         ],
@@ -269,6 +273,64 @@ fn an_empty_text_is_text_and_a_type_is_searched_for_among_its_own() {
     );
 }
 
+/// What Excel for Mac 16.118 answers over these cells. A whole column is halved over all its
+/// 1,048,576 rows, so every middle but the last ones falls below the values and the search ends
+/// elsewhere than over the rows that hold something.
+#[test]
+fn a_whole_column_in_no_order_is_halved_over_all_its_rows() {
+    for (cells, answers) in [
+        (
+            "11 9 18 14 1 21 26 29 3 9 21",
+            &[
+                ("=MATCH(29.5,A:A)", "11"),
+                ("=MATCH(5,A:A)", "#N/A"),
+                ("=MATCH(3.5,A:A)", "#N/A"),
+                ("=MATCH(99,A:A)", "11"),
+                ("=VLOOKUP(5,A:A,1)", "#N/A"),
+                ("=LOOKUP(5,A:A)", "#N/A"),
+            ][..],
+        ),
+        (
+            "_ 17 27 29 4 8 27",
+            &[
+                ("=MATCH(24.5,A:A)", "2"),
+                ("=MATCH(10,A:A)", "#N/A"),
+                ("=MATCH(22.5,A:A)", "2"),
+                ("=MATCH(99,A:A)", "7"),
+                ("=VLOOKUP(24.5,A:A,1)", "17"),
+                ("=LOOKUP(24.5,A:A)", "17"),
+                ("=VLOOKUP(10,A:A,1)", "#N/A"),
+                ("=LOOKUP(10,A:A)", "#N/A"),
+                ("=VLOOKUP(99,A:A,1)", "27"),
+                ("=LOOKUP(99,A:A)", "27"),
+            ][..],
+        ),
+        (
+            "_ _ _ _ 15 22 1 _ _ 16",
+            &[
+                ("=MATCH(8.5,A:A)", "#N/A"),
+                ("=MATCH(26,A:A)", "10"),
+                ("=MATCH(11.5,A:A)", "#N/A"),
+                ("=MATCH(99,A:A)", "10"),
+                ("=VLOOKUP(8.5,A:A,1)", "#N/A"),
+                ("=LOOKUP(8.5,A:A)", "#N/A"),
+                ("=VLOOKUP(11.5,A:A,1)", "#N/A"),
+                ("=LOOKUP(11.5,A:A)", "#N/A"),
+            ][..],
+        ),
+    ] {
+        let mut book = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        for (row, cell) in (1..).zip(cells.split(' ')) {
+            match cell.parse() {
+                Ok(n) => put(&mut book, row, 1, number(n)),
+                Err(_) if cell == "_" => {}
+                Err(_) => put(&mut book, row, 1, text(cell)),
+            }
+        }
+        check(&mut book, answers);
+    }
+}
+
 #[test]
 fn a_range_in_no_order_ends_where_the_halving_ends() {
     let mut book = book();
@@ -290,7 +352,7 @@ fn a_range_in_no_order_ends_where_the_halving_ends() {
             ("=MATCH(25,R1:R50)", "3"),
             ("=MATCH(25,{30;10;20;50;40})", "3"),
             ("=MATCH(25,R1:R5,-1)", "1"),
-            ("=MATCH(15,R1:R5,-1)", "5"),
+            ("=MATCH(15,R1:R5,-1)", "1"),
             ("=MATCH(0,{3,2,2},-1)", "3"),
             // A block of rows and columns is searched in order or not at all.
             ("=MATCH(25,R1:S5)", "#N/A"),

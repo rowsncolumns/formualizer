@@ -17,6 +17,7 @@
 //!   * If width > height  → search the first *row*, return from the last *row*.
 //!   * Otherwise          → search the first *column*, return from the last *column*.
 
+use super::lookup_utils::written_size;
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
 use crate::engine::range_view::RangeView;
 use crate::engine::searched_line::{Line, SearchedLine};
@@ -216,7 +217,8 @@ impl Function for LookupFn {
 /// The cells of a range, read where they lie, or an array's values. A range does not count as
 /// read until `read` or `take` says which of its cells were.
 enum Cells<'b> {
-    View(RangeView<'b>),
+    /// A range, and its rows and columns as it is written.
+    View(RangeView<'b>, (usize, usize)),
     Rows(Vec<Vec<LiteralValue>>),
 }
 
@@ -226,7 +228,8 @@ impl<'b> Cells<'b> {
             let view = ctx.resolve_range_view_unread(&r, ctx.current_sheet())?;
             let (rows, cols) = view.dims();
             crate::array_size::check_array_size(rows, cols)?;
-            return Ok(Self::View(view));
+            let written = written_size(&r, &view);
+            return Ok(Self::View(view, written));
         }
         Ok(Self::Rows(match arg.value()?.into_literal() {
             LiteralValue::Array(rows) => rows,
@@ -237,7 +240,7 @@ impl<'b> Cells<'b> {
 
     fn dims(&self) -> (usize, usize) {
         match self {
-            Self::View(view) => view.dims(),
+            Self::View(_, written) => *written,
             Self::Rows(rows) => (rows.len(), rows.first().map_or(0, Vec::len)),
         }
     }
@@ -251,7 +254,7 @@ impl<'b> Cells<'b> {
         rows: usize,
         cols: usize,
     ) {
-        if let Self::View(view) = self
+        if let Self::View(view, _) = self
             && ctx.records_reads()
         {
             let (height, width) = view.dims();
@@ -279,7 +282,7 @@ impl<'b> Cells<'b> {
     /// The value of a cell; a blank one past the last.
     fn get(&self, row: usize, col: usize) -> LiteralValue {
         match self {
-            Self::View(view) => view.get_cell(row, col),
+            Self::View(view, _) => view.get_cell(row, col),
             Self::Rows(rows) => rows
                 .get(row)
                 .and_then(|r| r.get(col))
@@ -300,16 +303,16 @@ impl<'b> Cells<'b> {
             return Ok(None);
         }
         match self {
-            Self::View(view) => {
+            Self::View(view, _) => {
                 let line = if across {
-                    view.sub_view(0, 0, 1, cols)
+                    view.expand_to(1, cols)
                 } else {
-                    view.sub_view(0, 0, rows, 1)
+                    view.expand_to(rows, 1)
                 };
                 let searched = SearchedLine::in_view(&line, ctx)?;
                 Ok(searched
                     .candidates(needle)
-                    .last_up_to(&Line::View(&line), needle, false))
+                    .last_up_to(&Line::View(&line), needle))
             }
             Self::Rows(values) if across => search(&Line::Values(&values[0]), needle),
             Self::Rows(_) => {
@@ -324,7 +327,7 @@ impl<'b> Cells<'b> {
 fn search(line: &Line<'_>, needle: &LiteralValue) -> Result<Option<usize>, ExcelError> {
     Ok(SearchedLine::of(line)?
         .candidates(needle)
-        .last_up_to(line, needle, false))
+        .last_up_to(line, needle))
 }
 
 // ---------------------------------------------------------------------------

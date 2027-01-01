@@ -4,6 +4,31 @@
 use crate::engine::range_view::RangeView;
 use arrow_array::Array;
 use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
+use formualizer_parse::parser::ReferenceType;
+
+/// The rows and columns of a range as it is written. The view of a whole column or row ends with
+/// the last stored cell of the sheet; the blank cells after it are cells of the range too.
+pub(super) fn written_size(reference: &ReferenceType, view: &RangeView<'_>) -> (usize, usize) {
+    let (rows, cols) = view.dims();
+    let side = |first: &Option<u32>, last: &Option<u32>, of_sheet: u32, viewed: usize| {
+        let written = (last.unwrap_or(of_sheet) + 1).saturating_sub(first.unwrap_or(1));
+        // A range written from its end (`A9:A1`) is as long as its view.
+        viewed.max(written as usize)
+    };
+    match reference {
+        ReferenceType::Range {
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+            ..
+        } => (
+            side(start_row, end_row, 1_048_576, rows),
+            side(start_col, end_col, 16_384, cols),
+        ),
+        _ => (rows, cols),
+    }
+}
 
 /// Coerce a value to f64 with Excel-like rules for numeric comparisons:
 /// - Number / Int: numeric
