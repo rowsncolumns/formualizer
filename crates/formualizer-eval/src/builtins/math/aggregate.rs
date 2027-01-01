@@ -1,6 +1,7 @@
 use super::super::utils::{
     ARG_RANGE_NUM_LENIENT_ONE, ARG_RANGE_NUM_LENIENT_TWO, coerce_num, coerce_num_for, coerce_num_in,
 };
+use crate::adding::Adding;
 use crate::args::ArgSchema;
 use crate::engine::VisibilityMaskMode;
 use crate::function::Function;
@@ -90,25 +91,27 @@ impl Function for SumFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let mut total = 0.0;
+        let mut sum = Adding::default();
         for arg in args {
-            match sum_argument(arg) {
-                Ok(part) => total += part,
-                Err(e) => return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e))),
+            if let Err(e) = add_argument(&mut sum, arg) {
+                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
             }
         }
         Ok(crate::traits::CalcValue::Scalar(
-            super::super::utils::aggregate_result(total),
+            super::super::utils::aggregate_result(sum.total()),
         ))
     }
 }
 
-/// `SUM` of one argument: numeric cells of a range (text / logical / blank cells are skipped),
-/// or the coerced scalar. The first error value met is returned as `Err` so the caller can
-/// surface it as the result, like Excel.
-fn sum_argument(arg: &ArgumentHandle<'_, '_>) -> Result<f64, ExcelError> {
+/// Adds one argument of `SUM` to `sum`: numeric cells of a range (text / logical / blank cells are
+/// skipped), or the coerced scalar. The first error value met is returned as `Err` so the caller
+/// can surface it as the result, like Excel.
+fn add_argument(sum: &mut Adding, arg: &ArgumentHandle<'_, '_>) -> Result<(), ExcelError> {
     let view = match arg.list_argument()? {
-        ListArgument::Value(v) => return coerce_num_for(arg, &v),
+        ListArgument::Value(v) => {
+            sum.add(coerce_num_for(arg, &v)?);
+            return Ok(());
+        }
         ListArgument::Cells(view) | ListArgument::Array(view) => view,
     };
     // Propagate errors from range first
@@ -126,14 +129,18 @@ fn sum_argument(arg: &ArgumentHandle<'_, '_>) -> Result<f64, ExcelError> {
             }
         }
     }
-    let mut total = 0.0;
     for res in view.numbers_slices() {
         let (_, _, num_cols) = res?;
-        for col in num_cols {
-            total += arrow::compute::kernels::aggregate::sum(col.as_ref()).unwrap_or(0.0);
-        }
+        sum.add_rows(num_cols.iter().map(|col| col.as_ref()));
     }
-    Ok(total)
+    Ok(())
+}
+
+/// `SUM` of one argument, see [`add_argument`].
+fn sum_argument(arg: &ArgumentHandle<'_, '_>) -> Result<f64, ExcelError> {
+    let mut sum = Adding::default();
+    add_argument(&mut sum, arg)?;
+    Ok(sum.total())
 }
 
 /* ─────────────────────────── PERCENTOF() ──────────────────────────── */
@@ -429,7 +436,7 @@ impl Function for AverageFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let mut sum = 0.0f64;
+        let mut sum = Adding::default();
         let mut cnt: i64 = 0;
         for arg in args {
             let argument = match arg.list_argument() {
@@ -458,15 +465,14 @@ impl Function for AverageFn {
 
                     for res in view.numbers_slices() {
                         let (_, _, num_cols) = res?;
+                        sum.add_rows(num_cols.iter().map(|col| col.as_ref()));
                         for col in num_cols {
-                            sum += arrow::compute::kernels::aggregate::sum(col.as_ref())
-                                .unwrap_or(0.0);
                             cnt += (col.len() - col.null_count()) as i64;
                         }
                     }
                 }
                 ListArgument::Value(v) => {
-                    sum += coerce_num_for(arg, &v)?;
+                    sum.add(coerce_num_for(arg, &v)?);
                     cnt += 1;
                 }
             }
@@ -477,7 +483,7 @@ impl Function for AverageFn {
             )));
         }
         Ok(crate::traits::CalcValue::Scalar(
-            super::super::utils::aggregate_result(sum / (cnt as f64)),
+            super::super::utils::aggregate_result(sum.total() / (cnt as f64)),
         ))
     }
 }
@@ -1535,8 +1541,8 @@ impl AggregateCollector {
                 if self.numeric_values.is_empty() {
                     LiteralValue::Error(ExcelError::new_div())
                 } else {
-                    let sum = self.numeric_values.iter().copied().sum::<f64>();
-                    aggregate_result(sum / (self.numeric_values.len() as f64))
+                    let sum = self.numeric_values.iter().copied().collect::<Adding>();
+                    aggregate_result(sum.total() / (self.numeric_values.len() as f64))
                 }
             }
             // Counts cannot overflow to non-finite; keep them branch-free.
@@ -1571,7 +1577,13 @@ impl AggregateCollector {
                 Ok(v) => aggregate_result(v.sqrt()),
                 Err(e) => LiteralValue::Error(e),
             },
-            AggregateOp::Sum => aggregate_result(self.numeric_values.iter().copied().sum()),
+            AggregateOp::Sum => aggregate_result(
+                self.numeric_values
+                    .iter()
+                    .copied()
+                    .collect::<Adding>()
+                    .total(),
+            ),
             AggregateOp::VarSample => match Self::variance(&self.numeric_values, true) {
                 Ok(v) => aggregate_result(v),
                 Err(e) => LiteralValue::Error(e),

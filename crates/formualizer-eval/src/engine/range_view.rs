@@ -3,7 +3,7 @@ use crate::arrow_store::IngestBuilder;
 use crate::stripes::NumericChunk;
 use arrow_array::Array;
 use arrow_schema::DataType;
-use formualizer_common::{CoercionPolicy, DateSystem, ExcelError, LiteralValue};
+use formualizer_common::{CoercionPolicy, DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1368,6 +1368,54 @@ impl<'a> RangeView<'a> {
             }
         }
         out_cols
+    }
+}
+
+impl RangeView<'_> {
+    /// The first cell of column `col` that holds an error, from row `start` on, of the `len` rows
+    /// there or of those among them that `taken` is true of.
+    pub(crate) fn first_error_of(
+        &self,
+        col: usize,
+        start: usize,
+        len: usize,
+        taken: Option<&arrow_array::BooleanArray>,
+    ) -> Option<(usize, ExcelErrorKind)> {
+        let sheet = self.sheet();
+        let column = sheet.columns.get(self.sc + col)?;
+        let from = self.sr + start;
+        let to = (from + len).min(sheet.nrows as usize);
+        let first = sheet.chunk_starts.partition_point(|&s| s <= from);
+        (first.saturating_sub(1)..sheet.chunk_starts.len())
+            .take_while(|&i| sheet.chunk_starts[i] < to)
+            .find_map(|i| {
+                let chunk = column.chunk(i)?;
+                let chunk_start = sheet.chunk_starts[i];
+                let rows = from.max(chunk_start)..to.min(chunk_start + chunk.type_tag.len());
+                if rows.is_empty() {
+                    return None;
+                }
+                let within = rows.start - chunk_start..rows.end - chunk_start;
+                let cascade =
+                    arrow_store::OverlayCascade::new(&chunk.overlay, &chunk.computed_overlay);
+                let changed = cascade.has_any_in_range(within.clone());
+                if !changed && chunk.errors.is_none() {
+                    return None;
+                }
+                let mut errors = Arc::new(chunk.errors_or_null().slice(within.start, within.len()));
+                if changed {
+                    errors = cascade.select_errors(within, &errors);
+                }
+                if errors.null_count() == errors.len() {
+                    return None;
+                }
+                (0..errors.len())
+                    .map(|i| (rows.start - from + i, i))
+                    .find(|&(row, i)| {
+                        errors.is_valid(i) && taken.is_none_or(|t| t.is_valid(row) && t.value(row))
+                    })
+                    .map(|(row, i)| (start + row, arrow_store::unmap_error_code(errors.value(i))))
+            })
     }
 }
 

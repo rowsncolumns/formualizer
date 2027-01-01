@@ -935,7 +935,7 @@ mod tests {
         );
         assert_eq!(
             evaluate_formula("=1E+15&\"\"", &wb).unwrap(),
-            LiteralValue::Text("1E+15".to_string())
+            LiteralValue::Text("1000000000000000".to_string())
         );
         assert_eq!(
             evaluate_formula("=LEFT(1/3,5)", &wb).unwrap(),

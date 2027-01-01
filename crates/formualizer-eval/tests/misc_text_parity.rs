@@ -95,19 +95,21 @@ fn numbers_read_as_text_use_fifteen_significant_digits() {
         eval("=TEXTJOIN(\",\",TRUE,1/3,0.5)"),
         text("0.333333333333333,0.5")
     );
-    // Integers, trailing zeros and Excel's General switch to scientific notation.
+    // In full up to 20 characters, and in scientific notation past them.
     assert_eq!(eval("=42&\"\""), text("42"));
     assert_eq!(eval("=1.5&\"\""), text("1.5"));
     assert_eq!(eval("=100000000000000&\"\""), text("100000000000000"));
-    assert_eq!(eval("=10^15&\"\""), text("1E+15"));
+    assert_eq!(eval("=10^15&\"\""), text("1000000000000000"));
     // The literal itself is read with 15 significant digits and truncated at parse
     // (Excel stores 1234567890123450000), so the text spells the truncated value.
     assert_eq!(
         eval("=1234567890123456789&\"\""),
-        text("1.23456789012345E+18")
+        text("1234567890123450000")
     );
     assert_eq!(eval("=0.0001&\"\""), text("0.0001"));
-    assert_eq!(eval("=0.00001&\"\""), text("1E-05"));
+    assert_eq!(eval("=0.00001&\"\""), text("0.00001"));
+    assert_eq!(eval("=10^20&\"\""), text("1E+20"));
+    assert_eq!(eval("=LEN(0.00001)"), eval("=7"));
     assert_eq!(eval("=-1/3&\"\""), text("-0.333333333333333"));
 }
 
@@ -162,18 +164,15 @@ fn exact_sixteen_digit_ties_round_away_from_zero_like_excel() {
     // A typed literal is stored with 15 significant digits (Excel truncates `1234567890123445` to
     // `1234567890123440` at entry, and so does the parser), so the exact 16-digit ties have to be
     // COMPUTED: the doubles below are exact and Excel spells them half away from zero.
-    assert_eq!(
-        eval("=(1234567890123440+5)&\"\""),
-        text("1.23456789012345E+15")
-    );
+    assert_eq!(eval("=(1234567890123440+5)&\"\""), text("1234567890123450"));
     assert_eq!(eval("=(123456789012344+0.5)&\"\""), text("123456789012345"));
     assert_eq!(
         eval("=(-1234567890123440-5)&\"\""),
-        text("-1.23456789012345E+15")
+        text("-1234567890123450")
     );
     assert_number("=LEN((123456789012344+0.5)&\"\")", 15.0);
     // The literal itself keeps Excel's typed-entry truncation.
-    assert_eq!(eval("=1234567890123445&\"\""), text("1.23456789012344E+15"));
+    assert_eq!(eval("=1234567890123445&\"\""), text("1234567890123440"));
 }
 
 #[test]

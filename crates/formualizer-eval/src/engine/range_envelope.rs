@@ -10,6 +10,10 @@
 //! reference names: the rectangle then covers every cell the range can read
 //! (rowsncolumns/spreadsheet#2679).
 //!
+//! `SUMIF` and `AVERAGEIF` read past an operand too: a third argument smaller than the first is
+//! taken from its top left cell at the first one's size, so `SUMIF(A1:A5,"x",B1)` adds `B1:B5`.
+//! [`envelopes`] gives both kinds of rectangle.
+//!
 //! An end whose cells cannot be bounded this way (`OFFSET` and `INDIRECT`, both volatile, or
 //! any call but `INDEX`, `CHOOSE`, `IF` and
 //! `XLOOKUP`) yields no rectangle, and the formula keeps only its operands'
@@ -122,7 +126,7 @@ fn of_node(node: &ASTNode, current_sheet: &str, ends: &Ends) -> Option<Envelope>
 /// For `node` a range-operator expression (`left:right`): the rectangle that spans every cell
 /// its two ends can name, as a range reference. `None` for any other node and for an end that
 /// cannot be bounded.
-pub(crate) fn range_operator_envelope(
+fn range_operator_envelope(
     node: &ASTNode,
     current_sheet: &str,
     ends: &Ends,
@@ -147,9 +151,87 @@ pub(crate) fn range_operator_envelope(
     })
 }
 
+/// The rectangle a written reference, or a name that stands for one, covers. `None` for a table:
+/// its envelope holds the header and totals rows, so it says more than the reference reads.
+fn exactly(node: &ASTNode, ends: &Ends) -> Option<Envelope> {
+    let ASTNodeType::Reference { reference, .. } = &node.node_type else {
+        return None;
+    };
+    match reference {
+        ReferenceType::Cell { .. } | ReferenceType::Range { .. } => of_reference(reference, ends),
+        ReferenceType::NamedRange(name) => of_reference(&(ends.name)(name)?, ends),
+        _ => None,
+    }
+}
+
+/// For a call of `SUMIF` or `AVERAGEIF` whose third argument is smaller than its first: the cells
+/// the function reads for it. `None` for every other call, where the written range already
+/// covers them, and where either size is not known exactly from the formula: a rectangle larger
+/// than what is read could make a formula beside it circular.
+pub(crate) fn resized_value_range(
+    name: &str,
+    args: &[ASTNode],
+    ends: &Ends,
+) -> Option<ReferenceType> {
+    let [criteria, _, values] = args else {
+        return None;
+    };
+    if !resizes_its_values(name) {
+        return None;
+    }
+    let (_, (top, left, bottom, right)) = exactly(criteria, ends)?;
+    let (sheet, (start_row, start_col, end_row, end_col)) = exactly(values, ends)?;
+    // The last line the function reads, `None` where that is the sheet's own last.
+    let last = |from: Option<u32>, to: Option<u32>, start: Option<u32>, lines: u32| {
+        let read = start
+            .unwrap_or(1)
+            .saturating_add(to?.checked_sub(from.unwrap_or(1))?);
+        (read < lines).then_some(read)
+    };
+    let last_row = last(top, bottom, start_row, 1_048_576);
+    let last_col = last(left, right, start_col, 16_384);
+    let covers = |written: Option<u32>, read: Option<u32>| match (written, read) {
+        (None, _) => true,
+        (Some(written), Some(read)) => read <= written,
+        (Some(_), None) => false,
+    };
+    if covers(end_row, last_row) && covers(end_col, last_col) {
+        return None;
+    }
+    Some(ReferenceType::Range {
+        sheet,
+        start_row,
+        start_col,
+        end_row: last_row,
+        end_col: last_col,
+        start_row_abs: true,
+        start_col_abs: true,
+        end_row_abs: true,
+        end_col_abs: true,
+    })
+}
+
+pub(crate) fn resizes_its_values(name: &str) -> bool {
+    name.eq_ignore_ascii_case("SUMIF") || name.eq_ignore_ascii_case("AVERAGEIF")
+}
+
+/// The rectangles `node` reads beyond its operands: one for each range-operator expression on
+/// its left spine, or the one a call resizes its third argument to.
+pub(crate) fn envelopes(node: &ASTNode, current_sheet: &str, ends: &Ends) -> Vec<ReferenceType> {
+    match &node.node_type {
+        ASTNodeType::BinaryOp { .. } => range_operators_on_left_spine(node)
+            .filter_map(|node| range_operator_envelope(node, current_sheet, ends))
+            .collect(),
+        ASTNodeType::Function { name, args } => {
+            resized_value_range(name, args, ends).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Every range-operator expression on the left spine of `node` (the operands a chain walk does
 /// not visit as nodes of their own), `node` included, outermost first.
-pub(crate) fn range_operators_on_left_spine(node: &ASTNode) -> impl Iterator<Item = &ASTNode> {
+fn range_operators_on_left_spine(node: &ASTNode) -> impl Iterator<Item = &ASTNode> {
     let mut cur = Some(node);
     std::iter::from_fn(move || {
         while let Some(node) = cur {
@@ -166,8 +248,9 @@ pub(crate) fn range_operators_on_left_spine(node: &ASTNode) -> impl Iterator<Ite
     })
 }
 
-/// Whether a range-operator expression occurs anywhere in `node`.
-pub(crate) fn has_range_operator(node: &ASTNode) -> bool {
+/// Whether `node` may read beyond its operands: a range-operator expression, or a call that
+/// resizes its third argument, occurs anywhere in it.
+pub(crate) fn has_envelope(node: &ASTNode) -> bool {
     let mut found = false;
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
@@ -181,7 +264,13 @@ pub(crate) fn has_range_operator(node: &ASTNode) -> bool {
                 stack.push(right);
             }
             ASTNodeType::UnaryOp { expr, .. } => stack.push(expr),
-            ASTNodeType::Function { args, .. } => stack.extend(args),
+            ASTNodeType::Function { name, args } => {
+                if args.len() == 3 && resizes_its_values(name) {
+                    found = true;
+                    break;
+                }
+                stack.extend(args);
+            }
             ASTNodeType::Call { callee, args } => {
                 stack.push(callee);
                 stack.extend(args);

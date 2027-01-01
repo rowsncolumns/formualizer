@@ -32,9 +32,8 @@ enum UnresolvedNamePolicy {
 impl DependencyGraph {
     // Helper methods for formula analysis / dependency extraction.
 
-    /// The rectangles the range-operator expressions on `ast`'s left spine can cover (see
-    /// `range_envelope`), each as a reference node the walkers register like any written range.
-    fn range_operator_envelopes(
+    /// The rectangles `ast` reads beyond its operands (see `range_envelope`), each as a reference node the walkers register like any written range.
+    fn envelopes(
         &self,
         ast: &ASTNode,
         current_sheet_id: SheetId,
@@ -84,10 +83,8 @@ impl DependencyGraph {
             table: &table_range,
         };
         let current_sheet = self.sheet_name(current_sheet_id);
-        crate::engine::range_envelope::range_operators_on_left_spine(ast)
-            .filter_map(|node| {
-                crate::engine::range_envelope::range_operator_envelope(node, current_sheet, &ends)
-            })
+        crate::engine::range_envelope::envelopes(ast, current_sheet, &ends)
+            .into_iter()
             .map(|reference| {
                 ASTNode::new(
                     ASTNodeType::Reference {
@@ -98,6 +95,34 @@ impl DependencyGraph {
                 )
             })
             .collect()
+    }
+
+    /// Whether a call in `ast` resizes its third argument (see `range_envelope`), so the formula
+    /// reads cells it does not name.
+    pub(crate) fn reads_resized_values(&self, ast: &ASTNode, current_sheet_id: SheetId) -> bool {
+        let mut stack = vec![ast];
+        while let Some(node) = stack.pop() {
+            match &node.node_type {
+                ASTNodeType::Function { name, args } => {
+                    if args.len() == 3
+                        && crate::engine::range_envelope::resizes_its_values(name)
+                        && !self.envelopes(node, current_sheet_id, &[]).is_empty()
+                    {
+                        return true;
+                    }
+                    stack.extend(args);
+                }
+                ASTNodeType::BinaryOp { left, right, .. } => stack.extend([&**left, &**right]),
+                ASTNodeType::UnaryOp { expr, .. } => stack.push(expr),
+                ASTNodeType::Call { callee, args } => {
+                    stack.push(callee);
+                    stack.extend(args);
+                }
+                ASTNodeType::Array(rows) => stack.extend(rows.iter().flatten()),
+                ASTNodeType::Literal(_) | ASTNodeType::Reference { .. } => {}
+            }
+        }
+        false
     }
 
     pub(super) fn extract_dependencies(
@@ -410,9 +435,7 @@ impl DependencyGraph {
                     .any(|(_, op_id, _)| self.data_store.resolve_ast_string(*op_id) == ":")
                     && let Some(tree) = self.data_store.retrieve_ast(ast_id, &self.sheet_reg)
                 {
-                    for envelope in
-                        self.range_operator_envelopes(&tree, current_sheet_id, local_scopes)
-                    {
+                    for envelope in self.envelopes(&tree, current_sheet_id, local_scopes) {
                         self.extract_dependencies_recursive(
                             &envelope,
                             current_sheet_id,
@@ -461,6 +484,24 @@ impl DependencyGraph {
                     .data_store
                     .get_args(ast_id)
                     .map_or_else(Vec::new, |args| args.to_vec());
+                if args.len() == 3
+                    && crate::engine::range_envelope::resizes_its_values(&name)
+                    && let Some(tree) = self.data_store.retrieve_ast(ast_id, &self.sheet_reg)
+                {
+                    for envelope in self.envelopes(&tree, current_sheet_id, local_scopes) {
+                        self.extract_dependencies_recursive(
+                            &envelope,
+                            current_sheet_id,
+                            dependencies,
+                            range_dependencies,
+                            created_placeholders,
+                            named_dependencies,
+                            unresolved_names,
+                            local_scopes,
+                            unresolved_name_policy,
+                        )?;
+                    }
+                }
                 // See the AST walker: a named-lambda call depends on the name; LAMBDA / LET
                 // parameters are local names, never dependencies (spreadsheet#939 G-07).
                 self.push_named_callable_dependency(
@@ -906,7 +947,7 @@ impl DependencyGraph {
                 }
             },
             ASTNodeType::BinaryOp { .. } => {
-                for envelope in self.range_operator_envelopes(ast, current_sheet_id, local_scopes) {
+                for envelope in self.envelopes(ast, current_sheet_id, local_scopes) {
                     self.extract_dependencies_recursive(
                         &envelope,
                         current_sheet_id,
@@ -951,6 +992,19 @@ impl DependencyGraph {
                 )?;
             }
             ASTNodeType::Function { name, args } => {
+                for envelope in self.envelopes(ast, current_sheet_id, local_scopes) {
+                    self.extract_dependencies_recursive(
+                        &envelope,
+                        current_sheet_id,
+                        dependencies,
+                        range_dependencies,
+                        created_placeholders,
+                        named_dependencies,
+                        unresolved_names,
+                        local_scopes,
+                        unresolved_name_policy,
+                    )?;
+                }
                 // A call to a lambda-valued defined name (`=Dbl(21)`) depends on that name, so
                 // redefining it recalculates the callers (spreadsheet#939 G-07).
                 self.push_named_callable_dependency(

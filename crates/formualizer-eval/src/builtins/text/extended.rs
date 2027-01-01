@@ -1,6 +1,6 @@
 //! Extended text functions: CLEAN, UNICHAR, UNICODE, TEXTBEFORE, TEXTAFTER, TEXTSPLIT, DOLLAR, FIXED
 
-use super::super::utils::{ARG_ANY_ONE, coerce_num_for};
+use super::super::utils::{ARG_ANY_ONE, coerce_num_for, given};
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -709,13 +709,14 @@ impl Function for DollarFn {
             .rev()
             .collect();
 
+        // In brackets by the number given, not by what is left of it: `DOLLAR(-0.001)` is ($0.00).
         let result = if let Some(dec) = dec_part {
-            if rounded < 0.0 {
+            if num < 0.0 {
                 format!("(${}.{})", int_with_commas, dec)
             } else {
                 format!("${}.{}", int_with_commas, dec)
             }
-        } else if rounded < 0.0 {
+        } else if num < 0.0 {
             format!("(${})", int_with_commas)
         } else {
             format!("${}", int_with_commas)
@@ -831,13 +832,12 @@ impl Function for FixedFn {
             other => coerce_num_for(&args[0], &other)?,
         };
 
-        let decimals = if args.len() >= 2 {
-            match scalar_like_value(&args[1])? {
+        let decimals = match given(args, 1) {
+            Some(arg) => match scalar_like_value(arg)? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num_for(&args[1], &other)?.trunc() as i32,
-            }
-        } else {
-            2
+                other => coerce_num_for(arg, &other)?.trunc() as i32,
+            },
+            None => 2,
         };
         // Excel caps FIXED at 127 decimal places; anything above is #VALUE!.
         if decimals > 127 {

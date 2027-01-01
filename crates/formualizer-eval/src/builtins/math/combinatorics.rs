@@ -747,7 +747,7 @@ impl Function for CombinaFn {
         let k_val = args[1].value()?.into_literal();
         let n = match n_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-            other => coerce_num_for(&args[1], &other)?,
+            other => coerce_num_for(&args[0], &other)?,
         };
         let k = match k_val {
             LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
@@ -755,7 +755,8 @@ impl Function for CombinaFn {
         };
         let n = n.trunc() as i64;
         let k = k.trunc() as i64;
-        if n < 0 || k < 0 {
+        // There is no way to choose from nothing.
+        if n < 0 || k < 0 || (n == 0 && k > 0) {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));

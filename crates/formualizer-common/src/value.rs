@@ -212,9 +212,38 @@ impl LiteralValue {
 /// Excel's number → text conversion, as used by `&`, `LEN`, `TEXT`-family argument coercion and
 /// every other place a number is read as text: at most 15 significant digits (so `1/3` is
 /// `0.333333333333333`, not the 16–17 digits a shortest-round-trip `f64` print produces), trailing
-/// zeros dropped, and scientific notation with a signed two-digit exponent when the rounded
-/// magnitude is below 1E-4 or at least 1E+15 (`1E-05`, `1.23456789012346E+17`).
+/// zeros dropped, written out in full where that takes at most 20 characters, the sign aside
+/// (`0.00001`, `1000000000000000`), and in scientific notation with a signed two-digit exponent
+/// where it takes more (`1E-19`, `1.23456789012345E-06`, `1E+20`). Asked of Excel for Mac 16.118 in
+/// 630 formulas, and of Excel for the web.
 pub fn number_to_excel_text(n: f64) -> String {
+    excel_text_within(n, 20)
+}
+
+/// A complex number as Excel's `COMPLEX` and `IM…` functions spell it: a part of 0 left out, a
+/// coefficient of 1 left unwritten, and one more character than [`number_to_excel_text`] gives
+/// before a part turns scientific.
+pub fn complex_to_excel_text(real: f64, imaginary: f64, suffix: char) -> String {
+    const WIDEST: usize = 21;
+    let unit = if imaginary == 1.0 {
+        suffix.to_string()
+    } else if imaginary == -1.0 {
+        format!("-{suffix}")
+    } else {
+        format!("{}{suffix}", excel_text_within(imaginary, WIDEST))
+    };
+    if imaginary == 0.0 {
+        excel_text_within(real, WIDEST)
+    } else if real == 0.0 {
+        unit
+    } else {
+        let plus = if imaginary > 0.0 { "+" } else { "" };
+        format!("{}{plus}{unit}", excel_text_within(real, WIDEST))
+    }
+}
+
+/// `n` to 15 significant digits, in full in at most `widest` characters or else scientific.
+fn excel_text_within(n: f64, widest: usize) -> String {
     if n == 0.0 {
         return "0".to_string();
     }
@@ -229,35 +258,41 @@ pub fn number_to_excel_text(n: f64) -> String {
         .expect("f64 `{:e}` always has an exponent");
     let exp: i32 = exp.parse().expect("f64 `{:e}` exponent is an integer");
     let (mantissa, exp) = round_tie_away_from_zero(n, mantissa, exp);
-    let mantissa = match mantissa.find('.') {
-        Some(_) => mantissa.trim_end_matches('0').trim_end_matches('.'),
-        None => mantissa.as_str(),
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa.as_str()),
     };
-    if exp < -4 || exp >= 15 {
-        let sign = if exp < 0 { '-' } else { '+' };
-        return format!("{mantissa}E{sign}{:02}", exp.abs());
-    }
-    let (negative, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, mantissa),
-    };
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
     // 1–15 significant digits, the first non-zero; the value is `d₁.d₂…dₖ × 10^exp`.
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let int_digits = exp + 1;
-    let body = if int_digits <= 0 {
-        format!("0.{}{digits}", "0".repeat((-int_digits) as usize))
-    } else if int_digits as usize >= digits.len() {
-        format!("{digits}{}", "0".repeat(int_digits as usize - digits.len()))
+    let digits = mantissa.replace('.', "");
+    let whole = exp.saturating_add(1);
+    let length = if whole <= 0 {
+        2 + whole.unsigned_abs() as usize + digits.len()
+    } else if whole as usize >= digits.len() {
+        whole as usize
     } else {
-        let (int_part, frac_part) = digits.split_at(int_digits as usize);
-        format!("{int_part}.{frac_part}")
+        digits.len() + 1
     };
-    if negative { format!("-{body}") } else { body }
+    if length > widest {
+        let direction = if exp < 0 { '-' } else { '+' };
+        return format!("{sign}{mantissa}E{direction}{:02}", exp.abs());
+    }
+    if whole <= 0 {
+        format!(
+            "{sign}0.{}{digits}",
+            "0".repeat(whole.unsigned_abs() as usize)
+        )
+    } else if whole as usize >= digits.len() {
+        format!("{sign}{digits:0<width$}", width = whole as usize)
+    } else {
+        let (int_part, frac_part) = digits.split_at(whole as usize);
+        format!("{sign}{int_part}.{frac_part}")
+    }
 }
 
 /// `{:.14e}` rounds the double's exact decimal expansion half-to-even, but Excel (like
 /// JavaScript's `toExponential`) rounds an exact tie half *away from zero*:
-/// `1234567890123445` spells "1.23456789012345E+15" and `123456789012344.5` spells
+/// `1234567890123445` spells "1234567890123450" and `123456789012344.5` spells
 /// "123456789012345". Ties are only possible when the double is exactly the 16-digit value
 /// `(10·M + 5) × 10^(exp-15)` below an even `M`, so that single case is detected exactly on
 /// the binary representation and bumped to `M + 1`. Returns the (possibly adjusted)
@@ -333,7 +368,7 @@ fn is_exact_decimal(abs: f64, mant: u128, k: i32) -> bool {
 
 #[cfg(test)]
 mod number_to_excel_text_tests {
-    use super::number_to_excel_text;
+    use super::{complex_to_excel_text, number_to_excel_text};
 
     #[test]
     fn rounds_to_fifteen_significant_digits() {
@@ -365,19 +400,16 @@ mod number_to_excel_text_tests {
     fn exact_ties_round_half_away_from_zero() {
         // 16-significant-digit doubles ending in 5: Excel and JS `toExponential(14)` round
         // the tie away from zero, `{:.14e}` alone would round to even.
-        assert_eq!(
-            number_to_excel_text(1234567890123445.0),
-            "1.23456789012345E+15"
-        );
+        assert_eq!(number_to_excel_text(1234567890123445.0), "1234567890123450");
         assert_eq!(
             number_to_excel_text(-1234567890123445.0),
-            "-1.23456789012345E+15"
+            "-1234567890123450"
         );
         assert_eq!(number_to_excel_text(123456789012344.5), "123456789012345");
         assert_eq!(number_to_excel_text(12345678901234.25), "12345678901234.3");
         assert_eq!(
             number_to_excel_text(12345678901234450.0),
-            "1.23456789012345E+16"
+            "12345678901234500"
         );
         // Ties that already round up to the even digit are unchanged.
         assert_eq!(number_to_excel_text(123456789012345.5), "123456789012346");
@@ -392,27 +424,52 @@ mod number_to_excel_text_tests {
             "0.123456789012345"
         );
         // Carry across the mantissa (9.99…95 → 1.00…0E+16).
-        assert_eq!(number_to_excel_text(9999999999999995.0), "1E+16");
+        assert_eq!(
+            number_to_excel_text(9999999999999995.0),
+            "10000000000000000"
+        );
     }
 
     #[test]
-    fn scientific_outside_excel_general_range() {
-        assert_eq!(number_to_excel_text(1e15), "1E+15");
-        assert_eq!(
-            number_to_excel_text(1234567890123456.0),
-            "1.23456789012346E+15"
-        );
-        assert_eq!(
-            number_to_excel_text(123456789012345678.0),
-            "1.23456789012346E+17"
-        );
-        assert_eq!(number_to_excel_text(-1e20), "-1E+20");
-        assert_eq!(number_to_excel_text(1e-5), "1E-05");
-        assert_eq!(number_to_excel_text(0.000012345), "1.2345E-05");
-        assert_eq!(number_to_excel_text(1e-7), "1E-07");
-        assert_eq!(number_to_excel_text(1.5e100), "1.5E+100");
-        // Rounding to 15 digits can carry into the next decade
-        assert_eq!(number_to_excel_text(999999999999999.9), "1E+15");
+    fn in_full_up_to_twenty_characters() {
+        for (n, text) in [
+            (1e15, "1000000000000000"),
+            (1234567890123456.0, "1234567890123460"),
+            (123456789012345678.0, "123456789012346000"),
+            (1e19, "10000000000000000000"),
+            (1e20, "1E+20"),
+            (-1.5e19, "-15000000000000000000"),
+            (-1e20, "-1E+20"),
+            (1e-5, "0.00001"),
+            (0.000012345, "0.000012345"),
+            (1e-18, "0.000000000000000001"),
+            (1e-19, "1E-19"),
+            (-1.5e-17, "-0.000000000000000015"),
+            (1.5e-18, "1.5E-18"),
+            (1.23456789012345e-5, "1.23456789012345E-05"),
+            (1.23456789012345e-4, "0.000123456789012345"),
+            (1.23456e-14, "1.23456E-14"),
+            (1.5e100, "1.5E+100"),
+            // Rounding to 15 digits can carry into the next decade
+            (999999999999999.9, "1000000000000000"),
+        ] {
+            assert_eq!(number_to_excel_text(n), text);
+        }
+    }
+
+    #[test]
+    fn a_complex_number_has_one_character_more() {
+        for (real, imaginary, text) in [
+            (1e20, 1.0, "100000000000000000000+i"),
+            (1e21, -1.0, "1E+21-i"),
+            (1.0, 1e-19, "1+0.0000000000000000001i"),
+            (0.0, -1e-20, "-1E-20i"),
+            (-1.5e-18, 0.0, "-0.0000000000000000015"),
+            (6.12323399573677e-17, 1.0, "6.12323399573677E-17+i"),
+            (0.0, 0.0, "0"),
+        ] {
+            assert_eq!(complex_to_excel_text(real, imaginary, 'i'), text);
+        }
     }
 }
 

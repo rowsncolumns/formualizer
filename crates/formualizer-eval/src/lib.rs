@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "emscripten", feature(let_chains, unsigned_is_multiple_of))]
 
+mod adding;
 pub mod args;
 pub mod array_size;
 pub mod broadcast;

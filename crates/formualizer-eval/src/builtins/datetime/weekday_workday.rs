@@ -2,6 +2,7 @@
 
 use super::serial::{date_to_serial, serial_to_date};
 use crate::args::ArgSchema;
+use crate::builtins::utils::given;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
 use arrow_array::Array;
@@ -222,11 +223,7 @@ impl Function for WeeknumFn {
                 LiteralValue::Error(ExcelError::new_num()),
             ));
         }
-        let return_type = if args.len() > 1 {
-            coerce_to_int(&args[1])?
-        } else {
-            1
-        };
+        let return_type = given(args, 1).map_or(Ok(1), coerce_to_int)?;
 
         // Serial 0 ("January 0, 1900") is before the first week of any year
         if serial_int == 0 {

@@ -202,6 +202,15 @@ pub fn parse_criteria_with(
                             _ => unreachable!(),
                         });
                     }
+                    if matches!(*op, "=" | "<>")
+                        && let Some(error) = criterion_error(rhs)
+                    {
+                        return Ok(if *op == "=" {
+                            CriteriaPredicate::Eq(error)
+                        } else {
+                            CriteriaPredicate::Ne(error)
+                        });
+                    }
                     let lower = rhs_trim.to_ascii_lowercase();
                     if matches!(*op, "=" | "<>") && (lower == "true" || lower == "false") {
                         let b = LiteralValue::Boolean(lower == "true");
@@ -239,6 +248,10 @@ pub fn parse_criteria_with(
 
             let plain = unquote(s);
 
+            // Before the wildcards: `"#NAME?"` has none.
+            if let Some(error) = criterion_error(&plain) {
+                return Ok(CriteriaPredicate::Eq(error));
+            }
             if has_wildcard(&plain) {
                 return Ok(CriteriaPredicate::TextLike {
                     pattern: plain,
@@ -264,6 +277,8 @@ pub fn parse_criteria_with(
         // numeric criterion the way they do in Excel.
         LiteralValue::Int(i) => Ok(CriteriaPredicate::Eq(LiteralValue::Number(*i as f64))),
         LiteralValue::Boolean(b) => Ok(CriteriaPredicate::Eq(LiteralValue::Boolean(*b))),
+        // `COUNTIF(rng,NA())` counts the cells that hold #N/A.
+        LiteralValue::Error(e) if is_excel_error(e.kind) => Ok(CriteriaPredicate::Eq(v.clone())),
         LiteralValue::Error(e) => Err(e.clone()),
         LiteralValue::Array(arr) => {
             // Treat 1x1 array literals as scalars for criteria parsing
@@ -284,6 +299,23 @@ fn criterion_number(text: &str) -> Option<f64> {
         return None;
     }
     crate::locale::Locale::invariant().parse_number_invariant(text)
+}
+
+/// The errors a cell of Excel can hold, as against those that tell of a calculation that is not
+/// done or went wrong.
+fn is_excel_error(kind: ExcelErrorKind) -> bool {
+    use ExcelErrorKind as E;
+    !matches!(kind, E::Error | E::NImpl | E::Circ | E::Cancelled | E::Busy)
+}
+
+/// The error a criterion's text names: `"#N/A"` asks for the cells that hold the error, and a
+/// cell with that text in it is not one. `" #N/A"` is a text.
+fn criterion_error(text: &str) -> Option<LiteralValue> {
+    Some(text)
+        .filter(|text| text.starts_with('#') && !text.ends_with(char::is_whitespace))
+        .and_then(ExcelErrorKind::try_parse)
+        .filter(|kind| is_excel_error(*kind))
+        .map(|kind| LiteralValue::Error(ExcelError::new(kind)))
 }
 
 /// `true` when `s` holds an unescaped `*` or `?` (a `~` escapes the next char).

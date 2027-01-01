@@ -286,6 +286,7 @@ impl Function for MatchFn {
                         rows.into_iter().flatten().collect()
                     }
                 }
+                LiteralValue::Error(e) => return Err(e),
                 other => vec![other],
             };
             let idx = if mt == 0 {
@@ -522,6 +523,7 @@ impl Function for VLookupFn {
             let v = args[1].value()?.into_literal();
             let table: Vec<Vec<LiteralValue>> = match v {
                 LiteralValue::Array(rows) => rows,
+                LiteralValue::Error(e) => return Err(e),
                 other => vec![vec![other]],
             };
             if table.is_empty() {
@@ -763,6 +765,7 @@ impl Function for HLookupFn {
             let v = args[1].value()?.into_literal();
             let table: Vec<Vec<LiteralValue>> = match v {
                 LiteralValue::Array(rows) => rows,
+                LiteralValue::Error(e) => return Err(e),
                 other => vec![vec![other]],
             };
             if table.is_empty() {

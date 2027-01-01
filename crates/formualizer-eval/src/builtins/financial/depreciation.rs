@@ -571,7 +571,7 @@ impl Function for VdbFn {
             || start < 0.0
             || end < start
             || end > life
-            || factor <= 0.0
+            || factor < 0.0
         {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),

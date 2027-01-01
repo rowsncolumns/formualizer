@@ -239,11 +239,9 @@ pub fn to_excel_precision(n: f64) -> f64 {
     format!("{n:.14e}").parse().unwrap_or(n)
 }
 
-/// A number as Excel's General format spells it in text (`&`, `LEN`, `TEXT`
-/// coercions): at most 15 significant digits, no trailing zeros, scientific
-/// notation once the exponent leaves `-5 < exp < 15` (`1E+15`, `1.23E-05`).
+/// A number as Excel spells it in text (`&`, `LEN`, `TEXT` coercions): see
+/// [`formualizer_common::number_to_excel_text`].
 pub fn number_to_text(n: f64) -> String {
-    // Single source of truth for Excel's 15-significant-digit General text form.
     formualizer_common::number_to_excel_text(n)
 }
 
@@ -290,7 +288,14 @@ pub fn sanitize_numeric(n: f64) -> Result<f64, ExcelError> {
     if n.is_subnormal() {
         return Ok(0.0);
     }
-    Ok(n)
+    Ok(without_minus_zero(n))
+}
+
+/// The number itself, and 0 for the minus zero that `=-A1` over a 0 or `=ROUND(-0.4,0)` gives in
+/// binary. Excel has one zero: `COUNTIF(…,0)` counts it, `UNIQUE` lists it once.
+#[inline]
+pub fn without_minus_zero(n: f64) -> f64 {
+    n + 0.0
 }
 
 /// Coerce to Excel serial (date/time/duration) or error.
@@ -319,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn number_to_text_matches_excel_general() {
+    fn number_to_text_matches_excel() {
         assert_eq!(number_to_text(1.0 / 3.0), "0.333333333333333");
         assert_eq!(number_to_text(0.1 + 0.2), "0.3");
         assert_eq!(number_to_text(1.0), "1");
@@ -327,13 +332,13 @@ mod tests {
         assert_eq!(number_to_text(0.0), "0");
         assert_eq!(number_to_text(1234.5), "1234.5");
         assert_eq!(number_to_text(100000000000000.0), "100000000000000");
-        assert_eq!(number_to_text(1e15), "1E+15");
-        assert_eq!(number_to_text(123456789012345678.0), "1.23456789012346E+17");
+        assert_eq!(number_to_text(1e15), "1000000000000000");
+        assert_eq!(number_to_text(123456789012345678.0), "123456789012346000");
         assert_eq!(number_to_text(0.0001), "0.0001");
-        assert_eq!(number_to_text(0.00001), "1E-05");
-        assert_eq!(number_to_text(0.0000123), "1.23E-05");
-        assert_eq!(number_to_text(-0.000000000123), "-1.23E-10");
-        assert_eq!(number_to_text(999999999999999.9), "1E+15");
+        assert_eq!(number_to_text(0.00001), "0.00001");
+        assert_eq!(number_to_text(0.0000123), "0.0000123");
+        assert_eq!(number_to_text(-0.000000000123), "-0.000000000123");
+        assert_eq!(number_to_text(999999999999999.9), "1000000000000000");
     }
 
     #[test]

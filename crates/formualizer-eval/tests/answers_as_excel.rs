@@ -15,8 +15,21 @@
 //!   timelines of days, months, quarters and years with points missing and doubled, and histories
 //!   with and without a season. A share of some 13,900 asked, of those answered alike: which season
 //!   a history has when none is named is not always Excel's here.
+//!
+//! Four more hold the cells they read as well, those of a sheet `D`, and every cell an answer
+//! fills (see [`assert_grids_as_excel`]):
+//!
+//! - `sums_answer_as_excel.tsv`: where a sum that all but cancels is 0 and where its remainder
+//!   stays, to the last bit.
+//! - `criteria_answer_as_excel.tsv`: the database functions and the conditional ones, over errors,
+//!   texts that read as errors, blank cells and criteria ranges of every shape.
+//! - `empty_arguments_answer_as_excel.tsv`: every function with an argument left empty:
+//!   `ROUND(A1,)`, `INDEX(A1:B9,,2)`.
+//! - `number_texts_answer_as_excel.tsv`: where a number read as text is written in full and where in
+//!   scientific notation, and the same of the parts of a complex number, with the functions of the
+//!   complex numbers too large or too small for an answer.
 
-use formualizer_common::LiteralValue;
+use formualizer_common::{ExcelError, LiteralValue};
 use formualizer_eval::engine::{Engine, EvalConfig};
 use formualizer_eval::test_workbook::TestWorkbook;
 use formualizer_parse::parser::parse;
@@ -96,6 +109,108 @@ fn assert_answers_as_excel(table: &str, near: fn(f64) -> f64) {
         rows.len(),
         wrong.join("\n")
     );
+}
+
+/// One table of cells and of questions. A cell is its address on the sheet `D`, its type (`n`, `s`,
+/// `b`, `e`, or `f` for a formula) and what it holds. A question is its formula and, for each cell
+/// its answer fills, the row and the column from the formula's own, the type and the value.
+fn assert_grids_as_excel(table: &str, near: fn(f64) -> f64) {
+    const ROWS: u32 = 12;
+    const COLUMNS: u32 = 12;
+    let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+    engine.add_sheet("D").unwrap();
+    engine.add_sheet("Q").unwrap();
+    let (asked, cells): (Vec<&str>, Vec<&str>) =
+        table.lines().partition(|line| line.starts_with('='));
+    for cell in cells {
+        let mut fields = cell.splitn(3, '\t');
+        let mut field = || fields.next().expect("an address, a type and a value");
+        let (at, kind, held) = (field(), field(), field());
+        let digits = at.find(|c: char| c.is_ascii_digit()).unwrap();
+        let (letters, row) = (&at[..digits], at[digits..].parse().unwrap());
+        let column = letters
+            .bytes()
+            .fold(0, |n, letter| n * 26 + u32::from(letter - b'A') + 1);
+        let value = match kind {
+            "f" => {
+                let formula = parse(held).unwrap();
+                engine.set_cell_formula("D", row, column, formula).unwrap();
+                continue;
+            }
+            "n" => LiteralValue::Number(held.parse().unwrap()),
+            "b" => LiteralValue::Boolean(held == "TRUE"),
+            "e" => LiteralValue::Error(ExcelError::from_error_string(held)),
+            _ => LiteralValue::Text(held.into()),
+        };
+        engine.set_cell_value("D", row, column, value).unwrap();
+    }
+    let questions: Vec<(u32, Vec<&str>)> = (0..)
+        .map(|i| i * ROWS + 1)
+        .zip(asked.iter().map(|line| line.split('\t').collect()))
+        .collect();
+    for (top, question) in &questions {
+        let formula = parse(question[0]).expect("a formula Excel took");
+        engine.set_cell_formula("Q", *top, 1, formula).unwrap();
+    }
+    engine.evaluate_all().unwrap();
+
+    let mut wrong = Vec::new();
+    for (top, question) in &questions {
+        for (row, column) in (0..ROWS).flat_map(|row| (0..COLUMNS).map(move |column| (row, column)))
+        {
+            let value = engine
+                .get_cell_value("Q", top + row, column + 1)
+                .filter(|value| {
+                    !matches!(value, LiteralValue::Empty)
+                        && !matches!(value, LiteralValue::Text(text) if text.is_empty())
+                });
+            let at = format!("{row},{column},");
+            let excel = question[1..].iter().find_map(|cell| cell.strip_prefix(&at));
+            let alike = match excel.map(|excel| excel.split_once(',').unwrap()) {
+                None => value.is_none(),
+                Some(("s", text)) => {
+                    value == Some(LiteralValue::Text(serde_json::from_str(text).unwrap()))
+                }
+                Some((_, excel)) => is_answer(value.as_ref(), excel, near),
+            };
+            if !alike {
+                wrong.push(format!(
+                    "{} at {at} Excel {excel:?}, here {value:?}",
+                    question[0]
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} cells of {} answers differ:\n{}",
+        wrong.len(),
+        questions.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn sums_that_all_but_cancel() {
+    assert_grids_as_excel(include_str!("sums_answer_as_excel.tsv"), |_| 0.0);
+}
+
+#[test]
+fn criteria_over_errors_blanks_and_texts() {
+    let near = |excel: f64| 1e-12 * excel.abs();
+    assert_grids_as_excel(include_str!("criteria_answer_as_excel.tsv"), near);
+}
+
+#[test]
+fn arguments_left_empty() {
+    let near = |excel: f64| 1e-9 * excel.abs();
+    assert_grids_as_excel(include_str!("empty_arguments_answer_as_excel.tsv"), near);
+}
+
+#[test]
+fn numbers_read_as_text_and_complex_numbers() {
+    let near = |excel: f64| 1e-12 * excel.abs();
+    assert_grids_as_excel(include_str!("number_texts_answer_as_excel.tsv"), near);
 }
 
 #[test]

@@ -605,7 +605,11 @@ impl Function for ExpandFn {
                 return Err(ExcelError::new(ExcelErrorKind::Value)
                     .with_message("EXPAND cannot shrink an array"));
             }
-            let pad = pad_value(args, 3)?;
+            // A place left empty pads with 0, one that is not there with #N/A.
+            let pad = match args.get(3) {
+                Some(arg) if arg.is_skipped() => LiteralValue::Number(0.0),
+                _ => pad_value(args, 3)?,
+            };
             check_array_size(rows, cols)?;
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {

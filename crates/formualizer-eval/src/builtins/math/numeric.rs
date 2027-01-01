@@ -1,6 +1,6 @@
 use super::super::utils::{
     ARG_NUM_LENIENT_ONE, ARG_NUM_LENIENT_THREE, ARG_NUM_LENIENT_TWO, ARG_RANGE_NUM_LENIENT_ONE,
-    coerce_num_for, coerce_num_in, lift_elementwise,
+    coerce_num_for, coerce_num_in, given, lift_elementwise,
 };
 use crate::args::ArgSchema;
 use crate::filled_cells::FilledCells;
@@ -887,7 +887,8 @@ impl Function for CeilingMathFn {
             )));
         }
         lift_elementwise(args, ctx, |elems| {
-            ceiling_math_element(ctx, elems[0], elems.get(1).copied(), elems.get(2).copied())
+            let significance = given(args, 1).map(|_| elems[1]);
+            ceiling_math_element(ctx, elems[0], significance, elems.get(2).copied())
         })
     }
 }
@@ -1103,7 +1104,8 @@ impl Function for FloorMathFn {
             )));
         }
         lift_elementwise(args, ctx, |elems| {
-            floor_math_element(ctx, elems[0], elems.get(1).copied(), elems.get(2).copied())
+            let significance = given(args, 1).map(|_| elems[1]);
+            floor_math_element(ctx, elems[0], significance, elems.get(2).copied())
         })
     }
 }
@@ -2884,7 +2886,7 @@ impl Function for CeilingPreciseFn {
             )));
         }
         lift_elementwise(args, ctx, |elems| {
-            ceiling_precise_element(ctx, elems[0], elems.get(1).copied())
+            ceiling_precise_element(ctx, elems[0], given(args, 1).map(|_| elems[1]))
         })
     }
 }
@@ -2974,7 +2976,7 @@ impl Function for FloorPreciseFn {
             )));
         }
         lift_elementwise(args, ctx, |elems| {
-            floor_precise_element(ctx, elems[0], elems.get(1).copied())
+            floor_precise_element(ctx, elems[0], given(args, 1).map(|_| elems[1]))
         })
     }
 }
@@ -3064,7 +3066,7 @@ impl Function for IsoCeilingFn {
             )));
         }
         lift_elementwise(args, ctx, |elems| {
-            ceiling_precise_element(ctx, elems[0], elems.get(1).copied())
+            ceiling_precise_element(ctx, elems[0], given(args, 1).map(|_| elems[1]))
         })
     }
 }

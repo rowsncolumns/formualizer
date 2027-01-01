@@ -1,13 +1,12 @@
 use super::super::utils::{ARG_ANY_ONE, coerce_num, criteria_match};
+use crate::adding::Adding;
 use crate::args::ArgSchema;
 use crate::compute_prelude::{boolean, cmp, filter_array};
 use crate::function::Function;
 use crate::function_contract::{CriteriaValueRange, FunctionArityRule, FunctionDependencyContract};
 use crate::traits::{ArgumentHandle, FunctionContext};
-use arrow::compute::kernels::aggregate::sum_array;
-use arrow_array::types::Float64Type;
 use arrow_array::{Array as _, BooleanArray, Float64Array};
-use formualizer_common::{ExcelError, LiteralValue};
+use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 
 #[cfg(test)]
@@ -84,7 +83,7 @@ fn is_bounded_range_arg(arg: &ArgumentHandle<'_, '_>) -> bool {
 
 /// The cells of an argument that are counted: every row of the sheet for `A:A`, as the blank ones
 /// count too. Not for a criterion that is a blank cell: to Excel that is a 0, which no blank is.
-fn counted_range<'b>(
+pub(crate) fn counted_range<'b>(
     arg: &ArgumentHandle<'_, 'b>,
     ctx: &dyn FunctionContext<'b>,
 ) -> Result<crate::engine::range_view::RangeView<'b>, ExcelError> {
@@ -369,7 +368,7 @@ fn eval_if_family<'a, 'b>(
     // SUMIFS rules: all ranges must have same dims.
     // Our implementation will use dims as the iteration space and broadcast/pad.
 
-    let mut total_sum = 0.0f64;
+    let mut total_sum = Adding::default();
     let mut total_count = 0i64;
 
     // Use a driver view for chunked iteration. Prefer sum_view, else first criteria range.
@@ -418,7 +417,7 @@ fn eval_if_family<'a, 'b>(
             if agg_type == AggregationType::Count {
                 total_count += cells;
             } else if let Some(Ok(n)) = sum_scalar.as_ref().map(coerce_num) {
-                total_sum += n * cells as f64;
+                total_sum.add(n * cells as f64);
                 total_count += cells;
             }
         }
@@ -461,6 +460,18 @@ fn eval_if_family<'a, 'b>(
                     blank_cols[reached] += 1;
                 }
             }
+            // The first error among the cells that are added, row by row.
+            let mut error: Option<(usize, ExcelErrorKind)> = None;
+            let mut meet_error = |c: usize, mask: Option<&BooleanArray>| {
+                let met = sum_view
+                    .as_ref()
+                    .and_then(|view| view.first_error_of(c, row_start, row_len, mask));
+                if let Some((row, kind)) = met
+                    && error.is_none_or(|(first, _)| row < first)
+                {
+                    error = Some((row, kind));
+                }
+            };
             // The numbers of one column, `None` where it has none.
             let numbers_of = |view: &crate::engine::range_view::RangeView<'_>, c: usize| {
                 if c >= view.dims().1 {
@@ -816,20 +827,25 @@ fn eval_if_family<'a, 'b>(
                             total_count += mask.true_count() as i64 * times as i64;
                         } else {
                             let target_col = sum_view.as_ref().and_then(|v| numbers_of(v, c));
+                            let taken = mask.true_count();
                             if let Some(tc) = target_col {
                                 let filtered = filter_array(tc.as_ref(), &mask).unwrap();
                                 let f64_arr =
                                     filtered.as_any().downcast_ref::<Float64Array>().unwrap();
-                                if let Some(s) = sum_array::<Float64Type, _>(f64_arr) {
-                                    total_sum += s;
+                                total_sum.add_column(f64_arr);
+                                let numbers = f64_arr.len() - f64_arr.null_count();
+                                total_count += numbers as i64;
+                                if numbers < taken {
+                                    meet_error(c, Some(&mask));
                                 }
-                                total_count += f64_arr.len() as i64 - f64_arr.null_count() as i64;
+                            } else if taken > 0 && sum_view.is_some() {
+                                meet_error(c, Some(&mask));
                             } else if let Some(ref s) = sum_scalar
                                 && let Ok(n) = coerce_num(s)
                             {
                                 let count = mask.true_count();
                                 for _ in 0..times {
-                                    total_sum += n * count as f64;
+                                    total_sum.add(n * count as f64);
                                 }
                                 total_count += count as i64 * times as i64;
                             }
@@ -842,21 +858,27 @@ fn eval_if_family<'a, 'b>(
                         } else {
                             let target_col = sum_view.as_ref().and_then(|v| numbers_of(v, c));
                             if let Some(tc) = target_col {
-                                if let Some(s) = sum_array::<Float64Type, _>(tc.as_ref()) {
-                                    total_sum += s;
-                                }
+                                total_sum.add_column(tc.as_ref());
                                 total_count += tc.len() as i64 - tc.null_count() as i64;
+                                if tc.null_count() > 0 {
+                                    meet_error(c, None);
+                                }
+                            } else if sum_view.is_some() {
+                                meet_error(c, None);
                             } else if let Some(ref s) = sum_scalar
                                 && let Ok(n) = coerce_num(s)
                             {
                                 for _ in 0..times {
-                                    total_sum += n * row_len as f64;
+                                    total_sum.add(n * row_len as f64);
                                 }
                                 total_count += row_len as i64 * times as i64;
                             }
                         }
                     }
                 }
+            }
+            if let Some((_, kind)) = error {
+                return Err(ExcelError::new(kind));
             }
         }
     } else {
@@ -876,7 +898,7 @@ fn eval_if_family<'a, 'b>(
             } else if let Some(ref s) = sum_scalar
                 && let Ok(n) = coerce_num(s)
             {
-                total_sum = n * cells as f64;
+                total_sum.add(n * cells as f64);
                 total_count = cells;
             }
         }
@@ -884,7 +906,7 @@ fn eval_if_family<'a, 'b>(
 
     match agg_type {
         AggregationType::Sum => Ok(crate::traits::CalcValue::Scalar(
-            super::super::utils::aggregate_result(total_sum),
+            super::super::utils::aggregate_result(total_sum.plain()),
         )),
         // Counts cannot overflow to non-finite; keep them branch-free.
         AggregationType::Count => Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
@@ -897,7 +919,7 @@ fn eval_if_family<'a, 'b>(
                 )))
             } else {
                 Ok(crate::traits::CalcValue::Scalar(
-                    super::super::utils::aggregate_result(total_sum / total_count as f64),
+                    super::super::utils::aggregate_result(total_sum.plain() / total_count as f64),
                 ))
             }
         }
@@ -1746,6 +1768,7 @@ impl Function for CountBlankFn {
                 match v {
                     LiteralValue::Empty => cnt += 1,
                     LiteralValue::Text(s) if s.is_empty() => cnt += 1,
+                    LiteralValue::Error(e) => return Err(e),
                     _ => {}
                 }
             }

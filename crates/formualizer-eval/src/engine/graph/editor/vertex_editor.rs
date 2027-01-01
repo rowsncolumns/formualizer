@@ -974,6 +974,13 @@ impl<'g> VertexEditor<'g> {
                     self.graph.update_vertex_formula(id, adjusted)?;
                     summary.formulas_updated += 1;
                     true
+                } else if self
+                    .graph
+                    .reads_resized_values(&ast, scope.formula_sheet_id)
+                {
+                    // The cells of its third argument that it does not name are other cells now.
+                    self.graph.rebuild_formula_dependencies(id, &ast);
+                    true
                 } else {
                     // Text unchanged but the cells it reads moved under it (a whole-column
                     // `B:B` under a row insert, a range the delete shrank back onto the same

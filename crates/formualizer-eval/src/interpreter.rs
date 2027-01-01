@@ -100,6 +100,30 @@ fn multi_area_value_error() -> ExcelError {
         .with_message("A multi-area reference can only be used as a function argument")
 }
 
+/// The two operators that a formula may end in for its last step to be settled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddSub {
+    Add,
+    Subtract,
+}
+
+impl AddSub {
+    fn of(op: &str) -> Option<Self> {
+        match op {
+            "+" => Some(Self::Add),
+            "-" => Some(Self::Subtract),
+            _ => None,
+        }
+    }
+}
+
+/// What becomes of a sum that is only the rounding of its two numbers, see [`crate::adding`].
+#[derive(Clone, Copy)]
+enum LastStep {
+    Settled,
+    AsItCame,
+}
+
 pub struct Interpreter<'a> {
     pub context: &'a dyn EvaluationContext,
     current_sheet: &'a str,
@@ -863,9 +887,59 @@ impl<'a> Interpreter<'a> {
         }
         let formula = self.with_one_end();
         match crate::side_by_side::with_one_end(&formula, node) {
-            Some(node) => formula.evaluate_ast_uncached(&node),
-            None => formula.evaluate_ast_uncached(node),
+            Some(node) => formula.evaluate_formula(&node),
+            None => formula.evaluate_formula(node),
         }
+    }
+
+    /// A formula, or the body of a `LAMBDA`: [`Self::evaluate_ast`], with a sum or a difference
+    /// that is its last step settled (see [`crate::adding`]).
+    pub(crate) fn evaluate_formula(
+        &self,
+        node: &ASTNode,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        let ASTNodeType::BinaryOp { op, left, right } = &node.node_type else {
+            return self.evaluate_ast(node);
+        };
+        if !self.one_end {
+            return self.evaluate_ast(node);
+        }
+        let Some(add) = AddSub::of(op) else {
+            return self.evaluate_ast(node);
+        };
+        let left = self.evaluate_ast(left)?.into_literal();
+        let right = self.evaluate_ast(right)?.into_literal();
+        self.add_sub_date_aware(add, LastStep::Settled, left, right)
+            .map(crate::traits::CalcValue::Scalar)
+    }
+
+    /// [`Self::evaluate_formula`] of a stored formula.
+    fn evaluate_arena_formula(
+        &self,
+        node_id: AstNodeId,
+        data_store: &DataStore,
+        sheet_registry: &SheetRegistry,
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        let last = match data_store.get_node(node_id) {
+            Some(AstNodeData::BinaryOp {
+                op_id,
+                left_id,
+                right_id,
+            }) => AddSub::of(data_store.resolve_ast_string(*op_id))
+                .map(|add| (add, *left_id, *right_id)),
+            _ => None,
+        };
+        let Some((add, left_id, right_id)) = last else {
+            return self.evaluate_arena_ast(node_id, data_store, sheet_registry);
+        };
+        let left = self
+            .evaluate_arena_ast(left_id, data_store, sheet_registry)?
+            .into_literal();
+        let right = self
+            .evaluate_arena_ast(right_id, data_store, sheet_registry)?
+            .into_literal();
+        self.add_sub_date_aware(add, LastStep::Settled, left, right)
+            .map(crate::traits::CalcValue::Scalar)
     }
 
     /// The same place, inside a formula whose whole columns have been looked at.
@@ -979,9 +1053,9 @@ impl<'a> Interpreter<'a> {
                     })
                 && let Some(node) = crate::side_by_side::with_one_end(&formula, &node)
             {
-                return formula.evaluate_ast_uncached(&node);
+                return formula.evaluate_formula(&node);
             }
-            return formula.evaluate_arena_ast(node_id, data_store, sheet_registry);
+            return formula.evaluate_arena_formula(node_id, data_store, sheet_registry);
         }
         let node = data_store.get_node(node_id).ok_or_else(|| {
             ExcelError::new(ExcelErrorKind::Value).with_message("Missing AST node")
@@ -1784,8 +1858,8 @@ impl<'a> Interpreter<'a> {
     ) -> Result<LiteralValue, ExcelError> {
         match op {
             "=" | "<>" | ">" | "<" | ">=" | "<=" => self.compare(op, left, right),
-            "+" => self.add_sub_date_aware('+', left, right),
-            "-" => self.add_sub_date_aware('-', left, right),
+            "+" => self.add_sub_date_aware(AddSub::Add, LastStep::AsItCame, left, right),
+            "-" => self.add_sub_date_aware(AddSub::Subtract, LastStep::AsItCame, left, right),
             "*" => self.numeric_binary(left, right, |a, b| a * b),
             "/" => self.divide(left, right),
             "^" => self.power(left, right),
@@ -1799,11 +1873,21 @@ impl<'a> Interpreter<'a> {
 
     fn add_sub_date_aware(
         &self,
-        op: char,
+        op: AddSub,
+        last: LastStep,
         left: LiteralValue,
         right: LiteralValue,
     ) -> Result<LiteralValue, ExcelError> {
-        debug_assert!(op == '+' || op == '-');
+        let work_out = |l: f64, r: f64| -> f64 {
+            let r = match op {
+                AddSub::Add => r,
+                AddSub::Subtract => -r,
+            };
+            match last {
+                LastStep::Settled => crate::adding::settled(l, r),
+                LastStep::AsItCame => l + r,
+            }
+        };
 
         self.broadcast_apply(left, right, |l, r| {
             use LiteralValue::*;
@@ -1847,33 +1931,24 @@ impl<'a> Interpreter<'a> {
 
             // Date +/- number => date (propagate temporal tag)
             if let Some(ls) = date_like_serial(&l) {
-                match op {
-                    '+' => {
-                        let rn = to_num(&r)?;
-                        return Ok(serial_to_literal(ls + rn));
-                    }
-                    '-' => {
-                        // Date - Date => numeric day delta (Excel-compatible)
-                        if let Some(rs) = date_like_serial(&r) {
-                            return Ok(Number(ls - rs));
-                        }
-                        let rn = to_num(&r)?;
-                        return Ok(serial_to_literal(ls - rn));
-                    }
-                    _ => unreachable!(),
+                // Date - Date => numeric day delta (Excel-compatible)
+                if op == AddSub::Subtract
+                    && let Some(rs) = date_like_serial(&r)
+                {
+                    return Ok(Number(work_out(ls, rs)));
                 }
+                return Ok(serial_to_literal(work_out(ls, to_num(&r)?)));
             }
 
             // Number + Date => date (commutative)
-            if op == '+'
+            if op == AddSub::Add
                 && let Some(rs) = date_like_serial(&r)
             {
-                let ln = to_num(&l)?;
-                return Ok(serial_to_literal(ln + rs));
+                return Ok(serial_to_literal(work_out(to_num(&l)?, rs)));
             }
 
             // Fallback: regular numeric operation
-            self.numeric_binary(l, r, |a, b| if op == '+' { a + b } else { a - b })
+            self.numeric_binary(l, r, work_out)
         })
     }
 
@@ -1939,20 +2014,22 @@ impl<'a> Interpreter<'a> {
         cv: crate::traits::CalcValue<'a>,
     ) -> crate::traits::CalcValue<'a> {
         use crate::traits::CalcValue;
-        // A non-finite number is `#NUM!`; text past Excel's 32,767-character cell limit is
-        // `#VALUE!` (CONCAT, TEXTJOIN, SUBSTITUTE, … — "Excel specifications and limits").
-        fn non_finite(v: &LiteralValue) -> bool {
+        // A non-finite number is `#NUM!`, and minus zero is 0; text past Excel's 32,767-character
+        // cell limit is `#VALUE!` (CONCAT, TEXTJOIN, SUBSTITUTE, … — "Excel specifications and
+        // limits").
+        fn is_none_of_excels(v: &LiteralValue) -> bool {
             match v {
-                LiteralValue::Number(n) => !n.is_finite(),
+                LiteralValue::Number(n) => !n.is_finite() || (*n == 0.0 && n.is_sign_negative()),
                 LiteralValue::Text(s) => crate::coercion::text_exceeds_cell_limit(s),
                 _ => false,
             }
         }
-        fn to_num_error(v: &mut LiteralValue) {
+        fn to_excels(v: &mut LiteralValue) {
             match v {
                 LiteralValue::Number(n) if !n.is_finite() => {
                     *v = LiteralValue::Error(ExcelError::new_num());
                 }
+                LiteralValue::Number(n) => *n = crate::coercion::without_minus_zero(*n),
                 LiteralValue::Text(s) if crate::coercion::text_exceeds_cell_limit(s) => {
                     *v = LiteralValue::Error(ExcelError::new_value());
                 }
@@ -1963,6 +2040,9 @@ impl<'a> Interpreter<'a> {
             CalcValue::Scalar(LiteralValue::Number(n)) if !n.is_finite() => {
                 CalcValue::Scalar(LiteralValue::Error(ExcelError::new_num()))
             }
+            CalcValue::Scalar(LiteralValue::Number(n)) => {
+                CalcValue::Scalar(LiteralValue::Number(crate::coercion::without_minus_zero(n)))
+            }
             CalcValue::Scalar(LiteralValue::Text(s))
                 if crate::coercion::text_exceeds_cell_limit(&s) =>
             {
@@ -1970,7 +2050,7 @@ impl<'a> Interpreter<'a> {
             }
             CalcValue::Scalar(LiteralValue::Array(mut rows)) => {
                 for v in rows.iter_mut().flat_map(|r| r.iter_mut()) {
-                    to_num_error(v);
+                    to_excels(v);
                 }
                 CalcValue::Scalar(LiteralValue::Array(rows))
             }
@@ -1980,7 +2060,7 @@ impl<'a> Interpreter<'a> {
             CalcValue::Range(rv) if rv.is_owned() => {
                 let mut dirty = false;
                 let _ = rv.for_each_stored_cell(&mut |v| {
-                    if non_finite(v) {
+                    if is_none_of_excels(v) {
                         dirty = true;
                         return Err(ExcelError::new_num());
                     }
@@ -1993,7 +2073,7 @@ impl<'a> Interpreter<'a> {
                 let mut data = Vec::with_capacity(rows);
                 let _ = rv.for_each_row(&mut |row| {
                     let mut row = row.to_vec();
-                    row.iter_mut().for_each(to_num_error);
+                    row.iter_mut().for_each(to_excels);
                     data.push(row);
                     Ok(())
                 });

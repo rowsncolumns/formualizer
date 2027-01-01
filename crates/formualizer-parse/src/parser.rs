@@ -2490,6 +2490,8 @@ pub struct Parser {
     /// When > 0, treat a top-level `OpInfix(",")` as a terminator (call-arg
     /// separator) instead of the union/list operator. Used by `parse_call_arguments`.
     in_call_args_depth: usize,
+    /// The opening bracket and the place after the closing one of the brackets closed last.
+    brackets: Option<(usize, usize)>,
 }
 
 impl Parser {
@@ -2538,6 +2540,7 @@ impl Parser {
             volatility_classifier: None,
             dialect,
             in_call_args_depth: 0,
+            brackets: None,
         }
     }
 
@@ -2642,7 +2645,7 @@ impl Parser {
             ));
         }
 
-        let ast = self.parse_expression()?;
+        let ast = self.parse_whole()?;
         self.skip_whitespace();
         if self.position < self.tokens.len() {
             return Err(ParserError {
@@ -2658,6 +2661,36 @@ impl Parser {
 
     fn parse_expression(&mut self) -> Result<ASTNode, ParserError> {
         self.parse_bp(0)
+    }
+
+    /// An expression that is worked out by itself: a formula, or the body of a `LAMBDA`.
+    ///
+    /// Excel treats a sum or a difference that is the last step of one apart (it brings what is
+    /// only rounding to 0), and one in brackets is not: `=A1-B1` and `=(A1-B1)` can answer
+    /// differently. So those brackets stay in the tree, as the `+` in front that changes no value.
+    fn parse_whole(&mut self) -> Result<ASTNode, ParserError> {
+        self.skip_whitespace();
+        let start = self.position;
+        let expr = self.parse_expression()?;
+        let in_brackets = self.brackets.is_some_and(|(open, after)| {
+            open == start
+                && self.tokens[after..self.position]
+                    .iter()
+                    .all(|token| token.token_type == TokenType::Whitespace)
+        });
+        let is_sum = matches!(&expr.node_type, ASTNodeType::BinaryOp { op, .. } if matches!(op.as_str(), "+" | "-"));
+        if !in_brackets || !is_sum {
+            return Ok(expr);
+        }
+        let contains_volatile = expr.contains_volatile;
+        Ok(ASTNode::new_with_volatile(
+            ASTNodeType::UnaryOp {
+                op: "+".to_string(),
+                expr: Box::new(expr),
+            },
+            None,
+            contains_volatile,
+        ))
     }
 
     fn parse_bp(&mut self, min_precedence: u8) -> Result<ASTNode, ParserError> {
@@ -2806,6 +2839,7 @@ impl Parser {
                 self.parse_function(span)
             }
             TokenType::Paren if token.subtype == TokenSubType::Open => {
+                let open = self.position;
                 self.position += 1;
                 let expr = self.parse_expression()?;
                 self.skip_whitespace();
@@ -2819,6 +2853,7 @@ impl Parser {
                     });
                 }
                 self.position += 1;
+                self.brackets = Some((open, self.position));
                 Ok(expr)
             }
             TokenType::Array if token.subtype == TokenSubType::Open => {
@@ -2966,7 +3001,12 @@ impl Parser {
             });
         }
         let name = func_value[..func_value.len() - 1].to_string();
-        let args = self.parse_function_arguments()?;
+        let plain_name = name.rsplit('.').next().unwrap_or(&name);
+        let args = self.parse_function_arguments(if plain_name.eq_ignore_ascii_case("LAMBDA") {
+            Self::parse_whole
+        } else {
+            Self::parse_expression
+        })?;
 
         let this_is_volatile = self
             .volatility_classifier
@@ -3054,7 +3094,10 @@ impl Parser {
         self.parse_expression()
     }
 
-    fn parse_function_arguments(&mut self) -> Result<Vec<ASTNode>, ParserError> {
+    fn parse_function_arguments(
+        &mut self,
+        argument: fn(&mut Self) -> Result<ASTNode, ParserError>,
+    ) -> Result<Vec<ASTNode>, ParserError> {
         let mut args = Vec::new();
 
         self.skip_whitespace();
@@ -3076,7 +3119,7 @@ impl Parser {
                 None,
             ));
         } else {
-            args.push(self.parse_expression()?);
+            args.push(argument(self)?);
         }
 
         while self.position < self.tokens.len() {
@@ -3108,7 +3151,7 @@ impl Parser {
                         self.position += 1;
                         break;
                     } else {
-                        args.push(self.parse_expression()?);
+                        args.push(argument(self)?);
                     }
                 } else {
                     args.push(ASTNode::new(

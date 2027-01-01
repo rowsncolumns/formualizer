@@ -1,3 +1,4 @@
+use super::utils::given;
 use crate::function::{FnCaps, Function};
 use crate::function_contract::{
     FunctionArgumentDependencyContract, FunctionArityRule, FunctionDependencyClass,
@@ -371,7 +372,7 @@ impl LambdaClosure {
         }
 
         let scoped = interp.with_local_env(env);
-        scoped.evaluate_ast(&self.body)
+        scoped.evaluate_formula(&self.body)
     }
 }
 
@@ -1324,11 +1325,11 @@ impl Function for MakeArrayFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let rows = match count_arg(&args[0]) {
+        let rows = match given(args, 0).map_or(Ok(1), count_arg) {
             Ok(n) => n,
             Err(e) => return Ok(CalcValue::Scalar(e)),
         };
-        let cols = match count_arg(&args[1]) {
+        let cols = match given(args, 1).map_or(Ok(1), count_arg) {
             Ok(n) => n,
             Err(e) => return Ok(CalcValue::Scalar(e)),
         };
