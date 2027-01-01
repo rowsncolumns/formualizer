@@ -56,6 +56,12 @@ impl ArgSchema {
 #[derive(Clone, Debug)]
 pub enum CriteriaPredicate {
     Eq(LiteralValue),
+    /// `=` a date written without its year (`"Jun-26"`), which is one of `today`'s year: the
+    /// cells that hold `serial`, and those whose text reads as it under the same `today`.
+    EqYearless {
+        serial: f64,
+        today: chrono::NaiveDate,
+    },
     Ne(LiteralValue),
     Gt(f64),
     Ge(f64),
@@ -144,16 +150,51 @@ pub fn parse_criteria_in(
     ctx: &dyn crate::traits::FunctionContext<'_>,
 ) -> Result<CriteriaPredicate, ExcelError> {
     parse_criteria_with(v, &|text| {
-        crate::coercion::parse_date_time_text_with_clock(text, ctx.clock())
+        let today = std::cell::Cell::new(None);
+        let serial = crate::coercion::parse_date_time_text_lazy(text, &|| {
+            today.set(Some(ctx.clock().today()));
+            today.get()
+        })?;
+        Some(DateText {
+            serial,
+            today: today.get(),
+        })
     })
 }
 
+/// The date or time the value part of a criterion reads as.
+struct DateText {
+    serial: f64,
+    /// The day whose year the date was given, when the text names none.
+    today: Option<chrono::NaiveDate>,
+}
+
+impl DateText {
+    fn equal(self) -> CriteriaPredicate {
+        match self.today {
+            Some(today) => CriteriaPredicate::EqYearless {
+                serial: self.serial,
+                today,
+            },
+            None => CriteriaPredicate::Eq(LiteralValue::Number(self.serial)),
+        }
+    }
+}
+
 /// [`parse_criteria`] with a fallback parser for the value part of a text criterion that is
-/// not a plain number (`date_text` returns the serial of date/time text, `None` otherwise).
-pub fn parse_criteria_with(
+/// not a plain number.
+fn parse_criteria_with(
     v: &LiteralValue,
-    date_text: &dyn Fn(&str) -> Option<f64>,
+    date_text: &dyn Fn(&str) -> Option<DateText>,
 ) -> Result<CriteriaPredicate, ExcelError> {
+    let number = |text: &str| {
+        criterion_number(text)
+            .map(|serial| DateText {
+                serial,
+                today: None,
+            })
+            .or_else(|| date_text(text))
+    };
     match v {
         LiteralValue::Text(s) => {
             let s_trim = s.trim();
@@ -191,13 +232,14 @@ pub fn parse_criteria_with(
                             _ => unreachable!(),
                         });
                     }
-                    if let Some(n) = criterion_number(rhs).or_else(|| date_text(rhs)) {
+                    if let Some(read) = number(rhs) {
+                        let n = read.serial;
                         return Ok(match *op {
                             ">=" => CriteriaPredicate::Ge(n),
                             "<=" => CriteriaPredicate::Le(n),
                             ">" => CriteriaPredicate::Gt(n),
                             "<" => CriteriaPredicate::Lt(n),
-                            "=" => CriteriaPredicate::Eq(LiteralValue::Number(n)),
+                            "=" => read.equal(),
                             "<>" => CriteriaPredicate::Ne(LiteralValue::Number(n)),
                             _ => unreachable!(),
                         });
@@ -264,8 +306,8 @@ pub fn parse_criteria_with(
             } else if lower == "false" {
                 return Ok(CriteriaPredicate::Eq(LiteralValue::Boolean(false)));
             }
-            if let Some(n) = criterion_number(&plain).or_else(|| date_text(&plain)) {
-                return Ok(CriteriaPredicate::Eq(LiteralValue::Number(n)));
+            if let Some(read) = number(&plain) {
+                return Ok(read.equal());
             }
             Ok(CriteriaPredicate::Eq(LiteralValue::Text(
                 unescape_wildcards(&plain),

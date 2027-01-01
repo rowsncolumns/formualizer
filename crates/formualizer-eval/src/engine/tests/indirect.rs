@@ -393,3 +393,48 @@ fn virtual_dep_telemetry_disabled_by_default() {
     assert_eq!(t.candidate_vertices_total, 0);
     assert_eq!(t.schedule_virtual_passes + t.schedule_static_passes, 0);
 }
+
+/// Every answer is Excel's. Z99 is blank.
+#[test]
+fn indirect_answers_an_error_it_is_given_and_ref_for_what_is_no_text() {
+    use ExcelErrorKind::{Div, Na, Name, Num, Ref, Value};
+    for (formula, expected) in [
+        ("=INDIRECT(#REF!)", Err(Ref)),
+        ("=INDIRECT(NA())", Err(Na)),
+        ("=INDIRECT(1/0)", Err(Div)),
+        ("=INDIRECT(#NAME?)", Err(Name)),
+        ("=INDIRECT(#NUM!)", Err(Num)),
+        ("=INDIRECT(\"D1\",NA())", Err(Na)),
+        ("=SUM(INDIRECT(NA()))", Err(Na)),
+        ("=SUM(INDIRECT(#REF!))", Err(Ref)),
+        ("=ROWS(INDIRECT(NA()))", Err(Na)),
+        ("=INDIRECT(5)", Err(Ref)),
+        ("=INDIRECT(-1)", Err(Ref)),
+        ("=INDIRECT(TRUE)", Err(Ref)),
+        ("=INDIRECT(\"\")", Err(Ref)),
+        ("=INDIRECT(Z99)", Err(Ref)),
+        ("=INDIRECT(\" D1 \")", Err(Ref)),
+        ("=INDIRECT(\"D1\",Z99)", Err(Ref)),
+        ("=INDIRECT(\"D1\",\"x\")", Err(Value)),
+        ("=INDIRECT(\"D1\",\"0\")", Err(Value)),
+        ("=INDIRECT(\"D1\",\"\")", Err(Value)),
+        ("=INDIRECT(\"D1\",\"TRUE\")", Ok(5.0)),
+        ("=INDIRECT(\"D\"&1)", Ok(5.0)),
+        ("=INDIRECT(\"R1C4\",0)", Ok(5.0)),
+    ] {
+        let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+        engine
+            .set_cell_value("Sheet1", 1, 4, LiteralValue::Number(5.0))
+            .unwrap();
+        engine
+            .set_cell_formula("Sheet1", 1, 1, parse(formula))
+            .unwrap();
+        engine.evaluate_all().unwrap();
+        let answer = match engine.get_cell_value("Sheet1", 1, 1) {
+            Some(LiteralValue::Number(n)) => Ok(n),
+            Some(LiteralValue::Error(e)) => Err(e.kind),
+            other => panic!("{formula}: {other:?}"),
+        };
+        assert_eq!(answer, expected, "{formula}");
+    }
+}

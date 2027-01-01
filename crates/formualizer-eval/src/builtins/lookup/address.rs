@@ -7,7 +7,7 @@
 //! - sheet_text: optional sheet name to include
 
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
-use crate::builtins::utils::{given, logical_arg, whole_number_for};
+use crate::builtins::utils::{given, logical_arg, whole_count_for};
 use crate::coercion::to_text_invariant;
 use crate::function::Function;
 use crate::number_text::script_digit;
@@ -216,7 +216,7 @@ impl Function for AddressFn {
         if let LiteralValue::Error(e) = row_val {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        let row = whole_number_for(&args[0], &row_val)?;
+        let row = whole_count_for(&args[0], &row_val)?;
 
         if !(1..=1_048_576).contains(&row) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -229,7 +229,7 @@ impl Function for AddressFn {
         if let LiteralValue::Error(e) = col_val {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
         }
-        let col = whole_number_for(&args[1], &col_val)?;
+        let col = whole_count_for(&args[1], &col_val)?;
 
         if !(1..=16384).contains(&col) {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -243,7 +243,7 @@ impl Function for AddressFn {
                 LiteralValue::Error(e) => {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(e)));
                 }
-                value => whole_number_for(arg, &value)?,
+                value => whole_count_for(arg, &value)?,
             },
             None => 1,
         };

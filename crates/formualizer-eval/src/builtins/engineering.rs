@@ -487,7 +487,7 @@ fn coerce_base_text(v: &LiteralValue) -> Result<String, ExcelError> {
         LiteralValue::Text(s) => Ok(s.clone()),
         LiteralValue::Int(i) => Ok(i.to_string()),
         // A broken number is written with its point, which is no digit of any base.
-        LiteralValue::Number(n) => Ok(n.to_string()),
+        LiteralValue::Number(n) => Ok(crate::coercion::number_to_text(*n)),
         LiteralValue::Empty => Ok(String::new()),
         LiteralValue::Error(e) => Err(e.clone()),
         _ => Err(ExcelError::new_value()),

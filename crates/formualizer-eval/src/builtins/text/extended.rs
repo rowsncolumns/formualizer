@@ -1,6 +1,6 @@
 //! Extended text functions: CLEAN, UNICHAR, UNICODE, TEXTBEFORE, TEXTAFTER, TEXTSPLIT, DOLLAR, FIXED
 
-use super::super::utils::{ARG_ANY_ONE, coerce_num_for, given};
+use super::super::utils::{ARG_ANY_ONE, coerce_num_for, given, whole_count_for, whole_digits_for};
 use crate::args::{ArgSchema, ShapeKind};
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, CalcValue, FunctionContext};
@@ -386,7 +386,7 @@ impl Function for TextBeforeFn {
         let instance = if args.len() >= 3 {
             match scalar_like_value(&args[2])? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num_for(&args[2], &other)?.trunc() as i32,
+                other => whole_count_for(&args[2], &other)? as i32,
             }
         } else {
             1
@@ -517,7 +517,7 @@ impl Function for TextAfterFn {
         let instance = if args.len() >= 3 {
             match scalar_like_value(&args[2])? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num_for(&args[2], &other)?.trunc() as i32,
+                other => whole_count_for(&args[2], &other)? as i32,
             }
         } else {
             1
@@ -668,7 +668,7 @@ impl Function for DollarFn {
         let decimals = if args.len() >= 2 {
             match scalar_like_value(&args[1])? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num_for(&args[1], &other)?.trunc() as i32,
+                other => whole_digits_for(&args[1], &other)?,
             }
         } else {
             2
@@ -835,7 +835,7 @@ impl Function for FixedFn {
         let decimals = match given(args, 1) {
             Some(arg) => match scalar_like_value(arg)? {
                 LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
-                other => coerce_num_for(arg, &other)?.trunc() as i32,
+                other => whole_digits_for(arg, &other)?,
             },
             None => 2,
         };

@@ -86,7 +86,7 @@ impl Function for CharFn {
             other => coerce_num_for(&args[0], &other)?,
         };
 
-        let code = n.trunc() as i32;
+        let code = crate::coercion::whole_count(n) as i32;
 
         // Excel CHAR accepts 1-255
         if !(1..=255).contains(&code) {

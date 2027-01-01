@@ -35,6 +35,10 @@ pub const DEFAULT_CRITERIA_MASK_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum PredicateKey {
     Eq(LookupHashKey),
+    EqYearless {
+        serial: u64,
+        today: chrono::NaiveDate,
+    },
     Ne(LookupHashKey),
     Gt(u64),
     Ge(u64),
@@ -61,6 +65,10 @@ impl PredicateKey {
     pub(crate) fn from_predicate(pred: &CriteriaPredicate) -> Option<Self> {
         Some(match pred {
             CriteriaPredicate::Eq(v) => Self::Eq(compared_value_key(v)?),
+            CriteriaPredicate::EqYearless { serial, today } => Self::EqYearless {
+                serial: serial.to_bits(),
+                today: *today,
+            },
             CriteriaPredicate::Ne(v) => Self::Ne(compared_value_key(v)?),
             CriteriaPredicate::Gt(n) => Self::Gt(n.to_bits()),
             CriteriaPredicate::Ge(n) => Self::Ge(n.to_bits()),

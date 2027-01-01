@@ -69,6 +69,37 @@ pub(crate) fn whole_number_for(
     Ok(coerce_num_for(arg, value)?.trunc() as i64)
 }
 
+/// [`crate::coercion::whole_count`] of a value read from `arg` (`as i64` saturates).
+pub(crate) fn whole_count_for(
+    arg: &crate::traits::ArgumentHandle<'_, '_>,
+    value: &LiteralValue,
+) -> Result<i64, ExcelError> {
+    Ok(crate::coercion::whole_count(coerce_num_for(arg, value)?) as i64)
+}
+
+/// [`crate::coercion::whole_count_from_zero`] of a value read from `arg`.
+pub(crate) fn whole_count_from_zero_for(
+    arg: &crate::traits::ArgumentHandle<'_, '_>,
+    value: &LiteralValue,
+) -> Result<i64, ExcelError> {
+    Ok(crate::coercion::whole_count_from_zero(coerce_num_for(arg, value)?) as i64)
+}
+
+/// [`crate::coercion::whole_digits`] of a value read from `arg`.
+pub(crate) fn whole_digits_for(
+    arg: &crate::traits::ArgumentHandle<'_, '_>,
+    value: &LiteralValue,
+) -> Result<i32, ExcelError> {
+    Ok(crate::coercion::whole_digits(coerce_num_for(arg, value)?) as i32)
+}
+
+/// [`whole_count_for`] of the argument's own value.
+pub(crate) fn whole_count_arg(
+    arg: &crate::traits::ArgumentHandle<'_, '_>,
+) -> Result<i64, ExcelError> {
+    whole_count_for(arg, &arg.value()?.into_literal())
+}
+
 /// [`whole_number_for`] of the argument's own value.
 pub(crate) fn whole_number_arg(
     arg: &crate::traits::ArgumentHandle<'_, '_>,
@@ -505,6 +536,7 @@ pub fn criteria_match(pred: &crate::args::CriteriaPredicate, v: &LiteralValue) -
     use crate::args::CriteriaPredicate as P;
     match pred {
         P::Eq(t) => criteria_equal(t, v),
+        P::EqYearless { serial, today } => equals_number(*serial, v, Some(*today)),
         // `<>n` excludes the cells that hold that number and no others: Excel counts text that
         // reads as it (`"1"` is not excluded by `"<>1"`), though `=1` matches the same text.
         P::Ne(t @ (LiteralValue::Number(_) | LiteralValue::Int(_))) => {
@@ -559,35 +591,34 @@ fn text_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
-/// The number a text cell reads as. A date written without its year is not read.
-fn text_number(text: &str) -> Option<f64> {
+/// The number a text cell reads as. A date written without its year is one of `today`'s year, and
+/// is not read without it.
+fn text_number(text: &str, today: Option<chrono::NaiveDate>) -> Option<f64> {
     crate::locale::Locale::invariant()
         .parse_number_invariant(text)
         .or_else(|| {
             text.bytes()
                 .any(|b| b.is_ascii_digit())
-                .then(|| crate::coercion::parse_date_time_text(text))
+                .then(|| crate::coercion::parse_date_time_text_on(text, today))
                 .flatten()
         })
+}
+
+/// Whether `cell` holds `number`, or a text that reads as it: one that reads as a number, a date
+/// or a time ("1", "2024-01-05", "12:00") matches a numeric criterion in Excel.
+fn equals_number(number: f64, cell: &LiteralValue, today: Option<chrono::NaiveDate>) -> bool {
+    let held = match cell {
+        LiteralValue::Text(t) => text_number(t, today),
+        other => numeric_cell(other),
+    };
+    held.is_some_and(|held| (number - held).abs() < 1e-12)
 }
 
 /// `=` semantics of a criterion value against a cell value.
 fn criteria_equal(criterion: &LiteralValue, cell: &LiteralValue) -> bool {
     match criterion {
-        LiteralValue::Number(_) | LiteralValue::Int(_) => {
-            let x = match criterion {
-                LiteralValue::Number(x) => *x,
-                LiteralValue::Int(i) => *i as f64,
-                _ => unreachable!(),
-            };
-            let y = match cell {
-                // Text that reads as a number, a date or a time ("1", "2024-01-05", "12:00")
-                // matches a numeric criterion in Excel.
-                LiteralValue::Text(t) => text_number(t),
-                other => numeric_cell(other),
-            };
-            y.is_some_and(|y| (x - y).abs() < 1e-12)
-        }
+        LiteralValue::Number(n) => equals_number(*n, cell, None),
+        LiteralValue::Int(i) => equals_number(*i as f64, cell, None),
         LiteralValue::Boolean(b) => matches!(cell, LiteralValue::Boolean(c) if c == b),
         LiteralValue::Text(s) => match cell {
             LiteralValue::Text(t) => text_cmp(t, s).is_eq(),

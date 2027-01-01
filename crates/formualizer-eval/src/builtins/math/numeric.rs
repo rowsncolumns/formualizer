@@ -3,6 +3,7 @@ use super::super::utils::{
     coerce_num_for, coerce_num_in, given, lift_elementwise,
 };
 use crate::args::ArgSchema;
+use crate::coercion::{rounded_before_cut, to_excel_precision, whole_as_shown, whole_digits};
 use crate::filled_cells::FilledCells;
 use crate::function::Function;
 use crate::function_contract::FunctionDependencyContract;
@@ -38,15 +39,25 @@ fn rounded_past_double(n: f64, digits: f64) -> Option<f64> {
     }
 }
 
-/// `n / sig` as Excel sees it: the quotient at 15 significant digits, so
-/// `CEILING(0.3,0.1)` rounds exactly 3 (not 2.9999999999999996) and lands on 0.3.
-fn excel_quotient(n: f64, sig: f64) -> f64 {
-    crate::coercion::to_excel_precision(n / sig)
+/// `n` cut toward zero at `digits` places (`TRUNC`, `ROUNDDOWN`), read at 15 significant digits
+/// there: `TRUNC(0.29,2)` is 0.29 although `0.29*100` is a bit below 29.
+fn cut_toward_zero(n: f64, digits: f64) -> f64 {
+    if let Some(n) = rounded_past_double(n, digits) {
+        return n;
+    }
+    let cut = |n: f64| rounded_before_cut(n).trunc();
+    let f = 10f64.powi(digits.abs() as i32);
+    if digits >= 0.0 {
+        cut(n * f) / f
+    } else {
+        cut(n / f) * f
+    }
 }
 
-/// `k * sig` at 15 significant digits (`3 * 0.1` is 0.3, not 0.30000000000000004).
-fn excel_multiple(k: f64, sig: f64) -> f64 {
-    crate::coercion::to_excel_precision(k * sig)
+/// `n / sig` as Excel sees it: the quotient at 15 significant digits, so
+/// `CEILING(0.3,0.1)` rounds exactly 3 (not 2.9999999999999996).
+fn excel_quotient(n: f64, sig: f64) -> f64 {
+    rounded_before_cut(n / sig)
 }
 
 #[derive(Debug)]
@@ -253,7 +264,7 @@ impl Function for IntFn {
         ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
         lift_elementwise(args, ctx, |elems| match elem_num(ctx, elems[0]) {
-            Ok(n) => LiteralValue::Number(n.floor()),
+            Ok(n) => LiteralValue::Number(whole_as_shown(n).floor()),
             Err(e) => LiteralValue::Error(e),
         })
     }
@@ -337,23 +348,12 @@ fn trunc_element(
     digits: Option<&LiteralValue>,
 ) -> LiteralValue {
     let compute = || -> Result<LiteralValue, ExcelError> {
-        let mut n = elem_num(ctx, n)?;
+        let n = elem_num(ctx, n)?;
         let digits = match digits {
             Some(d) => elem_num(ctx, d)?.trunc(),
             None => 0.0,
         };
-        if let Some(n) = rounded_past_double(n, digits) {
-            return Ok(LiteralValue::Number(n));
-        }
-        let digits = digits as i32;
-        if digits >= 0 {
-            let f = 10f64.powi(digits);
-            n = (n * f).trunc() / f;
-        } else {
-            let f = 10f64.powi(-digits);
-            n = (n / f).trunc() * f;
-        }
-        Ok(LiteralValue::Number(n))
+        Ok(LiteralValue::Number(cut_toward_zero(n, digits)))
     };
     compute().unwrap_or_else(LiteralValue::Error)
 }
@@ -427,7 +427,7 @@ fn round_element(
 ) -> LiteralValue {
     let compute = || -> Result<LiteralValue, ExcelError> {
         let n = elem_num(ctx, n)?;
-        let digits = elem_num(ctx, digits)?.trunc();
+        let digits = whole_digits(elem_num(ctx, digits)?);
         if let Some(n) = rounded_past_double(n, digits) {
             return Ok(LiteralValue::Number(n));
         }
@@ -436,9 +436,9 @@ fn round_element(
         // Excel rounds the 15-significant-digit decimal, so `ROUND(1.005,2)` is
         // 1.01 even though 1.005*100 is 100.49999999999999 as a double.
         let out = if digits >= 0 {
-            crate::coercion::to_excel_precision(n * f).round() / f
+            to_excel_precision(n * f).round() / f
         } else {
-            crate::coercion::to_excel_precision(n / f).round() * f
+            to_excel_precision(n / f).round() * f
         };
         Ok(LiteralValue::Number(out))
     };
@@ -517,17 +517,7 @@ fn rounddown_element(
     let compute = || -> Result<LiteralValue, ExcelError> {
         let n = elem_num(ctx, n)?;
         let digits = elem_num(ctx, digits)?.trunc();
-        if let Some(n) = rounded_past_double(n, digits) {
-            return Ok(LiteralValue::Number(n));
-        }
-        let digits = digits as i32;
-        let f = 10f64.powi(digits.abs());
-        let out = if digits >= 0 {
-            crate::coercion::to_excel_precision(n * f).trunc() / f
-        } else {
-            crate::coercion::to_excel_precision(n / f).trunc() * f
-        };
-        Ok(LiteralValue::Number(out))
+        Ok(LiteralValue::Number(cut_toward_zero(n, digits)))
     };
     compute().unwrap_or_else(LiteralValue::Error)
 }
@@ -611,8 +601,7 @@ fn roundup_element(
         }
         let digits = digits as i32;
         let f = 10f64.powi(digits.abs());
-        let mut scaled =
-            crate::coercion::to_excel_precision(if digits >= 0 { n * f } else { n / f });
+        let mut scaled = to_excel_precision(if digits >= 0 { n * f } else { n / f });
         if scaled > 0.0 {
             scaled = scaled.ceil();
         } else {
@@ -810,13 +799,10 @@ fn ceiling_element(
                 return Ok(LiteralValue::Error(ExcelError::new_num()));
             }
             sig = sig.abs();
-            return Ok(LiteralValue::Number(excel_multiple(
-                excel_quotient(n, sig).floor(),
-                sig,
-            )));
+            return Ok(LiteralValue::Number(excel_quotient(n, sig).floor() * sig));
         }
         let k = excel_quotient(n, sig).ceil();
-        Ok(LiteralValue::Number(excel_multiple(k, sig)))
+        Ok(LiteralValue::Number(k * sig))
     };
     compute().unwrap_or_else(LiteralValue::Error)
 }
@@ -925,7 +911,7 @@ fn ceiling_math_element(
         } else {
             q.ceil() /* toward +inf (less negative) */
         };
-        Ok(LiteralValue::Number(excel_multiple(k, sig)))
+        Ok(LiteralValue::Number(k * sig))
     };
     compute().unwrap_or_else(LiteralValue::Error)
 }
@@ -1033,7 +1019,7 @@ fn floor_element(
             return Ok(LiteralValue::Error(ExcelError::new_num()));
         }
         let k = excel_quotient(n, sig).floor();
-        Ok(LiteralValue::Number(excel_multiple(k, sig)))
+        Ok(LiteralValue::Number(k * sig))
     };
     compute().unwrap_or_else(LiteralValue::Error)
 }
@@ -1138,7 +1124,7 @@ fn floor_math_element(
         } else {
             q.floor()
         };
-        Ok(LiteralValue::Number(excel_multiple(k, sig)))
+        Ok(LiteralValue::Number(k * sig))
     };
     compute().unwrap_or_else(LiteralValue::Error)
 }
@@ -2318,8 +2304,14 @@ fn mround_element(
         }
 
         let m = multiple.abs();
-        let scaled = number.abs() / m;
-        let rounded = (scaled + 0.5 + 1e-12).floor();
+        let quotient = number.abs() / m;
+        let whole = quotient.floor();
+        // Excel takes a half 5e-15 short for one: `MROUND(1.45,0.1)` is 1.5, and `MROUND(6.05,0.1)` 6.
+        let rounded = if quotient - whole >= 0.5 - 5e-15 {
+            whole + 1.0
+        } else {
+            whole
+        };
         Ok(LiteralValue::Number(rounded * m * number.signum()))
     };
     compute().unwrap_or_else(LiteralValue::Error)
@@ -2909,10 +2901,7 @@ fn ceiling_precise_element(
             }
             None => 1.0,
         };
-        Ok(LiteralValue::Number(excel_multiple(
-            excel_quotient(n, sig).ceil(),
-            sig,
-        )))
+        Ok(LiteralValue::Number(excel_quotient(n, sig).ceil() * sig))
     };
     compute().unwrap_or_else(LiteralValue::Error)
 }
@@ -2999,10 +2988,7 @@ fn floor_precise_element(
             }
             None => 1.0,
         };
-        Ok(LiteralValue::Number(excel_multiple(
-            excel_quotient(n, sig).floor(),
-            sig,
-        )))
+        Ok(LiteralValue::Number(excel_quotient(n, sig).floor() * sig))
     };
     compute().unwrap_or_else(LiteralValue::Error)
 }

@@ -1171,7 +1171,7 @@ fn whole_function_number(arg: &ArgumentHandle<'_, '_>) -> Result<i32, ExcelError
         return Err(e);
     }
 
-    let n = coerce_num_for(arg, &raw)?.trunc();
+    let n = crate::coercion::whole_count(coerce_num_for(arg, &raw)?);
     if !(i32::MIN as f64..=i32::MAX as f64).contains(&n) {
         return Err(ExcelError::new_value());
     }

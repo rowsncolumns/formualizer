@@ -10,7 +10,7 @@
 
 use super::lookup_utils::{blank_needle_as_zero, find_exact_index};
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
-use crate::builtins::utils::{coerce_num_for, logical_arg, whole_number_arg};
+use crate::builtins::utils::{coerce_num_for, logical_arg, whole_count_arg};
 use crate::engine::lookup_index_cache::LookupAxis;
 use crate::engine::range_view::RangeView;
 use crate::engine::searched_line::{Line, SearchedLine};
@@ -459,7 +459,7 @@ impl Function for VLookupFn {
 
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
-        let col_index = whole_number_arg(&args[2])?;
+        let col_index = whole_count_arg(&args[2])?;
         if col_index < 1 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
@@ -705,7 +705,7 @@ impl Function for HLookupFn {
 
         // Try to get table as reference, fall back to array literal
         let table_ref_opt = args[1].as_reference_or_eval().ok();
-        let row_index = whole_number_arg(&args[2])?;
+        let row_index = whole_count_arg(&args[2])?;
         if row_index < 1 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),

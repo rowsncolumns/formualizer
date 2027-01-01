@@ -2,6 +2,7 @@
 
 use super::serial::{serial_to_date, serial_to_date_for, serial_to_datetime, serial_to_ymd};
 use crate::args::ArgSchema;
+use crate::coercion::day_of;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use chrono::{Datelike, NaiveDate, Timelike};
@@ -16,6 +17,18 @@ fn coerce_to_serial(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
     crate::builtins::utils::coerce_num_for(arg, &v).map_err(|_| {
         ExcelError::new_value().with_message("Date/time functions expect a numeric serial value")
     })
+}
+
+/// The day of a date for the functions that take it apart. Nothing below 0 is a date, a hair below
+/// it neither, and nothing that rounds past December 31, 9999.
+pub(super) fn coerce_to_day(arg: &ArgumentHandle) -> Result<f64, ExcelError> {
+    const LAST_DAY: f64 = 2_958_465.0;
+    let serial = coerce_to_serial(arg)?;
+    let day = day_of(serial);
+    if serial < 0.0 || day > LAST_DAY {
+        return Err(ExcelError::new_num());
+    }
+    Ok(day)
 }
 
 fn coerce_to_date(arg: &ArgumentHandle) -> Result<NaiveDate, ExcelError> {
@@ -303,8 +316,8 @@ impl Function for Days360Fn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let start = coerce_to_date(&args[0])?;
-        let end = coerce_to_date(&args[1])?;
+        let day = |arg| serial_to_date_for(ArgumentHandle::date_system(arg), coerce_to_day(arg)?);
+        let (start, end) = (day(&args[0])?, day(&args[1])?);
 
         let european = if args.len() >= 3 {
             match args[2].value()?.into_literal() {
@@ -610,7 +623,7 @@ impl Function for YearFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let serial = coerce_to_serial(&args[0])?;
+        let serial = coerce_to_day(&args[0])?;
         let (year, _, _) = serial_to_ymd(serial)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
             i64::from(year),
@@ -683,7 +696,7 @@ impl Function for MonthFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let serial = coerce_to_serial(&args[0])?;
+        let serial = coerce_to_day(&args[0])?;
         let (_, month, _) = serial_to_ymd(serial)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
             i64::from(month),
@@ -757,7 +770,7 @@ impl Function for DayFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        let serial = coerce_to_serial(&args[0])?;
+        let serial = coerce_to_day(&args[0])?;
         let (_, _, day) = serial_to_ymd(serial)?;
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Int(
             i64::from(day),

@@ -278,7 +278,7 @@ impl Function for DbFn {
         let life = coerce_num(&args[2])?;
         let period = coerce_num(&args[3])?;
         let month = if args.len() > 4 {
-            coerce_num(&args[4])?
+            crate::coercion::whole_count(coerce_num(&args[4])?)
         } else {
             12.0
         };
@@ -289,16 +289,17 @@ impl Function for DbFn {
             ));
         }
 
-        let period_int = period.trunc() as i32;
-
-        if period_int < 1 || period > life + 1.0 {
+        // A year begun late runs on into one more.
+        let period = period.trunc();
+        let last = if month < 12.0 { life + 1.0 } else { life };
+        if period > last {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));
         }
 
         Ok(CalcValue::Scalar(LiteralValue::Number(db_depreciation(
-            cost, salvage, life, period_int, month,
+            cost, salvage, life, period, month,
         ))))
     }
 }
@@ -306,7 +307,8 @@ impl Function for DbFn {
 /// Excel's fixed-declining-balance schedule. The rate is rounded to three decimals, the first
 /// period is prorated by `month`, and when `month` < 12 the schedule runs one period past `life`
 /// for the remaining `12 - month` months: `(cost - accumulated) * rate * (12 - month) / 12`.
-fn db_depreciation(cost: f64, salvage: f64, life: f64, period: i32, month: f64) -> f64 {
+/// A period below 1 is the first.
+fn db_depreciation(cost: f64, salvage: f64, life: f64, period: f64, month: f64) -> f64 {
     let rate = if cost <= 0.0 || salvage <= 0.0 {
         1.0
     } else {
@@ -315,18 +317,14 @@ fn db_depreciation(cost: f64, salvage: f64, life: f64, period: i32, month: f64) 
     };
 
     let first = cost * rate * month / 12.0;
-    if period == 1 {
-        return first;
-    }
-
     let mut accumulated = first;
-    let mut depreciation = 0.0;
-    let last_full = life.min(period as f64).floor() as i32;
+    let mut depreciation = first;
+    let last_full = life.min(period).floor() as i32;
     for _ in 2..=last_full {
         depreciation = (cost - accumulated) * rate;
         accumulated += depreciation;
     }
-    if period as f64 > life {
+    if period > life {
         depreciation = (cost - accumulated) * rate * (12.0 - month) / 12.0;
     }
     depreciation
@@ -339,9 +337,9 @@ fn db_depreciation(cost: f64, salvage: f64, life: f64, period: i32, month: f64) 
 ///
 /// # Remarks
 /// - Parameters: `cost`, `salvage`, `life`, `period`, and optional `factor` (default `2`).
-/// - Input constraints: `cost >= 0`, `salvage >= 0`, `life > 0`, `factor > 0`, and `1 <= trunc(period) <= life`; violations return `#NUM!`.
+/// - Input constraints: `cost >= 0`, `salvage >= 0`, `life > 0`, `factor > 0`, and `0 < period <= life`; violations return `#NUM!`.
 /// - Per-period rate is `factor / life`.
-/// - `period` is truncated to an integer before calculation, matching Excel behavior.
+/// - A fraction of a period is one: `period` 2.5 takes the book value halfway between those of 2 and 3, and a `period` below 1 is the first.
 /// - Result is the period depreciation amount; with valid inputs above it is non-negative.
 ///
 /// # Examples
@@ -433,27 +431,17 @@ impl Function for DdbFn {
             ));
         }
 
-        // Truncate period to integer, matching Excel and the sibling DB function.
-        let period_int = period.trunc() as i32;
-
-        if period_int < 1 || period_int as f64 > life {
+        if period > life {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));
         }
 
-        let rate = factor / life;
-        let mut value = cost;
-        let mut depreciation = 0.0;
-
-        for _p in 1..=period_int {
-            depreciation = value * rate;
-            // Don't depreciate below salvage value
-            if value - depreciation < salvage {
-                depreciation = (value - salvage).max(0.0);
-            }
-            value -= depreciation;
-        }
+        // Excel takes the book value at a fraction of a period, and anything before the first
+        // period for the first.
+        let rate = (factor / life).min(1.0);
+        let book = cost * (1.0 - rate).powf(period.max(1.0) - 1.0);
+        let depreciation = (book * rate).min((book - salvage).max(0.0));
 
         Ok(CalcValue::Scalar(LiteralValue::Number(depreciation)))
     }

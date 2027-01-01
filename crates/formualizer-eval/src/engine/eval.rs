@@ -2316,6 +2316,9 @@ fn compute_criteria_mask(
                 }
                 _ => None,
             },
+            crate::args::CriteriaPredicate::EqYearless { serial, .. } => {
+                cmp::eq(chunk, &Float64Array::new_scalar(*serial)).ok()
+            }
             crate::args::CriteriaPredicate::Ne(v) => match v {
                 formualizer_common::LiteralValue::Number(x) => {
                     cmp::neq(chunk, &Float64Array::new_scalar(*x)).ok()
@@ -2338,6 +2341,7 @@ fn compute_criteria_mask(
             | crate::args::CriteriaPredicate::Le(_)
             | crate::args::CriteriaPredicate::Eq(formualizer_common::LiteralValue::Number(_))
             | crate::args::CriteriaPredicate::Eq(formualizer_common::LiteralValue::Int(_))
+            | crate::args::CriteriaPredicate::EqYearless { .. }
             | crate::args::CriteriaPredicate::Ne(formualizer_common::LiteralValue::Number(_))
             | crate::args::CriteriaPredicate::Ne(formualizer_common::LiteralValue::Int(_))
     );
@@ -2351,7 +2355,9 @@ fn compute_criteria_mask(
         // Those rows are settled per cell by `criteria_match`, the semantic reference.
         let needs_cell_fill = matches!(
             pred,
-            crate::args::CriteriaPredicate::Eq(_) | crate::args::CriteriaPredicate::Ne(_)
+            crate::args::CriteriaPredicate::Eq(_)
+                | crate::args::CriteriaPredicate::EqYearless { .. }
+                | crate::args::CriteriaPredicate::Ne(_)
         );
         let mut bool_parts: Vec<BooleanArray> = Vec::new();
         for res in view.numbers_slices() {
