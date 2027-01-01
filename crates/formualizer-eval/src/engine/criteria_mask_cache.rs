@@ -98,9 +98,9 @@ impl PredicateKey {
     }
 }
 
-/// The key of the value an `=` or `<>` criterion compares with. A criterion takes a number for
-/// itself alone, so 3 and 3.0000000000000004 (`0.1*3*10`) have a mask each: under the lookup
-/// key, which puts them together, the later of the two was answered with the cells of the first.
+/// The key of the value an `=` or `<>` criterion compares with. A number has a mask of its own: the
+/// lookup key puts together numbers a criterion tells apart (1E-13 and 2E-13), and the later of
+/// two such criteria was answered with the cells of the first.
 fn compared_value_key(value: &LiteralValue) -> Option<LookupHashKey> {
     match value {
         LiteralValue::Number(n) => Some(LookupHashKey::Number(n.to_bits())),

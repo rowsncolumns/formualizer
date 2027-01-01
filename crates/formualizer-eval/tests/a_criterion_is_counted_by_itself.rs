@@ -9,7 +9,7 @@ use formualizer_eval::test_workbook::TestWorkbook;
 use formualizer_parse::parser::parse;
 
 /// The answers of `formulas`, written on a sheet of their own, in a workbook that calculates
-/// them in the order written. A1:A4 of the first sheet hold 3, 3, 3.0000000000000004 and 5;
+/// them in the order written. A1:A4 of the first sheet hold 1E-13, 1E-13, 2E-13 and 5;
 /// B1:B4 hold 10, 200, 3000 and 40000.
 fn answers(formulas: &[&str]) -> Vec<Option<LiteralValue>> {
     let mut e = Engine::new(
@@ -20,9 +20,9 @@ fn answers(formulas: &[&str]) -> Vec<Option<LiteralValue>> {
         },
     );
     for (r, a, b) in [
-        (1, 3.0, 10.0),
-        (2, 3.0, 200.0),
-        (3, 0.1 * 3.0 * 10.0, 3000.0),
+        (1, 1e-13, 10.0),
+        (2, 1e-13, 200.0),
+        (3, 2e-13, 3000.0),
         (4, 5.0, 40000.0),
     ] {
         for (c, v) in [(1, a), (2, b)] {
@@ -47,7 +47,7 @@ fn answers(formulas: &[&str]) -> Vec<Option<LiteralValue>> {
 
 #[test]
 fn two_criteria_a_hair_apart_are_answered_the_same_whichever_is_asked_first() {
-    for (formula, whole_answer, hair_answer) in [
+    for (formula, one_answer, other_answer) in [
         ("COUNTIF({A},{})", 2.0, 1.0),
         ("COUNTIFS({A},{},{B},\">0\")", 2.0, 1.0),
         ("SUMIF({A},{},{B})", 210.0, 3000.0),
@@ -58,20 +58,20 @@ fn two_criteria_a_hair_apart_are_answered_the_same_whichever_is_asked_first() {
         let formula = formula
             .replace("{A}", "Sheet1!A1:A4")
             .replace("{B}", "Sheet1!B1:B4");
-        let (whole, hair) = (
-            formula.replace("{}", "3"),
-            formula.replace("{}", "0.1*3*10"),
+        let (one, other) = (
+            formula.replace("{}", "1E-13"),
+            formula.replace("{}", "2E-13"),
         );
         let expected = |n: f64| Some(LiteralValue::Number(n));
         assert_eq!(
-            answers(&[&whole, &hair]),
-            [expected(whole_answer), expected(hair_answer)],
-            "{whole}, then {hair}"
+            answers(&[&one, &other]),
+            [expected(one_answer), expected(other_answer)],
+            "{one}, then {other}"
         );
         assert_eq!(
-            answers(&[&hair, &whole]),
-            [expected(hair_answer), expected(whole_answer)],
-            "{hair}, then {whole}"
+            answers(&[&other, &one]),
+            [expected(other_answer), expected(one_answer)],
+            "{other}, then {one}"
         );
     }
 }

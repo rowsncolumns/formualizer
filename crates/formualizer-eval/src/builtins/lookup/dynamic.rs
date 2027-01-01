@@ -658,25 +658,11 @@ impl Function for XMatchFn {
     }
 }
 
-/// The rows and columns of `arg` as it is written. The view of a whole column or row ends with the
-/// last stored cell of the sheet; the blank cells after it are cells of the range too.
+/// The rows and columns of `arg` as it is written.
 fn written_size(arg: &ArgumentHandle<'_, '_>, view: &RangeView<'_>) -> (usize, usize) {
-    use formualizer_parse::parser::ReferenceType;
-    let side = |first: Option<u32>, last: Option<u32>, of_sheet: u32| {
-        (last.unwrap_or(of_sheet) + 1).saturating_sub(first.unwrap_or(1)) as usize
-    };
     match arg.as_reference_or_eval() {
-        Ok(ReferenceType::Range {
-            start_row,
-            start_col,
-            end_row,
-            end_col,
-            ..
-        }) => (
-            side(start_row, end_row, GENERATED_ARRAY_MAX_ROWS as u32),
-            side(start_col, end_col, GENERATED_ARRAY_MAX_COLS as u32),
-        ),
-        _ => view.dims(),
+        Ok(reference) => super::lookup_utils::written_size(&reference, view),
+        Err(_) => view.dims(),
     }
 }
 

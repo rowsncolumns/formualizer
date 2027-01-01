@@ -11,7 +11,7 @@ pub use arrow_array::ArrayRef;
 pub use arrow_schema::DataType;
 
 pub mod boolean {
-    pub use arrow::compute::kernels::boolean::{and_kleene, not, or_kleene};
+    pub use arrow::compute::kernels::boolean::{and, and_kleene, not, or_kleene};
 }
 
 pub mod cmp {

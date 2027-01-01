@@ -5,14 +5,16 @@
 //! Such a search passes over a blank cell and over an error, wherever they stand in the range,
 //! and over a value of another type than the one looked up: a number is looked for among the
 //! numbers. A range is often longer than what is in it, `C1:D100` over six filled rows, and the
-//! blank rows are no part of its order.
+//! blank rows are no part of its order. They count where it is halved: a whole column is
+//! searched as 1,048,576 cells.
 //!
 //! Which cells those are is the same for every formula that searches the range, so it is found
 //! out once per range and state of the sheet ([`SearchedLineCache`]). A search then reads only
 //! the cells it compares.
 //!
 //! No search asks whether the cells are in order. It halves the range where Excel does, so among
-//! cells in no order it ends at the cell Excel ends at.
+//! cells in no order it ends at the cell Excel ends at. `MATCH` with -1 does not halve: it reads
+//! from the first cell on, as Excel does.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -100,6 +102,9 @@ pub struct SearchedLine {
     /// Among the cells of each type, the first of every run of equal ones, once a search ended
     /// in a long run.
     runs: [OnceLock<Vec<u32>>; TYPES],
+    /// Among the cells of each type, those below every one before them, once a search for the
+    /// first cell not above a value read past the first few.
+    lows: [OnceLock<Vec<u32>>; TYPES],
 }
 
 enum Cells {
@@ -140,6 +145,7 @@ impl SearchedLine {
             len,
             cells,
             runs: Default::default(),
+            lows: Default::default(),
         })
     }
 
@@ -166,6 +172,7 @@ impl SearchedLine {
             line_len: self.len,
             positions,
             runs: list.map(|list| &self.runs[list]),
+            lows: list.map(|list| &self.lows[list]),
         }
     }
 
@@ -175,6 +182,7 @@ impl SearchedLine {
             line_len: self.len,
             positions: self.filled_positions(),
             runs: None,
+            lows: None,
         }
     }
 
@@ -225,8 +233,8 @@ impl SearchedLine {
         (blanks > 0 && at < len).then_some(at)
     }
 
-    /// What it holds, or will once a search over every type asked. The runs are not
-    /// counted: a line has them only where a search ended among more than [`SHORT_RUN`] equal cells.
+    /// What it holds, or will once a search over every type asked. The runs and the lows are not
+    /// counted: a line has them only where a search read more than [`SHORT_RUN`] cells one by one.
     fn bytes(&self) -> usize {
         let positions = match &self.cells {
             Cells::Each(_) => 0,
@@ -248,9 +256,10 @@ pub struct Candidates<'s> {
     /// `None`: every cell of the line.
     positions: Option<&'s [u32]>,
     runs: Option<&'s OnceLock<Vec<u32>>>,
+    lows: Option<&'s OnceLock<Vec<u32>>>,
 }
 
-/// So many equal cells are read one by one before the runs of the whole line are looked up.
+/// So many cells are read one by one before the runs or the lows of the whole line are looked up.
 const SHORT_RUN: usize = 32;
 
 impl<'s> Candidates<'s> {
@@ -294,29 +303,60 @@ impl<'s> Candidates<'s> {
         })
     }
 
-    /// The last cell that is not above `needle` in ascending cells, or with `descending` the last
-    /// that is not below it in descending ones.
-    pub fn last_up_to(
-        &self,
-        line: &Line<'_>,
-        needle: &LiteralValue,
-        descending: bool,
-    ) -> Option<usize> {
-        let side = |value: &LiteralValue| {
-            let side = cmp_for_approx_lookup(value, needle);
-            if descending { side.reverse() } else { side }
-        };
-        match self.halve(line, side) {
+    /// The last cell that is not above `needle`, where a search of ascending cells by halving ends.
+    pub fn last_up_to(&self, line: &Line<'_>, needle: &LiteralValue) -> Option<usize> {
+        match self.halve(line, |value| cmp_for_approx_lookup(value, needle)) {
             Halved::Equal(i) => Some(self.position(self.last_of_run(line, i))),
             Halved::Between(before) => before.map(|i| self.position(i)),
         }
     }
 
-    /// The last of the equal cells that follow the `i`th, itself among them.
+    /// Where a search of descending cells from the first one on ends: at the first cell that
+    /// equals `needle`, or else before the first one below it.
+    pub fn last_down_to(&self, line: &Line<'_>, needle: &LiteralValue) -> Option<usize> {
+        let side = |i: usize| cmp_for_approx_lookup(&line.get(self.position(i)), needle);
+        let not_above = |i: usize| side(i) != Ordering::Greater;
+        let near = (0..self.len().min(SHORT_RUN)).find(|&i| not_above(i));
+        let end = near.or_else(|| {
+            // The first cell not above the needle is below every one before it.
+            let lows = self.lows?.get_or_init(|| self.lows_of(line));
+            let first = lows.partition_point(|&i| !not_above(i as usize));
+            lows.get(first).map(|&i| i as usize)
+        });
+        let i = match end {
+            Some(i) if side(i) == Ordering::Equal => i,
+            Some(i) => i.checked_sub(1)?,
+            None => self.len().checked_sub(1)?,
+        };
+        Some(self.position(i))
+    }
+
+    /// The cells looked at that are below every one before them.
+    fn lows_of(&self, line: &Line<'_>) -> Vec<u32> {
+        let mut lowest: Option<Cow<'_, LiteralValue>> = None;
+        (0..self.len())
+            .filter(|&i| {
+                let value = line.get(self.position(i));
+                let lower = lowest
+                    .as_ref()
+                    .is_none_or(|l| cmp_for_approx_lookup(&value, l) == Ordering::Less);
+                if lower {
+                    lowest = Some(value);
+                }
+                lower
+            })
+            .map(|i| i as u32)
+            .collect()
+    }
+
+    /// The last of the equal cells that follow the `i`th, itself among them. A cell passed over
+    /// between two of them ends the run.
     fn last_of_run(&self, line: &Line<'_>, i: usize) -> usize {
         let first = line.get(self.position(i));
+        let apart = |i: usize| i > 0 && self.position(i) != self.position(i - 1) + 1;
         let ends = |i: usize| {
-            cmp_for_approx_lookup(&line.get(self.position(i)), &first) != Ordering::Equal
+            apart(i)
+                || cmp_for_approx_lookup(&line.get(self.position(i)), &first) != Ordering::Equal
         };
         let near = (i + 1..self.len()).take(SHORT_RUN).find(|&i| ends(i));
         if let Some(next) = near {
@@ -333,9 +373,10 @@ impl<'s> Candidates<'s> {
                     (0..self.len())
                         .filter(|&i| {
                             let value = line.get(self.position(i));
-                            let starts = before.as_ref().is_none_or(|b| {
-                                cmp_for_approx_lookup(b, &value) != Ordering::Equal
-                            });
+                            let starts = apart(i)
+                                || before.as_ref().is_none_or(|b| {
+                                    cmp_for_approx_lookup(b, &value) != Ordering::Equal
+                                });
                             before = Some(value);
                             starts
                         })
@@ -454,11 +495,14 @@ mod tests {
     fn matched(spec: &str, needle: &str, descending: bool) -> Option<usize> {
         let (values, needle) = (values(spec), values(needle).remove(0));
         let line = Line::Values(&values);
-        SearchedLine::of(&line)
-            .unwrap()
-            .candidates(&needle)
-            .last_up_to(&line, &needle, descending)
-            .map(|at| at + 1)
+        let searched = SearchedLine::of(&line).unwrap();
+        let cells = searched.candidates(&needle);
+        let found = if descending {
+            cells.last_down_to(&line, &needle)
+        } else {
+            cells.last_up_to(&line, &needle)
+        };
+        found.map(|at| at + 1)
     }
 
     #[test]
@@ -573,12 +617,44 @@ mod tests {
             let run = "5 ".repeat(equal);
             let up = format!("1 {run}{}", "9 ".repeat(tail));
             assert_eq!(matched(up.trim_end(), "5", false), Some(equal + 1));
-            let down = format!("9 {run}{}", "1 ".repeat(tail));
-            assert_eq!(matched(down.trim_end(), "5", true), Some(equal + 1));
         }
         // In no order the run ends at the first other cell: the middle is the 60th.
         let broken = format!("{}7 {}", "5 ".repeat(100), "5 ".repeat(18));
         assert_eq!(matched(broken.trim_end(), "5", false), Some(100));
+    }
+
+    /// Answers of Excel's. A search of descending cells does not halve: it ends at the first cell
+    /// that equals the value looked up, or else before the first one below it.
+    #[test]
+    fn descending_cells_are_read_from_the_first_one_on() {
+        for (cells, needle, at) in [
+            ("6 6 6", "6", Some(1)),
+            ("24 12 12 19 20", "12", Some(2)),
+            ("18 12 4 14 4 11 3", "4", Some(3)),
+            ("3 5 23 20 27 27 24 6 17 4", "4", None),
+            ("11 25 24 19 17 19 26 2 10 3 3 1", "8.5", Some(7)),
+            ("17 10 21 7 27 9 8 3 4 16 17 13 30", "7", Some(4)),
+            ("1 1 17 23 19 29 2 15 10 16 9 13 6 10", "1", Some(1)),
+        ] {
+            assert_eq!(matched(cells, needle, true), at, "{cells} for {needle}");
+        }
+        // Past the cells read one by one, among blanks and texts too.
+        for between in ["", "_ a "] {
+            let step = 1 + between.split_whitespace().count();
+            let cells: String = (0..300)
+                .map(|i| format!("{} {between}", 1000 - i / 3))
+                .collect();
+            for (needle, nth) in [
+                ("1000", 0),
+                ("1000.5", -1),
+                ("950", 150),
+                ("949.5", 152),
+                ("1", 299),
+            ] {
+                let at = (nth >= 0).then(|| nth as usize * step + 1);
+                assert_eq!(matched(cells.trim_end(), needle, true), at, "{needle}");
+            }
+        }
     }
 
     #[test]

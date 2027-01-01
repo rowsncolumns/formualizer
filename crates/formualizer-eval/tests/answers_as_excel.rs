@@ -20,13 +20,18 @@
 //!   A share of some 3,900 asked, of those answered alike. Most read no cell; the others read
 //!   [`some_numbers`].
 //!
-//! Four more hold the cells they read as well, those of a sheet `D`, and every cell an answer
+//! Six more hold the cells they read as well, those of a sheet `D`, and every cell an answer
 //! fills (see [`assert_grids_as_excel`]):
 //!
 //! - `sums_answer_as_excel.tsv`: where a sum that all but cancels is 0 and where its remainder
 //!   stays, to the last bit.
 //! - `criteria_answer_as_excel.tsv`: the database functions and the conditional ones, over errors,
 //!   texts that read as errors, blank cells and criteria ranges of every shape.
+//! - `criteria_read_15_digits_as_excel.tsv`: the same functions over numbers that differ in their
+//!   last digits only, `0.1+0.2` and 0.3, and over codes of 16 digits kept as text.
+//! - `searches_in_no_order_as_excel.tsv`: `MATCH` with 1 and -1, `VLOOKUP`, `HLOOKUP`, `LOOKUP` and
+//!   `XMATCH` by halves over cells in no order, among blank cells and other types, in short ranges
+//!   and in whole columns.
 //! - `empty_arguments_answer_as_excel.tsv`: every function with an argument left empty:
 //!   `ROUND(A1,)`, `INDEX(A1:B9,,2)`.
 //! - `number_texts_answer_as_excel.tsv`: where a number read as text is written in full and where in
@@ -225,6 +230,17 @@ fn sums_that_all_but_cancel() {
 fn criteria_over_errors_blanks_and_texts() {
     let near = |excel: f64| 1e-12 * excel.abs();
     assert_grids_as_excel(include_str!("criteria_answer_as_excel.tsv"), near);
+}
+
+#[test]
+fn criteria_over_numbers_that_read_alike() {
+    let near = |excel: f64| 1e-14 * excel.abs();
+    assert_grids_as_excel(include_str!("criteria_read_15_digits_as_excel.tsv"), near);
+}
+
+#[test]
+fn searches_of_cells_in_no_order() {
+    assert_grids_as_excel(include_str!("searches_in_no_order_as_excel.tsv"), |_| 0.0);
 }
 
 #[test]

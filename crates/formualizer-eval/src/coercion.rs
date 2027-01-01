@@ -239,6 +239,58 @@ pub fn to_excel_precision(n: f64) -> f64 {
     format!("{n:.14e}").parse().unwrap_or(n)
 }
 
+/// How `a` compares with `b` in Excel, by an operator or in a criterion: as they read at 15
+/// significant digits. `None` where one is no number at all.
+pub fn compare_as_shown(a: f64, b: f64) -> Option<std::cmp::Ordering> {
+    // Two numbers that read the same are never further apart than one in the 15th digit.
+    if a == b || (a - b).abs() > 1.1e-14 * a.abs() {
+        a.partial_cmp(&b)
+    } else {
+        to_excel_precision(a).partial_cmp(&to_excel_precision(b))
+    }
+}
+
+/// The lowest and the highest of the numbers that read as `n` at 15 significant digits: with them
+/// a whole column is compared as by [`compare_as_shown`], at the speed of any other comparison.
+pub fn read_alike(n: f64) -> (f64, f64) {
+    let shown = to_excel_precision(n);
+    let size = shown.abs();
+    let digits = format!("{size:.14e}");
+    let half = digits
+        .split_once('e')
+        .and_then(|(_, exponent)| exponent.parse::<i32>().ok())
+        .map_or(0.0, |exponent| 0.5 * 10f64.powi(exponent - 14));
+    if size == 0.0 || !size.is_finite() || half < f64::MIN_POSITIVE {
+        return (n, n);
+    }
+    // Under a power of ten the 15th digit is ten times finer.
+    let half_below = if digits.starts_with("1.00000000000000e") {
+        half / 10.0
+    } else {
+        half
+    };
+    let reads = |x: f64| to_excel_precision(x) == size;
+    let mut low = size - half_below;
+    while !reads(low) {
+        low = low.next_up();
+    }
+    while reads(low.next_down()) {
+        low = low.next_down();
+    }
+    let mut high = size + half;
+    while !reads(high) {
+        high = high.next_down();
+    }
+    while reads(high.next_up()) {
+        high = high.next_up();
+    }
+    if shown < 0.0 {
+        (-high, -low)
+    } else {
+        (low, high)
+    }
+}
+
 /// `n`, or the whole number it is at 15 significant digits: `0.29*100` is a bit below 29 as a
 /// double, and 29 to `INT`. Past 15 digits a number is never taken for a whole one beside it.
 pub fn whole_as_shown(n: f64) -> f64 {
@@ -367,6 +419,43 @@ pub fn to_datetime_serial(value: &LiteralValue) -> Result<f64, ExcelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_numbers_that_read_alike_are_those_between_the_two_edges() {
+        let mut numbers = vec![
+            0.3,
+            0.1 + 0.2,
+            1.0,
+            10.0,
+            0.001,
+            9.99999999999999,
+            46028.5,
+            25.0 / 24.0,
+            12345.67,
+            1e15,
+            1234567890123456.0,
+            1e300,
+            1e-200,
+            7.0,
+            99999.0,
+            0.5,
+            2.0 / 3.0,
+        ];
+        numbers.extend(numbers.clone().iter().map(|n| -n));
+        for n in numbers {
+            let (low, high) = read_alike(n);
+            assert!(low <= n && n <= high, "{low} {n} {high}");
+            for (edge, beyond) in [(low, low.next_down()), (high, high.next_up())] {
+                assert_eq!(to_excel_precision(edge), to_excel_precision(n), "{n}");
+                assert_ne!(to_excel_precision(beyond), to_excel_precision(n), "{n}");
+                assert_eq!(compare_as_shown(edge, n), Some(std::cmp::Ordering::Equal));
+                assert_eq!(compare_as_shown(beyond, n), beyond.partial_cmp(&n));
+            }
+        }
+        for n in [0.0, 1e-310, f64::MAX] {
+            assert_eq!(read_alike(n), (n, n));
+        }
+    }
 
     #[test]
     fn excel_precision_is_fifteen_significant_digits() {
