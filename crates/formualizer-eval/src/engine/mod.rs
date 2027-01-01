@@ -1171,10 +1171,10 @@ pub enum CyclePolicy {
     /// Live cycles produce `#CIRC!`.
     #[default]
     Error,
-    /// Excel with iterative calculation OFF: cycle members are stamped `0` —
-    /// the value Excel displays for them and the value their dependents
-    /// compute with (`=A1+1` → 1, `ISERROR(A1)` → FALSE) — instead of an
-    /// error value that would propagate and leak into exports. The cycle is
+    /// Excel with iterative calculation OFF: a cycle is not calculated. Each member keeps the
+    /// result the host holds for it ([`crate::traits::CellAsk::LastResult`]), and one it holds
+    /// none for, as for the formula whose entry closed the cycle, is `0`. Its dependents compute
+    /// with that value, so no error propagates or leaks into an export. The cycle is
     /// reported out of band through [`super::Engine::last_cycle_cells`] so
     /// hosts can raise Excel's circular-reference warning. Self-references
     /// are accepted at ingest under this policy (Excel accepts them too).
@@ -1213,7 +1213,7 @@ impl CyclePolicy {
     }
 
     /// The value stamped on a cycle member that receives the cycle verdict:
-    /// `0` under [`CyclePolicy::Zero`], `#CIRC!` otherwise (including the
+    /// `0` under [`CyclePolicy::Zero`] where no result is kept, `#CIRC!` otherwise (including the
     /// conservative §7.9 array-anchor and defensive settle-cap stamps under
     /// `Iterate`).
     pub(crate) fn cycle_stamp_value(&self) -> formualizer_common::LiteralValue {
