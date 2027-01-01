@@ -5721,6 +5721,26 @@ where
         }
     }
 
+    /// Mark the formula at a cell of `sheet` (1-based), and everything that reads it, for the next
+    /// evaluation: for a host that learnt after an evaluation what the members of a loop showed
+    /// before it ([`CellAsk::LastResult`]). A cell with no formula is left alone.
+    pub fn mark_formula_dirty(&mut self, sheet: &str, row: u32, col: u32) {
+        let Some(sheet_id) = self.graph.sheet_id(sheet) else {
+            return;
+        };
+        let (Some(row), Some(col)) = (row.checked_sub(1), col.checked_sub(1)) else {
+            return;
+        };
+        self.graph.prepare_sheet_index_for_query(sheet_id);
+        let formulas: Vec<VertexId> = self
+            .graph
+            .vertices_in_region(sheet_id, row, row, col, col)
+            .into_iter()
+            .filter(|&vertex| self.holds_a_formula(vertex))
+            .collect();
+        self.graph.mark_dirty_many(&formulas);
+    }
+
     fn mark_all_formula_vertices_dirty(&mut self) {
         let vertices: Vec<VertexId> = self.graph.vertices_with_formulas().collect();
         for vertex in vertices {
@@ -24797,7 +24817,6 @@ where
         mut delta: Option<&mut DeltaCollector>,
         dirty_filter: Option<&FxHashSet<VertexId>>,
     ) -> usize {
-        let circ_error = self.config.cycle.policy.cycle_stamp_value();
         let mut stamped = 0usize;
         for &vertex_id in cycle {
             if let Some(filter) = dirty_filter
@@ -24805,10 +24824,28 @@ where
             {
                 continue;
             }
-            self.stamp_cycle_error(vertex_id, &circ_error, delta.as_deref_mut());
+            let verdict = self.cycle_verdict(vertex_id);
+            self.stamp_cycle_error(vertex_id, &verdict, delta.as_deref_mut());
             stamped += 1;
         }
         stamped
+    }
+
+    /// What a member of a live cycle shows: the policy's verdict, or under [`CyclePolicy::Zero`]
+    /// the result the host still holds for it.
+    fn cycle_verdict(&self, vertex_id: VertexId) -> LiteralValue {
+        if self.config.cycle.policy == CyclePolicy::Zero
+            && let Some(cell) = self.graph.get_cell_ref_for_vertex(vertex_id)
+            && let Some(CellAnswer::LastResult(kept)) = self.about_cell(
+                self.graph.sheet_name(cell.sheet_id),
+                cell.coord.row() + 1,
+                cell.coord.col() + 1,
+                CellAsk::LastResult,
+            )
+        {
+            return kept;
+        }
+        self.config.cycle.policy.cycle_stamp_value()
     }
 
     /// Stamp a vertex with `#CIRC!` as part of cycle handling.
@@ -25224,9 +25261,10 @@ where
                         // live cycles only.
                         for i in 0..n {
                             if analysis.in_cycle[i] && !excluded[i] {
-                                self.stamp_cycle_error(members[i].vertex, &circ_error, None);
+                                let verdict = self.cycle_verdict(members[i].vertex);
+                                self.stamp_cycle_error(members[i].vertex, &verdict, None);
                                 excluded[i] = true;
-                                last_value[i] = circ_error.clone();
+                                last_value[i] = verdict;
                                 stamped += 1;
                             }
                         }

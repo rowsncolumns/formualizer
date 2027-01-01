@@ -2,25 +2,39 @@
 //! (rowsncolumns/spreadsheet#546 U16, E-30/E-45).
 //!
 //! Excel never writes an error into a circular cell when iteration is off:
-//! the members display `0`, their dependents compute with `0`
-//! (`=A1+1` → 1, `ISERROR(A1)` → FALSE), and the workbook raises a
-//! circular-reference warning. `Zero` reproduces that: members are stamped
-//! `0`, and the stamped cells are reported through
+//! a loop is not calculated, and the workbook raises a circular-reference
+//! warning. A member shows the result it had before the loop was closed, and
+//! `0` where it had none. `Zero` reproduces that: members are stamped with the
+//! host's [`CellAsk::LastResult`] or `0`, and the stamped cells are reported through
 //! `Engine::last_cycle_cells` so a host can raise the warning. `Error` (the
 //! default) is unchanged and stays pinned by `scc_runtime_cycles.rs`.
 
 use crate::engine::{CycleConfig, CycleDetection, CyclePolicy, Engine, EvalConfig};
 use crate::reference::CellRef;
 use crate::test_workbook::TestWorkbook;
-use formualizer_common::{ExcelErrorKind, LiteralValue};
+use crate::traits::{CellAnswer, CellAsk};
+use formualizer_common::{ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_parse::parser::parse;
 
 fn zero_engine(detection: CycleDetection) -> Engine<TestWorkbook> {
+    zero_engine_over(TestWorkbook::new(), detection)
+}
+
+fn zero_engine_over(host: TestWorkbook, detection: CycleDetection) -> Engine<TestWorkbook> {
     let cfg = EvalConfig::default().with_cycle(CycleConfig {
         detection,
         policy: CyclePolicy::Zero,
     });
-    Engine::new(TestWorkbook::new(), cfg)
+    Engine::new(host, cfg)
+}
+
+fn holding(results: &[((u32, u32), LiteralValue)]) -> TestWorkbook {
+    results
+        .iter()
+        .fold(TestWorkbook::new(), |host, (cell, last)| {
+            let last = CellAnswer::LastResult(last.clone());
+            host.with_answer_about("Sheet1", *cell, CellAsk::LastResult, last)
+        })
 }
 
 fn set_formula(engine: &mut Engine<TestWorkbook>, row: u32, col: u32, f: &str) {
@@ -200,4 +214,107 @@ fn error_policy_still_stamps_circ_and_rejects_self_reference() {
         Some(LiteralValue::Error(e)) if e.kind == ExcelErrorKind::Circ
     ));
     assert_eq!(cycle_cells_1based(&engine), vec![(2, 1), (3, 1)]);
+}
+
+/// Excel, iteration off: A1 is 5, B1 `=A1+1` is 6, then A1 becomes `=B1*2`. A1, which closed the
+/// loop, shows 0 and B1 stays 6. A full recalculation changes neither.
+#[test]
+fn a_member_keeps_the_result_it_had() {
+    for detection in [CycleDetection::Static, CycleDetection::Runtime] {
+        let host = holding(&[((1, 2), LiteralValue::Number(6.0))]);
+        let mut engine = zero_engine_over(host, detection);
+        set_number(&mut engine, 1, 1, 5.0);
+        set_formula(&mut engine, 1, 2, "=A1+1");
+        set_formula(&mut engine, 1, 4, "=B1+1000");
+        engine.evaluate_all().unwrap();
+        assert_eq!(num(&engine, 1, 2), 6.0, "{detection:?}");
+
+        set_formula(&mut engine, 1, 1, "=B1*2");
+        for again in ["closed", "calculated again"] {
+            engine.evaluate_all().unwrap();
+            assert_eq!(num(&engine, 1, 1), 0.0, "{detection:?}, {again}: A1");
+            assert_eq!(num(&engine, 1, 2), 6.0, "{detection:?}, {again}: B1");
+            assert_eq!(
+                num(&engine, 1, 4),
+                1006.0,
+                "{detection:?}, {again}: =B1+1000"
+            );
+            let members = vec![(1, 1), (1, 2)];
+            assert_eq!(
+                cycle_cells_1based(&engine),
+                members,
+                "{detection:?}, {again}"
+            );
+            engine.mark_all_formulas_dirty();
+        }
+
+        set_number(&mut engine, 1, 1, 7.0);
+        engine.evaluate_all().unwrap();
+        assert_eq!(num(&engine, 1, 2), 8.0, "{detection:?}: the loop is open");
+        assert!(cycle_cells_1based(&engine).is_empty(), "{detection:?}");
+    }
+}
+
+/// A sum over a range that holds its own cell keeps the result of the file it came from, a text or
+/// an error no less than a number.
+#[test]
+fn a_formula_that_reads_itself_keeps_its_result_whatever_it_is() {
+    for kept in [
+        LiteralValue::Number(412.5),
+        LiteralValue::Text("open".into()),
+        LiteralValue::Error(ExcelError::new(ExcelErrorKind::Div)),
+    ] {
+        let host = holding(&[((3, 1), kept.clone())]);
+        let mut engine = zero_engine_over(host, CycleDetection::Runtime);
+        set_number(&mut engine, 4, 1, 1.0);
+        set_formula(&mut engine, 3, 1, "=SUM(A3:A5)");
+        engine.evaluate_all().unwrap();
+        assert_eq!(engine.get_cell_value("Sheet1", 3, 1), Some(kept));
+    }
+}
+
+/// A loop no formula goes round is calculated, whatever the host holds for its cells.
+#[test]
+fn a_loop_nobody_goes_round_is_calculated() {
+    let host = holding(&[
+        ((1, 1), LiteralValue::Number(50.0)),
+        ((1, 2), LiteralValue::Number(60.0)),
+    ]);
+    let mut engine = zero_engine_over(host, CycleDetection::Runtime);
+    set_formula(&mut engine, 1, 1, "=IF(C1>0,1,B1)");
+    set_formula(&mut engine, 1, 2, "=A1+1");
+    set_number(&mut engine, 1, 3, 3.0);
+    engine.evaluate_all().unwrap();
+    assert_eq!((num(&engine, 1, 1), num(&engine, 1, 2)), (1.0, 2.0));
+
+    set_number(&mut engine, 1, 3, 0.0);
+    engine.evaluate_all().unwrap();
+    assert_eq!((num(&engine, 1, 1), num(&engine, 1, 2)), (50.0, 60.0));
+}
+
+/// A host that answers only after an evaluation asked has the loop gone round again, and what reads
+/// it computed again, though none of their cells was written.
+#[test]
+fn a_formula_marked_dirty_is_computed_again_with_what_reads_it() {
+    let mut engine = zero_engine(CycleDetection::Runtime);
+    set_formula(&mut engine, 1, 1, "=B1");
+    set_formula(&mut engine, 1, 2, "=A1");
+    set_formula(&mut engine, 1, 3, "=B1+1");
+    set_number(&mut engine, 1, 4, 8.0);
+    engine.evaluate_all().unwrap();
+    assert_eq!(engine.evaluate_all().unwrap().computed_vertices, 0);
+
+    engine.mark_formula_dirty("Sheet1", 1, 2);
+    assert_eq!(engine.evaluate_all().unwrap().computed_vertices, 1, "C1");
+    assert_eq!(cycle_cells_1based(&engine), vec![(1, 1), (1, 2)]);
+
+    for (sheet, row, col) in [
+        ("Sheet1", 1, 4),
+        ("Sheet1", 9, 9),
+        ("Sheet1", 0, 1),
+        ("S", 1, 1),
+    ] {
+        engine.mark_formula_dirty(sheet, row, col);
+    }
+    assert_eq!(engine.evaluate_all().unwrap().computed_vertices, 0);
 }

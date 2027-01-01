@@ -1881,8 +1881,9 @@ pub trait FunctionProvider: Send + Sync {
     }
 }
 
-/// What a function asks the host about a cell beside its value: `CELL` asks how it looks, and a
-/// function that reads an object standing over cells (a PivotTable) asks for that object.
+/// What a calculation asks the host about a cell beside its value: `CELL` asks how it looks, a
+/// function that reads an object standing over cells (a PivotTable) asks for that object, and a
+/// loop that does not iterate asks for what its cells showed last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CellAsk {
     /// The number format code (`"0.00%"`, `"m/d/yyyy"`, `"$#,##0_);[Red]($#,##0)"`), as Excel
@@ -1897,6 +1898,9 @@ pub enum CellAsk {
     /// The object that stands over it or over any other cell of the rectangle to `last`, a row and
     /// a column. No answer is none.
     Object { last: (u32, u32) },
+    /// The result the host holds for its formula, from a calculation or a file. No answer is none:
+    /// the formula was just entered.
+    LastResult,
 }
 
 /// The host's answer to a [`CellAsk`].
@@ -1913,6 +1917,7 @@ pub enum CellAnswer {
     Alignment(CellAlignment),
     /// Whatever the host and its own functions agree on.
     Object(Arc<dyn Any + Send + Sync>),
+    LastResult(LiteralValue),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
