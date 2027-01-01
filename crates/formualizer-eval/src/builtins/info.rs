@@ -1400,6 +1400,12 @@ impl Function for TFn {
     }
 }
 
+/// The whole number `ISEVEN` and `ISODD` look at: cut toward zero, and 1e-10 short of the next one
+/// is the next one, in Excel.
+pub fn whole_for_parity(n: f64) -> i64 {
+    (n.abs() + 1e-10).trunc() as i64
+}
+
 /// ISEVEN(number) - Returns TRUE if number is even
 #[derive(Debug)]
 pub struct IsEvenFn;
@@ -1485,8 +1491,7 @@ impl Function for IsEvenFn {
                 )));
             }
         };
-        // Excel truncates to integer first
-        let n = n.trunc() as i64;
+        let n = whole_for_parity(n);
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(
             n % 2 == 0,
         )))
@@ -1578,7 +1583,7 @@ impl Function for IsOddFn {
                 )));
             }
         };
-        let n = n.trunc() as i64;
+        let n = whole_for_parity(n);
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Boolean(
             n % 2 != 0,
         )))

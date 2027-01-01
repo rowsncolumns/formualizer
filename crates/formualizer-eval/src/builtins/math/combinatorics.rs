@@ -82,8 +82,7 @@ impl Function for FactFn {
             other => coerce_num_for(&args[0], &other)?,
         };
 
-        // Excel truncates to integer
-        let n = n.trunc() as i64;
+        let n = crate::coercion::whole_count_from_zero(n) as i64;
 
         if n < 0 {
             return Ok(CalcValue::Scalar(

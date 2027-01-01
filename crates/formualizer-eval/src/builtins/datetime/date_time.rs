@@ -2,6 +2,7 @@
 
 use super::serial::{date_parts_to_serial_for, time_to_fraction};
 use crate::args::ArgSchema;
+use crate::coercion::whole_count;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
 use chrono::NaiveTime;
@@ -12,10 +13,13 @@ fn coerce_to_int(arg: &ArgumentHandle) -> Result<i32, ExcelError> {
     let v = arg.value()?.into_literal();
     match v {
         LiteralValue::Int(i) => Ok(i as i32),
-        LiteralValue::Number(f) => Ok(f.trunc() as i32),
-        LiteralValue::Text(s) => s.parse::<f64>().map(|f| f.trunc() as i32).map_err(|_| {
-            ExcelError::new_value().with_message("DATE/TIME argument is not a valid number")
-        }),
+        LiteralValue::Number(f) => Ok(whole_count(f) as i32),
+        LiteralValue::Text(s) => s
+            .parse::<f64>()
+            .map(|f| whole_count(f) as i32)
+            .map_err(|_| {
+                ExcelError::new_value().with_message("DATE/TIME argument is not a valid number")
+            }),
         LiteralValue::Boolean(b) => Ok(if b { 1 } else { 0 }),
         LiteralValue::Empty => Ok(0),
         LiteralValue::Error(e) => Err(e),

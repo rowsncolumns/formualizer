@@ -5,9 +5,12 @@
 //! ascending order.  Two calling conventions exist:
 //!
 //! **Vector form** – `LOOKUP(lookup_value, lookup_vector, [result_vector])`
-//!   Searches `lookup_vector` (a single row or column) and returns the
-//!   corresponding element from `result_vector`.  If `result_vector` is
-//!   omitted the match is returned from `lookup_vector` itself.
+//!   Searches `lookup_vector` and returns the corresponding element from
+//!   `result_vector`, a single row or column (`#N/A` for a block).  A
+//!   `lookup_vector` of several rows and columns is searched as an array is:
+//!   its first row when it is wider than tall, and else its first column.  If
+//!   `result_vector` is omitted the match is returned from `lookup_vector`
+//!   itself.
 //!
 //! **Array form** – `LOOKUP(lookup_value, array)`
 //!   When given a 2-D array with no result vector:
@@ -28,7 +31,9 @@ use formualizer_macros::func_caps;
 ///
 /// # Remarks
 /// - **Vector form** `LOOKUP(value, lookup_vec, result_vec)`: searches `lookup_vec`,
-///   returns corresponding position from `result_vec`.
+///   returns corresponding position from `result_vec`. Of a `lookup_vec` with several
+///   rows and columns it searches the first column, or the first row when it is wider
+///   than tall.
 /// - **Array form** `LOOKUP(value, array)`: if width > height searches first row
 ///   and returns from last row; otherwise searches first column and returns from
 ///   last column.
@@ -175,24 +180,14 @@ impl Function for LookupFn {
             None => None,
         };
         let (rows, cols) = lookup.dims();
-        // The vector form searches the one row or column it is given (a block row by row), the
-        // array form the first row of a block wider than tall and else its first column.
-        let across = if result.is_some() {
-            rows == 1
+        // Either form searches the first row of a block wider than tall, and else its first column.
+        let across = cols > rows;
+        if across {
+            lookup.read(ctx, 0, 0, 1, cols);
         } else {
-            cols > rows
-        };
-        let found = if result.is_some() && rows != 1 && cols != 1 {
-            lookup.read(ctx, 0, 0, rows, cols);
-            search(&Line::Values(&lookup.flat()), &lookup_value)?
-        } else {
-            if across {
-                lookup.read(ctx, 0, 0, 1, cols);
-            } else {
-                lookup.read(ctx, 0, 0, rows, 1);
-            }
-            lookup.search_first_line(across, &lookup_value, ctx)?
-        };
+            lookup.read(ctx, 0, 0, rows, 1);
+        }
+        let found = lookup.search_first_line(across, &lookup_value, ctx)?;
         let Some(at) = found else {
             return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
                 ExcelErrorKind::Na,
@@ -201,10 +196,10 @@ impl Function for LookupFn {
 
         Ok(CalcValue::Scalar(if let Some(result) = result {
             match result.dims() {
-                (1, _) => result.take(ctx, 0, at),
-                (_, 1) => result.take(ctx, at, 0),
+                (1, _) => result.take_along(ctx, 0, at),
+                (_, 1) => result.take_along(ctx, at, 0),
                 (_, 0) => LiteralValue::Empty,
-                (_, cols) => result.take(ctx, at / cols, at % cols),
+                _ => LiteralValue::Error(ExcelError::new_na()),
             }
         } else if across {
             lookup.take(ctx, rows - 1, at)
@@ -272,6 +267,15 @@ impl<'b> Cells<'b> {
         self.get(row, col)
     }
 
+    /// The value of a cell of a result vector; `#N/A` past the last of an array.
+    fn take_along(&self, ctx: &dyn FunctionContext<'b>, row: usize, col: usize) -> LiteralValue {
+        let (rows, cols) = self.dims();
+        if matches!(self, Self::Rows(_)) && (row >= rows || col >= cols) {
+            return LiteralValue::Error(ExcelError::new_na());
+        }
+        self.take(ctx, row, col)
+    }
+
     /// The value of a cell; a blank one past the last.
     fn get(&self, row: usize, col: usize) -> LiteralValue {
         match self {
@@ -282,15 +286,6 @@ impl<'b> Cells<'b> {
                 .cloned()
                 .unwrap_or(LiteralValue::Empty),
         }
-    }
-
-    /// Every cell, row by row.
-    fn flat(&self) -> Vec<LiteralValue> {
-        let (rows, cols) = self.dims();
-        (0..rows)
-            .flat_map(|r| (0..cols).map(move |c| (r, c)))
-            .map(|(r, c)| self.get(r, c))
-            .collect()
     }
 
     /// The position of `needle` in the first row, or in the first column.

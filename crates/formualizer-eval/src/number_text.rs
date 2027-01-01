@@ -240,17 +240,17 @@ pub(crate) fn read_date_time(
         if after.len() == rest.len() && !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
             return None;
         }
-        let date = read_date(after, today)
+        let date = read_date(after)
             .into_iter()
             .flatten()
-            .find(|(_, rest)| rest.is_empty())?
-            .0;
+            .filter(|(_, rest)| rest.is_empty())
+            .find_map(|(date, _)| date.serial(today))?;
         return Some(DateTimeText {
             date: Some(date),
             time,
         });
     }
-    read_date(text, today)
+    read_date(text)
         .into_iter()
         .flatten()
         .find_map(|(date, rest)| {
@@ -265,7 +265,7 @@ pub(crate) fn read_date_time(
                 time
             };
             Some(DateTimeText {
-                date: Some(date),
+                date: Some(date.serial(today)?),
                 time,
             })
         })
@@ -367,17 +367,40 @@ fn read_time(text: &str) -> Option<(f64, &str)> {
     ))
 }
 
-/// A date's serial and the text behind it.
-type ReadDate<'a> = Option<(f64, &'a str)>;
+/// A date as it is written.
+enum WrittenDate {
+    Full(f64),
+    /// A day without its year; `month_of` is the year it is the month of when this year has no
+    /// such day.
+    Yearless {
+        month: u32,
+        day: u32,
+        month_of: Option<i32>,
+    },
+}
+
+impl WrittenDate {
+    /// The date's serial, a date without its year being one of `today`'s year.
+    fn serial(&self, today: &dyn Fn() -> Option<chrono::NaiveDate>) -> Option<f64> {
+        match *self {
+            WrittenDate::Full(serial) => Some(serial),
+            WrittenDate::Yearless {
+                month,
+                day,
+                month_of,
+            } => serial_of(today()?.year(), month, day).or_else(|| serial_of(month_of?, month, 1)),
+        }
+    }
+}
+
+/// A date and the text behind it.
+type ReadDate<'a> = Option<(WrittenDate, &'a str)>;
 
 /// The readings of the date `text` starts with, the longest first (`5 Jan 12:30` reads as January
 /// 5 of the year 12 and as January 5).
-fn read_date<'a>(
-    text: &'a str,
-    today: &dyn Fn() -> Option<chrono::NaiveDate>,
-) -> [ReadDate<'a>; 2] {
+fn read_date(text: &str) -> [ReadDate<'_>; 2] {
     if text.starts_with(|c: char| c.is_ascii_alphabetic()) {
-        return read_month_first(text, today);
+        return read_month_first(text);
     }
     let (first, rest) = take_digits(text);
     if first.is_empty() {
@@ -386,7 +409,7 @@ fn read_date<'a>(
     let slash = after_separator(rest);
     let next = slash.unwrap_or(rest).trim_start_matches(' ');
     if next.starts_with(|c: char| c.is_ascii_alphabetic()) {
-        return read_day_month(first, next, today);
+        return read_day_month(first, next);
     }
     let reading = slash.and_then(|_| {
         let (second, rest) = take_digits(next);
@@ -394,29 +417,29 @@ fn read_date<'a>(
         match third {
             Some((third, rest)) if first.len() == 4 => {
                 // y-m-d
-                Some((serial(first, month_number(second)?, third)?, rest))
+                Some((
+                    WrittenDate::Full(serial(first, month_number(second)?, third)?),
+                    rest,
+                ))
             }
             // m/d/y
             Some((third, rest)) => Some((
-                serial_of(
+                WrittenDate::Full(serial_of(
                     expand_year(third)?,
                     month_number(first)?,
                     day_number(second)?,
-                )?,
+                )?),
                 rest,
             )),
             // m/d, or m/y
-            None => Some((month_and_number(month_number(first)?, second, today)?, rest)),
+            None => Some((month_and_number(month_number(first)?, second)?, rest)),
         }
     });
     [reading, None]
 }
 
 /// `Jan 5, 2026`, `Jan 5`, `Jan-26`, `Jan 2026`, `Jan5`
-fn read_month_first<'a>(
-    text: &'a str,
-    today: &dyn Fn() -> Option<chrono::NaiveDate>,
-) -> [ReadDate<'a>; 2] {
+fn read_month_first(text: &str) -> [ReadDate<'_>; 2] {
     let (word, rest) = take_word(text);
     let Some(month) = month_from_name(word) else {
         return [None, None];
@@ -433,20 +456,16 @@ fn read_month_first<'a>(
         .and_then(|rest| {
             let (year, rest) = take_digits(rest.trim_start_matches(' '));
             Some((
-                serial_of(expand_year(year)?, month, day_number(number)?)?,
+                WrittenDate::Full(serial_of(expand_year(year)?, month, day_number(number)?)?),
                 rest,
             ))
         });
-    let alone = month_and_number(month, number, today).map(|date| (date, rest));
+    let alone = month_and_number(month, number).map(|date| (date, rest));
     [with_year, alone]
 }
 
 /// `5 Jan 2026`, `5-Jan`, `5Jan26`; `text` starts with the month's name.
-fn read_day_month<'a>(
-    day: &str,
-    text: &'a str,
-    today: &dyn Fn() -> Option<chrono::NaiveDate>,
-) -> [ReadDate<'a>; 2] {
+fn read_day_month<'a>(day: &str, text: &'a str) -> [ReadDate<'a>; 2] {
     let (word, rest) = take_word(text);
     let (Some(month), Some(day)) = (month_from_name(word), day_number(day)) else {
         return [None, None];
@@ -458,11 +477,13 @@ fn read_day_month<'a>(
     );
     let with_year = expand_year(year)
         .and_then(|year| serial_of(year, month, day))
-        .map(|date| (date, after_year));
-    let alone = today()
-        .and_then(|today| serial_of(today.year(), month, day))
-        .map(|date| (date, rest));
-    [with_year, alone]
+        .map(|date| (WrittenDate::Full(date), after_year));
+    let alone = WrittenDate::Yearless {
+        month,
+        day,
+        month_of: None,
+    };
+    [with_year, Some((alone, rest))]
 }
 
 /// What follows a `/` or a `-`, with or without spaces around it.
@@ -472,17 +493,18 @@ fn after_separator(text: &str) -> Option<&str> {
 
 /// A month with one number: the day of this year when the month has that day, else the first of
 /// the month in that year (`1/31` is January 31 and `1/32` January 1932).
-fn month_and_number(
-    month: u32,
-    number: &str,
-    today: &dyn Fn() -> Option<chrono::NaiveDate>,
-) -> Option<f64> {
-    if number.len() == 4 {
-        return serial_of(expand_year(number)?, month, 1);
-    }
-    let day = day_number(number)?;
-    let this_year = today()?.year();
-    serial_of(this_year, month, day).or_else(|| serial_of(expand_year(number)?, month, 1))
+fn month_and_number(month: u32, number: &str) -> Option<WrittenDate> {
+    const A_LEAP_YEAR: i32 = 2000;
+    let day = day_number(number).filter(|&day| serial_of(A_LEAP_YEAR, month, day).is_some());
+    let year = expand_year(number);
+    Some(match day {
+        Some(day) => WrittenDate::Yearless {
+            month,
+            day,
+            month_of: year,
+        },
+        None => WrittenDate::Full(serial_of(year?, month, 1)?),
+    })
 }
 
 /// One or two digits.

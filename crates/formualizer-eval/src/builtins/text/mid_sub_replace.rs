@@ -1,4 +1,4 @@
-use super::super::utils::{ARG_ANY_ONE, whole_number_for};
+use super::super::utils::{ARG_ANY_ONE, whole_count_for, whole_number_for};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -180,7 +180,7 @@ impl Function for SubstituteFn {
         }
         if args.len() == 4 {
             let which = scalar_like_value(&args[3])?;
-            let instance = whole_number_for(&args[3], &which)?;
+            let instance = whole_count_for(&args[3], &which)?;
             // Excel takes no logical here.
             if instance <= 0 || matches!(which, LiteralValue::Boolean(_)) {
                 return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
@@ -279,8 +279,8 @@ impl Function for ReplaceFn {
             )));
         }
         let text = to_text(&args[0])?;
-        let start = whole_number_for(&args[1], &scalar_like_value(&args[1])?)?;
-        let num = whole_number_for(&args[2], &scalar_like_value(&args[2])?)?;
+        let start = whole_count_for(&args[1], &scalar_like_value(&args[1])?)?;
+        let num = whole_count_for(&args[2], &scalar_like_value(&args[2])?)?;
         let new = to_text(&args[3])?;
         if start < 1 || num < 0 {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(

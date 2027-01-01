@@ -1,5 +1,6 @@
 //! WEEKDAY, WEEKNUM, DATEDIF, NETWORKDAYS, WORKDAY functions
 
+use super::date_parts::coerce_to_day;
 use super::serial::{date_to_serial, serial_to_date};
 use crate::args::ArgSchema;
 use crate::builtins::utils::given;
@@ -104,15 +105,9 @@ impl Function for WeekdayFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<CalcValue<'b>, ExcelError> {
-        let serial = coerce_to_serial(&args[0])?;
-        let serial_int = serial.trunc() as i64;
-        if serial_int < 0 {
-            return Ok(CalcValue::Scalar(
-                LiteralValue::Error(ExcelError::new_num()),
-            ));
-        }
+        let serial_int = coerce_to_day(&args[0])? as i64;
         let return_type = if args.len() > 1 {
-            coerce_to_int(&args[1])?
+            crate::builtins::utils::whole_count_arg(&args[1])?
         } else {
             1
         };
@@ -378,14 +373,15 @@ impl Function for DatedifFn {
             }
         };
 
-        if start_serial > end_serial {
+        let (start_day, end_day) = (coerce_to_day(&args[0])?, coerce_to_day(&args[1])?);
+        if start_serial.floor() > end_serial.floor() {
             return Ok(CalcValue::Scalar(
                 LiteralValue::Error(ExcelError::new_num()),
             ));
         }
 
-        let start_date = serial_to_date(start_serial)?;
-        let end_date = serial_to_date(end_serial)?;
+        let start_date = serial_to_date(start_day)?;
+        let end_date = serial_to_date(end_day)?;
 
         let result = match unit.as_str() {
             "Y" => {

@@ -87,10 +87,12 @@ fn text_reads_as_the_number_date_or_time_excel_reads() {
 #[test]
 fn a_date_without_its_year_needs_todays() {
     let read = |text| read_date_time(text, &|| None);
-    for text in ["1/2", "Jan 2", "2-Jan", "Jan 32", "12:30 Jan 5"] {
+    for text in ["1/2", "Jan 2", "2-Jan", "Feb 29", "12:30 Jan 5"] {
         assert_eq!(read(text), None, "{text}");
     }
-    for text in ["1/2/2026", "Jan 2026", "1/2026", "2-Jan-26", "12:30"] {
+    for text in [
+        "1/2/2026", "Jan 2026", "1/2026", "2-Jan-26", "Jan 32", "12:30",
+    ] {
         assert!(read(text).is_some(), "{text}");
     }
 }

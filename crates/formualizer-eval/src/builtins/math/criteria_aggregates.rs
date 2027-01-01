@@ -577,109 +577,41 @@ fn eval_if_family<'a, 'b>(
                         (crate::args::CriteriaPredicate::Le(n), Some(nc)) => {
                             cmp::lt_eq(nc.as_ref(), &Float64Array::new_scalar(*n)).unwrap()
                         }
-                        (crate::args::CriteriaPredicate::Eq(v), nc) => {
-                            match v {
-                                LiteralValue::Number(x) => {
-                                    let nx = *x;
-                                    if let Some(nc) = nc {
-                                        let m0 =
-                                            cmp::eq(nc.as_ref(), &Float64Array::new_scalar(nx))
-                                                .unwrap();
-                                        if m0.null_count() == 0 {
-                                            m0
-                                        } else {
-                                            // Fill nulls using per-cell matching so numeric text ("1") can still match
-                                            // a numeric criterion (blanks never do).
-                                            let view = crit_specs[j].0.as_ref().unwrap();
-                                            let mut bb =
-                                                arrow_array::builder::BooleanBuilder::with_capacity(
-                                                    row_len,
-                                                );
-                                            for i in 0..row_len {
-                                                if m0.is_valid(i) {
-                                                    bb.append_value(m0.value(i));
-                                                } else {
-                                                    bb.append_value(criteria_match(
-                                                        pred,
-                                                        &view.get_cell(row_start + i, c),
-                                                    ));
-                                                }
-                                            }
-                                            bb.finish()
-                                        }
-                                    } else {
-                                        // If the criteria range has no numeric fast-path column (e.g. text column
-                                        // or mixed types), fall back to per-cell matching so numeric criteria can
-                                        // still match blanks / numeric text values (Excel semantics).
-                                        let mut bb =
-                                            arrow_array::builder::BooleanBuilder::with_capacity(
-                                                row_len,
-                                            );
-                                        let view = crit_specs[j].0.as_ref().unwrap();
-                                        for i in 0..row_len {
-                                            bb.append_value(criteria_match(
-                                                pred,
-                                                &view.get_cell(row_start + i, c),
-                                            ));
-                                        }
-                                        bb.finish()
-                                    }
+                        (
+                            crate::args::CriteriaPredicate::Eq(_)
+                            | crate::args::CriteriaPredicate::EqYearless { .. },
+                            nc,
+                        ) => {
+                            let number = match pred {
+                                crate::args::CriteriaPredicate::Eq(LiteralValue::Number(n)) => {
+                                    Some(*n)
                                 }
-                                LiteralValue::Int(x) => {
-                                    let nx = *x as f64;
-                                    if let Some(nc) = nc {
-                                        let m0 =
-                                            cmp::eq(nc.as_ref(), &Float64Array::new_scalar(nx))
-                                                .unwrap();
-                                        if m0.null_count() == 0 {
-                                            m0
-                                        } else {
-                                            let view = crit_specs[j].0.as_ref().unwrap();
-                                            let mut bb =
-                                                arrow_array::builder::BooleanBuilder::with_capacity(
-                                                    row_len,
-                                                );
-                                            for i in 0..row_len {
-                                                if m0.is_valid(i) {
-                                                    bb.append_value(m0.value(i));
-                                                } else {
-                                                    bb.append_value(criteria_match(
-                                                        pred,
-                                                        &view.get_cell(row_start + i, c),
-                                                    ));
-                                                }
-                                            }
-                                            bb.finish()
-                                        }
-                                    } else {
-                                        let mut bb =
-                                            arrow_array::builder::BooleanBuilder::with_capacity(
-                                                row_len,
-                                            );
-                                        let view = crit_specs[j].0.as_ref().unwrap();
-                                        for i in 0..row_len {
-                                            bb.append_value(criteria_match(
-                                                pred,
-                                                &view.get_cell(row_start + i, c),
-                                            ));
-                                        }
-                                        bb.finish()
-                                    }
+                                crate::args::CriteriaPredicate::Eq(LiteralValue::Int(n)) => {
+                                    Some(*n as f64)
                                 }
-                                _ => {
-                                    // Use fallback for text and other types to ensure Excel parity (e.g. blank matching)
-                                    let mut bb =
-                                        arrow_array::builder::BooleanBuilder::with_capacity(
-                                            row_len,
-                                        );
+                                crate::args::CriteriaPredicate::EqYearless { serial, .. } => {
+                                    Some(*serial)
+                                }
+                                _ => None,
+                            };
+                            let held = number.zip(nc).map(|(n, nc)| {
+                                cmp::eq(nc.as_ref(), &Float64Array::new_scalar(n)).unwrap()
+                            });
+                            match held {
+                                Some(held) if held.null_count() == 0 => held,
+                                // The cells that hold no number are matched one by one: a text may
+                                // read as the number ("1"), and a blank equals no number but "".
+                                held => {
                                     let view = crit_specs[j].0.as_ref().unwrap();
-                                    for i in 0..row_len {
-                                        bb.append_value(criteria_match(
-                                            pred,
-                                            &view.get_cell(row_start + i, c),
-                                        ));
-                                    }
-                                    bb.finish()
+                                    (0..row_len)
+                                        .map(|i| match &held {
+                                            Some(held) if held.is_valid(i) => Some(held.value(i)),
+                                            _ => Some(criteria_match(
+                                                pred,
+                                                &view.get_cell(row_start + i, c),
+                                            )),
+                                        })
+                                        .collect()
                                 }
                             }
                         }

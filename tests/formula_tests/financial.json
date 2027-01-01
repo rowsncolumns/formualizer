@@ -90,15 +90,15 @@
     },
     {
       "formula": "=DDB(10000,1000,5,1.9)",
-      "result": 4000.0,
+      "result": 2525.7834699574214,
       "result_type": "float",
-      "description": "DDB fractional period truncated to integer"
+      "description": "DDB takes the book value at a fraction of a period"
     },
     {
       "formula": "=DDB(10000,1000,5,2.5)",
-      "result": 2400.0,
+      "result": 1859.0320061795603,
       "result_type": "float",
-      "description": "DDB fractional period 2.5 treated as period 2"
+      "description": "DDB in the middle of a period"
     },
     {
       "formula": "=DDB(10000,1000,5,1,1.5)",
@@ -126,15 +126,15 @@
     },
     {
       "formula": "=DDB(10000,1000,5,0.5)",
-      "result": "#NUM!",
+      "result": 4000.0,
       "result_type": "error",
-      "description": "DDB sub-unit fractional period truncates to zero and returns NUM error"
+      "description": "DDB before the first period is that of the first"
     },
     {
       "formula": "=DDB(10000,1000,5,5.9)",
-      "result": 296.0,
+      "result": "#NUM!",
       "result_type": "float",
-      "description": "DDB period 5.9 truncates to 5 (within life) and returns period 5 result"
+      "description": "DDB past the life returns NUM error"
     },
     {
       "formula": "=IRR({-1000, 400, 400, 400, 400})",

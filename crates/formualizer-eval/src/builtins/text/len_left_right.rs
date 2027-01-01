@@ -1,4 +1,4 @@
-use super::super::utils::{ARG_ANY_ONE, whole_number_for};
+use super::super::utils::{ARG_ANY_ONE, whole_count_from_zero_for};
 use crate::args::ArgSchema;
 use crate::function::Function;
 use crate::traits::{ArgumentHandle, FunctionContext};
@@ -168,7 +168,7 @@ impl Function for LeftFn {
             other => other.to_string(),
         };
         let n: i64 = if args.len() == 2 {
-            whole_number_for(&args[1], &scalar_like_value(&args[1])?)?
+            whole_count_from_zero_for(&args[1], &scalar_like_value(&args[1])?)?
         } else {
             1
         };
@@ -263,7 +263,7 @@ impl Function for RightFn {
             other => other.to_string(),
         };
         let n: i64 = if args.len() == 2 {
-            whole_number_for(&args[1], &scalar_like_value(&args[1])?)?
+            whole_count_from_zero_for(&args[1], &scalar_like_value(&args[1])?)?
         } else {
             1
         };

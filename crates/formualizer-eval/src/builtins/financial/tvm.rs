@@ -139,7 +139,7 @@ impl Function for PmtFn {
             0.0
         };
         let pmt_type = if args.len() > 4 {
-            coerce_num(&args[4])? as i32
+            i32::from(coerce_num(&args[4])? != 0.0)
         } else {
             0
         };
@@ -250,7 +250,7 @@ impl Function for PvFn {
             0.0
         };
         let pmt_type = if args.len() > 4 {
-            coerce_num(&args[4])? as i32
+            i32::from(coerce_num(&args[4])? != 0.0)
         } else {
             0
         };
@@ -347,7 +347,7 @@ impl Function for FvFn {
             0.0
         };
         let pmt_type = if args.len() > 4 {
-            coerce_num(&args[4])? as i32
+            i32::from(coerce_num(&args[4])? != 0.0)
         } else {
             0
         };
@@ -548,7 +548,7 @@ impl Function for NperFn {
             0.0
         };
         let pmt_type = if args.len() > 4 {
-            coerce_num(&args[4])? as i32
+            i32::from(coerce_num(&args[4])? != 0.0)
         } else {
             0
         };
@@ -658,7 +658,7 @@ impl Function for RateFn {
             0.0
         };
         let pmt_type = if args.len() > 4 {
-            coerce_num(&args[4])? as i32
+            i32::from(coerce_num(&args[4])? != 0.0)
         } else {
             0
         };
@@ -691,8 +691,11 @@ impl Function for RateFn {
 
             // Derivative
             let factor_prime = nper * (1.0 + rate).powf(nper - 1.0);
-            let df = pv * factor_prime
-                + pmt * type_adj * (factor_prime / rate - (factor - 1.0) / (rate * rate));
+            let annuity = (factor - 1.0) / rate;
+            let mut df = pv * factor_prime + pmt * type_adj * (factor_prime - annuity) / rate;
+            if pmt_type != 0 {
+                df += pmt * annuity;
+            }
 
             if df.abs() < 1e-20 {
                 break;
@@ -849,7 +852,7 @@ impl Function for IpmtFn {
             0.0
         };
         let pmt_type = if args.len() > 5 {
-            coerce_num(&args[5])? as i32
+            i32::from(coerce_num(&args[5])? != 0.0)
         } else {
             0
         };
@@ -947,7 +950,7 @@ impl Function for PpmtFn {
             0.0
         };
         let pmt_type = if args.len() > 5 {
-            coerce_num(&args[5])? as i32
+            i32::from(coerce_num(&args[5])? != 0.0)
         } else {
             0
         };

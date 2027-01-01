@@ -200,7 +200,7 @@ pub fn parse_number_value(
     Some(value)
 }
 
-fn parse_date_time_text_lazy(
+pub(crate) fn parse_date_time_text_lazy(
     text: &str,
     today: &dyn Fn() -> Option<chrono::NaiveDate>,
 ) -> Option<f64> {
@@ -233,10 +233,67 @@ pub fn to_logical(value: &LiteralValue) -> Result<bool, ExcelError> {
 /// full binary expansion (`0.1+0.2` compares equal to `0.3`, `1.005` rounds to
 /// `1.01`). Returns the nearest double to the 15-digit decimal.
 pub fn to_excel_precision(n: f64) -> f64 {
-    if n == 0.0 || !n.is_finite() {
+    if !n.is_finite() || (n == n.trunc() && n.abs() < 1e15) {
         return n;
     }
     format!("{n:.14e}").parse().unwrap_or(n)
+}
+
+/// `n`, or the whole number it is at 15 significant digits: `0.29*100` is a bit below 29 as a
+/// double, and 29 to `INT`. Past 15 digits a number is never taken for a whole one beside it.
+pub fn whole_as_shown(n: f64) -> f64 {
+    let whole = n.round();
+    // The 15th digit of a number is never further from it than 5e-15 of its size.
+    if n == whole || (n - whole).abs() > 1e-14 * whole.abs() || to_excel_precision(n) != whole {
+        n
+    } else {
+        whole
+    }
+}
+
+/// `n` as Excel has it before it cuts a fraction off or rounds it up (`TRUNC`, `FLOOR`, `CEILING`):
+/// at 15 significant digits. Short of 1e15 that moves a number only onto a whole one.
+pub fn rounded_before_cut(n: f64) -> f64 {
+    if n.abs() < 1e15 {
+        whole_as_shown(n)
+    } else {
+        to_excel_precision(n)
+    }
+}
+
+/// How far below a whole number a count or a position may fall and still be it, in Excel.
+const COUNT_MARGIN: f64 = 1.0 / 4_194_304.0;
+
+/// The whole number Excel reads where a function takes a count or a position
+/// (`VLOOKUP`, `DATE`, `SEQUENCE`, `CHAR` …): the one below it, except that a number within 2^-22 of the
+/// next one is the next one. `MID`, `REPT`, `CHOOSE` and others cut the number as it is.
+pub fn whole_count(n: f64) -> f64 {
+    (n + COUNT_MARGIN).floor()
+}
+
+/// [`whole_count`] for the functions that refuse every number below 0, a hair below it too
+/// (`LEFT`, `RIGHT`, `INDEX`, `FACT`).
+pub fn whole_count_from_zero(n: f64) -> f64 {
+    if n < 0.0 { -1.0 } else { whole_count(n) }
+}
+
+/// The number of digits `ROUND`, `FIXED` and `DOLLAR` round to: cut toward zero, with the margin of
+/// [`whole_count`] on either side.
+pub fn whole_digits(n: f64) -> f64 {
+    whole_count(n.abs()).copysign(n)
+}
+
+/// The day of a date and time for the functions that take a date apart (`DAY`, `WEEKDAY`,
+/// `DATEDIF` …): Excel rounds to the nearest second first, so half a second before midnight is the
+/// next day.
+pub fn day_of(serial: f64) -> f64 {
+    const SECONDS: f64 = 86_400.0;
+    let day = serial.floor();
+    if (serial - day) * SECONDS >= SECONDS - 0.5 {
+        day + 1.0
+    } else {
+        day
+    }
 }
 
 /// A number as Excel spells it in text (`&`, `LEN`, `TEXT` coercions): see

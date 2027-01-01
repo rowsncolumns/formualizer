@@ -24,7 +24,7 @@ fn start_of(
 ) -> Result<Option<usize>, ExcelError> {
     match start_num {
         Some(v) => {
-            let n = coerce_num_in(ctx, v)?.trunc() as i64;
+            let n = crate::coercion::whole_count(coerce_num_in(ctx, v)?) as i64;
             if n < 1 {
                 Ok(None)
             } else {

@@ -107,20 +107,21 @@ fn if_and_not_read_the_text_true_typed_or_in_a_cell() {
 
 #[test]
 fn ceiling_floor_families_round_the_fifteen_digit_quotient() {
-    assert_number("=CEILING(-0.3,0.1)", -0.3);
-    assert_number("=CEILING(0.3,0.1)", 0.3);
+    // 3 times 0.1 as it comes out in a double, which is what Excel holds.
+    assert_number("=CEILING(-0.3,0.1)", -0.30000000000000004);
+    assert_number("=CEILING(0.3,0.1)", 0.30000000000000004);
     assert_number("=CEILING(1.5,0.1)", 1.5);
     assert_number("=CEILING(0.234,0.01)", 0.24);
-    assert_number("=CEILING(-0.3,-0.1)", -0.3);
-    assert_number("=FLOOR(0.3,0.1)", 0.3);
-    assert_number("=FLOOR(-0.3,0.1)", -0.3);
-    assert_number("=CEILING.MATH(0.3,0.1)", 0.3);
-    assert_number("=CEILING.MATH(-0.3,0.1)", -0.3);
-    assert_number("=CEILING.MATH(-0.3,0.1,1)", -0.3);
-    assert_number("=FLOOR.MATH(0.3,0.1)", 0.3);
-    assert_number("=FLOOR.MATH(-0.3,0.1,1)", -0.3);
-    assert_number("=CEILING.PRECISE(0.3,0.1)", 0.3);
-    assert_number("=FLOOR.PRECISE(-0.3,0.1)", -0.3);
+    assert_number("=CEILING(-0.3,-0.1)", -0.30000000000000004);
+    assert_number("=FLOOR(0.3,0.1)", 0.30000000000000004);
+    assert_number("=FLOOR(-0.3,0.1)", -0.30000000000000004);
+    assert_number("=CEILING.MATH(0.3,0.1)", 0.30000000000000004);
+    assert_number("=CEILING.MATH(-0.3,0.1)", -0.30000000000000004);
+    assert_number("=CEILING.MATH(-0.3,0.1,1)", -0.30000000000000004);
+    assert_number("=FLOOR.MATH(0.3,0.1)", 0.30000000000000004);
+    assert_number("=FLOOR.MATH(-0.3,0.1,1)", -0.30000000000000004);
+    assert_number("=CEILING.PRECISE(0.3,0.1)", 0.30000000000000004);
+    assert_number("=FLOOR.PRECISE(-0.3,0.1)", -0.30000000000000004);
     // Three arguments (mode) are accepted by the schema.
     assert_number("=CEILING.MATH(-5.5,2,-1)", -6.0);
     assert_number("=FLOOR.MATH(-5.5,2,1)", -4.0);
@@ -133,7 +134,7 @@ fn floor_sign_rules_match_excel() {
     assert_number("=FLOOR(-2.5,-2)", -2.0);
     assert_number("=FLOOR(-2.5,2)", -4.0);
     assert_number("=FLOOR(2.5,2)", 2.0);
-    assert_number("=FLOOR(-0.3,-0.1)", -0.3);
+    assert_number("=FLOOR(-0.3,-0.1)", -0.30000000000000004);
 }
 
 #[test]

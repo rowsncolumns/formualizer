@@ -15,6 +15,10 @@
 //!   timelines of days, months, quarters and years with points missing and doubled, and histories
 //!   with and without a season. A share of some 13,900 asked, of those answered alike: which season
 //!   a history has when none is named is not always Excel's here.
+//! - `almost_whole_numbers_answer_as_excel.tsv`: `INT(4.35*100)` and every function that takes a
+//!   whole number, over numbers a hair beside one, and the parts of a date a moment before midnight.
+//!   A share of some 3,900 asked, of those answered alike. Most read no cell; the others read
+//!   [`some_numbers`].
 //!
 //! Four more hold the cells they read as well, those of a sheet `D`, and every cell an answer
 //! fills (see [`assert_grids_as_excel`]):
@@ -69,6 +73,28 @@ fn keys_of_every_type() -> Vec<(u32, u32, LiteralValue)> {
     ]
 }
 
+/// D1:D12, and twice as much beside them.
+fn some_numbers() -> impl Iterator<Item = (u32, u32, LiteralValue)> {
+    let numbers = [
+        5.0,
+        -5.0,
+        0.05,
+        1.5,
+        46024.0,
+        9.0,
+        1234.0,
+        123.0,
+        1.0416666666666667,
+        11689.0,
+        7.0,
+        3.0,
+    ];
+    (1..).zip(numbers).flat_map(|(row, number)| {
+        [(4, number), (5, number * 2.0)]
+            .map(|(column, number)| (row, column, LiteralValue::Number(number)))
+    })
+}
+
 /// The formula a line of a table asks.
 fn asked(question: &str) -> String {
     match question.strip_prefix("each: ") {
@@ -85,7 +111,7 @@ fn assert_answers_as_excel(table: &str, near: fn(f64) -> f64) {
         .map(|line| line.split_once('\t').expect("a formula and its answer"))
         .collect();
     let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
-    for (row, column, value) in keys_of_every_type() {
+    for (row, column, value) in keys_of_every_type().into_iter().chain(some_numbers()) {
         engine.set_cell_value("Sheet1", row, column, value).unwrap();
     }
     for (row, (formula, _)) in (1..).zip(&rows) {
@@ -239,4 +265,13 @@ fn forecasts_over_every_kind_of_history() {
     // Excel's quantile of the normal distribution, in `FORECAST.ETS.CONFINT`, is right to about this.
     let near = |excel: f64| 1e-7 * excel.abs().max(1e-6);
     assert_answers_as_excel(include_str!("forecasts_answer_as_excel.tsv"), near);
+}
+
+#[test]
+fn numbers_a_hair_beside_a_whole_one() {
+    let near = |excel: f64| 5e-15 * excel.abs();
+    assert_answers_as_excel(
+        include_str!("almost_whole_numbers_answer_as_excel.tsv"),
+        near,
+    );
 }

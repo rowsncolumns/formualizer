@@ -2048,8 +2048,9 @@ impl Function for SequenceFn {
         // Extract numbers (allow float but coerce to i64 for dimensions)
         let num = |a: &ArgumentHandle| coerce_num_for(a, &a.value()?.into_literal());
         let or_one = |at: usize| given(args, at).map_or(Ok(1.0), num);
-        let rows = or_one(0)? as i64;
-        let cols = or_one(1)? as i64;
+        let count = |at: usize| or_one(at).map(|n| crate::coercion::whole_count(n) as i64);
+        let rows = count(0)?;
+        let cols = count(1)?;
         let start = or_one(2)?;
         let step = or_one(3)?;
         // Excel: a zero-sized SEQUENCE is an empty array (#CALC!); negative dims are #VALUE!.

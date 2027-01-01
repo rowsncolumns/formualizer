@@ -1,5 +1,5 @@
 use crate::args::{ArgSchema, CoercionPolicy, ShapeKind};
-use crate::builtins::utils::{logical_arg, whole_number_arg};
+use crate::builtins::utils::{logical_arg, whole_count_from_zero_for, whole_number_arg};
 use crate::function::{FnCaps, Function};
 use crate::traits::{ArgumentHandle, FunctionContext};
 use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
@@ -57,6 +57,11 @@ fn arg_byref_array() -> Vec<ArgSchema> {
     ]
 }
 
+/// The row, the column or the area of `INDEX`.
+fn index_number(arg: &ArgumentHandle<'_, '_>) -> Result<i64, ExcelError> {
+    whole_count_from_zero_for(arg, &arg.value()?.into_literal())
+}
+
 /// `INDEX`'s optional `area_num` (1-based, default 1) as an index into `areas`: `#REF!` when
 /// out of range, `#VALUE!` when not numeric.
 fn index_area<'a>(
@@ -66,7 +71,7 @@ fn index_area<'a>(
     let area_num = match area_arg {
         None => 1,
         Some(a) if is_skipped_arg(a) => 1,
-        Some(a) => whole_number_arg(a)?,
+        Some(a) => index_number(a)?,
     };
     if area_num < 1 || area_num as usize > areas.len() {
         return Err(ExcelError::new(ExcelErrorKind::Ref));
@@ -288,7 +293,7 @@ impl Function for IndexFn {
         let position = if is_skipped_arg(&args[1]) {
             0
         } else {
-            match whole_number_arg(&args[1]) {
+            match index_number(&args[1]) {
                 Ok(n) => n,
                 Err(e) => return Some(Err(e)),
             }
@@ -297,7 +302,7 @@ impl Function for IndexFn {
             Some(if is_skipped_arg(&args[2]) {
                 0
             } else {
-                match whole_number_arg(&args[2]) {
+                match index_number(&args[2]) {
                     Ok(n) => n,
                     Err(e) => return Some(Err(e)),
                 }
@@ -436,7 +441,7 @@ impl Function for IndexFn {
             if let Some(area_arg) = args.get(3)
                 && !is_skipped_arg(area_arg)
             {
-                let area_num = whole_number_arg(area_arg)?;
+                let area_num = index_number(area_arg)?;
                 if area_num != 1 {
                     return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                         ExcelError::new(ExcelErrorKind::Ref),
@@ -452,14 +457,14 @@ impl Function for IndexFn {
             // A skipped slot is 0, the whole column or row, as on the reference path.
             let index = match &args[1] {
                 skipped if is_skipped_arg(skipped) => 0,
-                given => whole_number_arg(given)?,
+                given => index_number(given)?,
             };
 
             // Optional explicit column_num (third argument).
             let explicit_col = if args.len() >= 3 {
                 Some(match &args[2] {
                     skipped if is_skipped_arg(skipped) => 0,
-                    given => whole_number_arg(given)?,
+                    given => index_number(given)?,
                 })
             } else {
                 None
@@ -933,7 +938,8 @@ pub struct IndirectFn;
 /// - `a1_style` defaults to `TRUE` (A1 style parsing).
 /// - `a1_style=FALSE` parses R1C1 text: `R2C1` is absolute, `R[1]C[-1]` is relative to the
 ///   evaluating cell, `R2` / `C3` are a whole row / column, and `Sheet2!R1C1:R3C2` is a range.
-/// - Invalid or unresolved references return `#REF!`.
+/// - Invalid or unresolved references return `#REF!`, and so does a number, a logical or a blank cell.
+/// - An error in an argument is the answer, the first argument's before the second's.
 /// - The function is volatile because target references can change without direct dependency links.
 ///
 /// # Examples
@@ -1004,7 +1010,12 @@ impl Function for IndirectFn {
         let ref_text = match args[0].value() {
             Ok(cv) => match cv.into_literal() {
                 LiteralValue::Text(s) => s.to_string(),
-                _ => return Some(Err(ExcelError::new(ExcelErrorKind::Value))),
+                LiteralValue::Error(e) => return Some(Err(e)),
+                LiteralValue::Array(_) => {
+                    return Some(Err(ExcelError::new(ExcelErrorKind::Value)));
+                }
+                // A number, a logical or a blank cell names no cell.
+                _ => return Some(Err(ExcelError::new(ExcelErrorKind::Ref))),
             },
             Err(e) => return Some(Err(e)),
         };

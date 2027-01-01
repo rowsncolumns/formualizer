@@ -183,6 +183,53 @@ pub(crate) fn percentile_exc(nums: &mut [f64], p: f64) -> Result<f64, ExcelError
     Ok(lo_v + (hi_v - lo_v) * frac)
 }
 
+/// Where a number stands among others, for the ranks. Two numbers are equal when they are the same
+/// to the last bit, as in Excel: `RANK.EQ(0.1+0.2,A1:A3)` over a 0.3 is `#N/A`.
+struct Standing {
+    /// How many of the numbers come before it.
+    ahead: usize,
+    equal: usize,
+}
+
+impl Standing {
+    /// The number, the cells it is ranked in and the order, which is descending at 0 or left out.
+    fn of(args: &[ArgumentHandle]) -> Result<Self, ExcelError> {
+        let none = Standing { ahead: 0, equal: 0 };
+        let [number, among, order @ ..] = args else {
+            return Ok(none);
+        };
+        let Ok(number) = coerce_num_for(number, &scalar_like_value(number)?) else {
+            return Ok(none);
+        };
+        let ascending = match order.first() {
+            Some(order) => logical_arg(order)?,
+            None => false,
+        };
+        let among = collect_numeric_stats(std::slice::from_ref(among))?;
+        Ok(among.iter().fold(none, |standing, &other| Standing {
+            ahead: standing.ahead
+                + usize::from(if ascending {
+                    other < number
+                } else {
+                    other > number
+                }),
+            equal: standing.equal + usize::from(other == number),
+        }))
+    }
+
+    /// `#N/A` for a number that is not among them.
+    fn answer<'b>(
+        &self,
+        rank: impl Fn(&Self) -> f64,
+    ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+        Ok(crate::traits::CalcValue::Scalar(if self.equal == 0 {
+            LiteralValue::Error(ExcelError::new_na())
+        } else {
+            LiteralValue::Number(rank(self))
+        }))
+    }
+}
+
 /// Returns the rank position of a number within a data set, with ties sharing the same rank.
 ///
 /// `RANK.EQ` defaults to descending order (largest value is rank 1), and can switch to ascending
@@ -192,7 +239,8 @@ pub(crate) fn percentile_exc(nums: &mut [f64], p: f64) -> Result<f64, ExcelError
 /// - Omitting `order`, or setting `order` to `0`, ranks values in descending order.
 /// - Any non-zero `order` ranks values in ascending order.
 /// - Tied values receive the same rank (the first matching position in the sorted list).
-/// - Returns `#N/A` if `number` is not found in `ref`.
+/// - Returns `#N/A` if `number` is not found in `ref`: a number that differs in its last bit is another
+///   number.
 ///
 /// # Examples
 ///
@@ -257,45 +305,7 @@ impl Function for RankEqFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        if args.len() < 2 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-        let target = match coerce_num_for(&args[0], &args[0].value()?.into_literal()) {
-            Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_na(),
-                )));
-            }
-        };
-        // optional order arg at end if 3 args
-        let ascending = args.len() >= 3 && logical_arg(&args[2])?;
-        let nums = collect_numeric_stats(&args[1..2])?; // only one ref range per Excel spec
-        if nums.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-        let mut sorted = nums; // copy
-        if !ascending {
-            // descending
-            sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
-        } else {
-            // ascending
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        }
-        for (i, &v) in sorted.iter().enumerate() {
-            if (v - target).abs() < 1e-12 {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
-                    (i + 1) as f64,
-                )));
-            }
-        }
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-            ExcelError::new_na(),
-        )))
+        Standing::of(args)?.answer(|standing| (standing.ahead + 1) as f64)
     }
 }
 
@@ -369,46 +379,8 @@ impl Function for RankAvgFn {
         args: &'c [ArgumentHandle<'a, 'b>],
         _ctx: &dyn FunctionContext<'b>,
     ) -> Result<crate::traits::CalcValue<'b>, ExcelError> {
-        if args.len() < 2 {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-        let t0 = scalar_like_value(&args[0])?;
-        let target = match coerce_num_for(&args[0], &t0) {
-            Ok(n) => n,
-            Err(_) => {
-                return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                    ExcelError::new_na(),
-                )));
-            }
-        };
-        let ascending = args.len() >= 3 && logical_arg(&args[2])?;
-        let nums = collect_numeric_stats(&args[1..2])?;
-        if nums.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-        let mut sorted = nums;
-        if !ascending {
-            sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
-        } else {
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        }
-        let mut positions = Vec::new();
-        for (i, &v) in sorted.iter().enumerate() {
-            if (v - target).abs() < 1e-12 {
-                positions.push(i + 1);
-            }
-        }
-        if positions.is_empty() {
-            return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
-                ExcelError::new_na(),
-            )));
-        }
-        let avg = positions.iter().copied().sum::<usize>() as f64 / positions.len() as f64;
-        Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(avg)))
+        Standing::of(args)?
+            .answer(|standing| standing.ahead as f64 + (standing.equal + 1) as f64 / 2.0)
     }
 }
 
@@ -1109,7 +1081,7 @@ impl Function for ModeSingleFn {
         let mut cur_val = nums[0];
         let mut cur_cnt = 1usize;
         for &v in &nums[1..] {
-            if (v - cur_val).abs() < 1e-12 {
+            if v == cur_val {
                 cur_cnt += 1;
             } else {
                 if cur_cnt > best_cnt {
@@ -1218,7 +1190,7 @@ impl Function for ModeMultiFn {
         let mut cur_val = nums[0];
         let mut cur_cnt = 1usize;
         for &v in &nums[1..] {
-            if (v - cur_val).abs() < 1e-12 {
+            if v == cur_val {
                 cur_cnt += 1;
             } else {
                 runs.push((cur_val, cur_cnt));
@@ -7036,7 +7008,7 @@ impl Function for PercentRankIncFn {
         } else {
             let mut rank_val = 0.0;
             for i in 0..n - 1 {
-                if (nums[i] - x).abs() < 1e-12 {
+                if nums[i] == x {
                     // Exact match at position i
                     rank_val = (i as f64) / ((n - 1) as f64);
                     break;
@@ -7045,7 +7017,7 @@ impl Function for PercentRankIncFn {
                     let frac = (x - nums[i]) / (nums[i + 1] - nums[i]);
                     rank_val = ((i as f64) + frac) / ((n - 1) as f64);
                     break;
-                } else if i == n - 2 && (nums[n - 1] - x).abs() < 1e-12 {
+                } else if i == n - 2 && nums[n - 1] == x {
                     // Exact match at last position
                     rank_val = 1.0;
                 }
@@ -7055,7 +7027,7 @@ impl Function for PercentRankIncFn {
 
         // Truncate to significance decimal places
         let multiplier = 10_f64.powi(significance as i32);
-        let truncated = (rank * multiplier).trunc() / multiplier;
+        let truncated = crate::coercion::whole_as_shown(rank * multiplier).trunc() / multiplier;
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             truncated,
@@ -7170,7 +7142,7 @@ impl Function for PercentRankExcFn {
         let rank = {
             let mut rank_val = 0.0;
             for i in 0..n {
-                if (nums[i] - x).abs() < 1e-12 {
+                if nums[i] == x {
                     // Exact match at position i (1-based: i+1)
                     rank_val = ((i + 1) as f64) / ((n + 1) as f64);
                     break;
@@ -7187,7 +7159,7 @@ impl Function for PercentRankExcFn {
 
         // Truncate to significance decimal places
         let multiplier = 10_f64.powi(significance as i32);
-        let truncated = (rank * multiplier).trunc() / multiplier;
+        let truncated = crate::coercion::whole_as_shown(rank * multiplier).trunc() / multiplier;
 
         Ok(crate::traits::CalcValue::Scalar(LiteralValue::Number(
             truncated,
