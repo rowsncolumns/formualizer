@@ -406,6 +406,14 @@ impl<'a, R: EvaluationContext> NamedRangeResolver for DynamicRefCollector<'a, R>
     ) -> Option<formualizer_parse::parser::ASTNode> {
         self.engine.named_lambda_ast(name, current_sheet)
     }
+
+    fn named_areas_ast(
+        &self,
+        name: &str,
+        current_sheet: &str,
+    ) -> Option<formualizer_parse::parser::ASTNode> {
+        self.engine.named_areas_ast(name, current_sheet)
+    }
 }
 
 impl<'a, R: EvaluationContext> TableResolver for DynamicRefCollector<'a, R> {

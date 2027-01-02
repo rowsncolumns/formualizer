@@ -717,6 +717,9 @@ impl Function for IsRefFn {
         if args.len() != 1 {
             return arity_error();
         }
+        if args[0].is_several_areas() {
+            return Ok(scalar(LiteralValue::Boolean(true)));
+        }
         let Ok(reference) = args[0].as_named_cells() else {
             return Ok(scalar(LiteralValue::Boolean(false)));
         };

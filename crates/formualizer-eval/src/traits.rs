@@ -814,7 +814,10 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     /// are recorded, a plain reference is resolved without counting as read, and the function
     /// reports what it takes with `record_read`. Anything else is read as a whole.
     pub fn range_view_unread(&self) -> Result<RangeView<'b>, ExcelError> {
-        if !self.awaits_its_reader() || self.local_binding_value().is_some() {
+        if !self.awaits_its_reader()
+            || self.local_binding_value().is_some()
+            || self.names_several_areas()
+        {
             return self.range_view();
         }
         let reference = self.reference_for_eval()?;
@@ -835,6 +838,9 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
         if let Some(binding) = self.local_binding_value()
             && !matches!(binding, crate::interpreter::LocalBinding::Reference(_))
         {
+            return self.value_as_range_view();
+        }
+        if self.names_several_areas() {
             return self.value_as_range_view();
         }
         match &self.expr {
@@ -1103,15 +1109,29 @@ impl<'a, 'b> ArgumentHandle<'a, 'b> {
     fn is_union(&self) -> bool {
         use crate::engine::arena::AstNodeData;
         match &self.expr {
-            ArgumentExpr::Ast(node) => {
-                matches!(&node.node_type, ASTNodeType::BinaryOp { op, .. } if op == ",")
-            }
+            ArgumentExpr::Ast(node) => ast_is_several_areas(node),
             ArgumentExpr::Arena { id, data_store, .. } => matches!(
                 data_store.get_node(*id),
                 Some(AstNodeData::BinaryOp { op_id, .. })
                     if data_store.resolve_ast_string(*op_id) == ","
             ),
         }
+    }
+
+    /// Whether this argument is a reference to several areas, written out or by a defined name.
+    pub(crate) fn is_several_areas(&self) -> bool {
+        self.is_union() || self.names_several_areas()
+    }
+
+    /// Whether this argument is a defined name that stands for several areas.
+    fn names_several_areas(&self) -> bool {
+        let areas = match &self.expr {
+            ArgumentExpr::Ast(node) => self.interp.areas_of_named(node),
+            ArgumentExpr::Arena { id, data_store, .. } => {
+                self.interp.areas_of_arena_named(*id, data_store)
+            }
+        };
+        areas.is_some()
     }
 
     fn ast_kind(&self) -> Result<ArgumentKind, ExcelError> {
@@ -1643,6 +1663,18 @@ pub trait NamedRangeResolver: Send + Sync {
     fn named_lambda_ast(&self, _name: &str, _current_sheet: &str) -> Option<ASTNode> {
         None
     }
+
+    /// The expression of a defined name that stands for several areas (`Both := =A1:A3,C1:C3`),
+    /// resolved from `current_sheet`; `None` for every other kind of name. An argument that is such
+    /// a name reads what `(A1:A3,C1:C3)` in its place would.
+    fn named_areas_ast(&self, _name: &str, _current_sheet: &str) -> Option<ASTNode> {
+        None
+    }
+}
+
+/// True when `ast` is several areas in one (`A1:A3,C1:C3`).
+pub(crate) fn ast_is_several_areas(ast: &ASTNode) -> bool {
+    matches!(&ast.node_type, ASTNodeType::BinaryOp { op, .. } if op == ",")
 }
 
 /// True when `ast` is a `LAMBDA(...)` call — the shape a lambda-valued defined name has
