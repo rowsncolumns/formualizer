@@ -314,17 +314,17 @@ impl<'g> BulkIngestBuilder<'g> {
                 match &formula.ast {
                     FormulaAstSource::Owned(ast) => {
                         indices.push(index);
-                        inputs.push((FormulaAstInput::Tree(ast.clone()), placement, None));
+                        inputs.push((FormulaAstInput::Tree(ast.clone()), placement));
                     }
                     FormulaAstSource::Interned(ast_id) => {
                         indices.push(index);
-                        inputs.push((FormulaAstInput::RawArena(*ast_id), placement, None));
+                        inputs.push((FormulaAstInput::RawArena(*ast_id), placement));
                     }
                     FormulaAstSource::Planned { .. } => {}
                 }
             }
             if !inputs.is_empty() {
-                let ingested = self.g.ingest_pipeline(&provider).ingest_batch(inputs)?;
+                let ingested = self.g.ingest_pipeline(&provider).plan_batch(inputs)?;
                 for (index, formula) in indices.into_iter().zip(ingested) {
                     stage.formulas[index].ast = FormulaAstSource::Planned {
                         ast_id: formula.ast_id,
@@ -444,8 +444,8 @@ impl<'g> BulkIngestBuilder<'g> {
                             let mut pipeline = self.g.ingest_pipeline(&provider);
                             let inputs = pipeline_inputs
                                 .into_iter()
-                                .map(|(_, input, placement)| (input, placement, None));
-                            pipeline.ingest_batch(inputs)?
+                                .map(|(_, input, placement)| (input, placement));
+                            pipeline.plan_batch(inputs)?
                         };
                         for (idx, ingested) in indices.into_iter().zip(ingested) {
                             prepared[idx] = Some((ingested.ast_id, ingested.dep_plan));

@@ -2216,7 +2216,7 @@ impl DependencyGraph {
         let provider = RegistryFunctionProvider;
         let ingested = {
             let mut pipeline = self.ingest_pipeline(&provider);
-            pipeline.ingest_formula(FormulaAstInput::Tree(ast), placement, None)?
+            pipeline.plan_formula(FormulaAstInput::Tree(ast), placement)?
         };
         self.set_cell_formula_with_plan(
             sheet,
@@ -3317,9 +3317,9 @@ impl DependencyGraph {
             let mut pipeline = self.ingest_pipeline(&provider);
             let inputs = collected.into_iter().map(|(row, col, ast)| {
                 let placement = CellRef::new(sheet_id, Coord::from_excel(row, col, true, true));
-                (FormulaAstInput::Tree(ast), placement, None)
+                (FormulaAstInput::Tree(ast), placement)
             });
-            pipeline.ingest_batch(inputs)?
+            pipeline.plan_batch(inputs)?
         };
         let planned = ingested
             .into_iter()

@@ -1256,11 +1256,10 @@ where
             let admitted_formula = if self.engine.graph_admission_enabled() {
                 let placement =
                     CellRef::new(addr.sheet_id, Coord::from_excel(row, col, true, true));
-                let ingested = self.engine.ingest_pipeline().ingest_formula(
-                    FormulaAstInput::Tree(ast.clone()),
-                    placement,
-                    None,
-                )?;
+                let ingested = self
+                    .engine
+                    .ingest_pipeline()
+                    .plan_formula(FormulaAstInput::Tree(ast.clone()), placement)?;
                 let admission = self.engine.graph.preview_formula_mutations(&[(
                     addr.sheet_id,
                     row,
@@ -3838,9 +3837,14 @@ where
     }
 
     pub fn add_sheet(&mut self, name: &str) -> Result<SheetId, ExcelError> {
+        let is_new = self.graph.sheet_reg().get_exact_id(name).is_none();
         let id = self.graph.add_sheet(name)?;
         self.ensure_arrow_sheet(name);
-        self.note_sheet_list_changed();
+        // A bulk load names the sheet it fills, which stands: asking every formula whether it
+        // reads the list of sheets is for a list that changed.
+        if is_new {
+            self.note_sheet_list_changed();
+        }
         // Adding a sheet does not change any existing span result or dependency.
         self.mark_topology_edited();
         Ok(id)
@@ -9479,16 +9483,12 @@ where
                         .with_message(format!("unknown ingest sheet: {}", batch.sheet_name))
                 })?;
                 let mut pipeline = self.ingest_pipeline();
-                let ingested = pipeline.ingest_batch(batch.formulas.into_iter().map(|record| {
+                let ingested = pipeline.plan_batch(batch.formulas.into_iter().map(|record| {
                     let placement = CellRef::new(
                         sheet_id,
                         Coord::from_excel(record.row, record.col, true, true),
                     );
-                    (
-                        FormulaAstInput::RawArena(record.ast_id),
-                        placement,
-                        record.formula_text,
-                    )
+                    (FormulaAstInput::RawArena(record.ast_id), placement)
                 }))?;
                 prepared_by_sheet
                     .entry(batch.sheet_name)
@@ -14412,8 +14412,7 @@ where
             for (formula_sheet_id, row, col, ast) in relocated {
                 let placement =
                     CellRef::new(formula_sheet_id, Coord::from_excel(row, col, true, true));
-                let ingested =
-                    pipeline.ingest_formula(FormulaAstInput::Tree(ast), placement, None)?;
+                let ingested = pipeline.plan_formula(FormulaAstInput::Tree(ast), placement)?;
                 planned_by_sheet.entry(formula_sheet_id).or_default().push((
                     row,
                     col,
@@ -17251,7 +17250,7 @@ where
         let placement = CellRef::new(sheet_id, Coord::from_excel(row, col, true, true));
         let ingested = {
             let mut pipeline = self.ingest_pipeline();
-            pipeline.ingest_formula(FormulaAstInput::Tree(ast), placement, None)?
+            pipeline.plan_formula(FormulaAstInput::Tree(ast), placement)?
         };
         self.graph.set_cell_formula_with_plan(
             sheet,
@@ -17301,9 +17300,9 @@ where
             let mut pipeline = self.ingest_pipeline();
             let inputs = collected.into_iter().map(|(row, col, ast)| {
                 let placement = CellRef::new(sheet_id, Coord::from_excel(row, col, true, true));
-                (FormulaAstInput::Tree(ast), placement, None)
+                (FormulaAstInput::Tree(ast), placement)
             });
-            pipeline.ingest_batch(inputs)?
+            pipeline.plan_batch(inputs)?
         };
         let planned: Vec<(u32, u32, AstNodeId, DependencyPlanRow)> = ingested
             .into_iter()
