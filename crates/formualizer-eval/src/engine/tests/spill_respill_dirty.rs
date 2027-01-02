@@ -147,3 +147,58 @@ fn respill_with_shape_change_dirties_readers_of_vacated_cells() {
         "D1 must recompute against the vacated (empty) B3"
     );
 }
+
+/// A long array of which some cells move, others do not and others go, read cell by cell, whole
+/// and through another formula: every reader follows, as in a workbook calculated afresh.
+#[test]
+fn readers_of_an_array_follow_the_cells_that_move() {
+    fn workbook(factor: i64, rows: i64) -> Engine<TestWorkbook> {
+        let mut engine = Engine::new(TestWorkbook::default(), EvalConfig::default());
+        for (row, value) in [(1, factor), (2, rows)] {
+            let value = LiteralValue::Int(value);
+            engine.set_cell_value("Sheet1", row, 1, value).unwrap();
+        }
+        let mut enter = |row, col, formula: String| {
+            let ast = parse(&formula).unwrap();
+            engine.set_cell_formula("Sheet1", row, col, ast).unwrap();
+        };
+        enter(1, 2, "=IF(MOD(SEQUENCE(A2),3)=0,SEQUENCE(A2)*A1,7)".into());
+        for row in 1..=300 {
+            enter(row, 4, format!("=B{row}+1"));
+            enter(row, 5, format!("=SUM(B$1:B{row})"));
+        }
+        enter(1, 6, "=SUM(D1:D300)+COUNT(B1:B300)".into());
+        engine
+    }
+    fn shown(engine: &Engine<TestWorkbook>) -> Vec<Option<LiteralValue>> {
+        let blank = |value| {
+            (value != Some(LiteralValue::Empty))
+                .then_some(value)
+                .flatten()
+        };
+        (1..=300)
+            .flat_map(|row| (2..=6).map(move |col| (row, col)))
+            .map(|(row, col)| blank(get(engine, row, col)))
+            .collect()
+    }
+    let mut engine = workbook(1, 300);
+    engine.evaluate_all().unwrap();
+    for (factor, rows) in [
+        (2, 300),
+        (2, 300),
+        (2, 120),
+        (5, 121),
+        (5, 290),
+        (0, 290),
+        (1, 3),
+    ] {
+        for (row, value) in [(1, factor), (2, rows)] {
+            let value = LiteralValue::Int(value);
+            engine.set_cell_value("Sheet1", row, 1, value).unwrap();
+        }
+        engine.evaluate_all().unwrap();
+        let mut afresh = workbook(factor, rows);
+        afresh.evaluate_all().unwrap();
+        assert_eq!(shown(&engine), shown(&afresh), "{rows} rows times {factor}");
+    }
+}
