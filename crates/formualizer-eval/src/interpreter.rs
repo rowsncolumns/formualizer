@@ -307,7 +307,16 @@ impl<'a> Interpreter<'a> {
 
     fn resolve_named_callable(&self, name: &str) -> Option<Arc<dyn crate::traits::CustomCallable>> {
         let ast = self.context.named_lambda_ast(name, self.current_sheet)?;
-        let clean = Interpreter {
+        match self.for_a_name().evaluate_ast(&ast) {
+            Ok(crate::traits::CalcValue::Callable(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The interpreter of what a defined name stands for: none of the scope or the offset of the
+    /// formula that reads the name.
+    fn for_a_name(&self) -> Interpreter<'a> {
+        Interpreter {
             context: self.context,
             current_sheet: self.current_sheet,
             current_cell: self.current_cell,
@@ -317,11 +326,85 @@ impl<'a> Interpreter<'a> {
             disable_ast_planner: self.disable_ast_planner,
             parameter_bindings: None,
             one_end: false,
-        };
-        match clean.evaluate_ast(&ast) {
-            Ok(crate::traits::CalcValue::Callable(c)) => Some(c),
+        }
+    }
+
+    /// The areas the defined name `name` stands for, where they are several, those of the names
+    /// among them in their place. `None` too where the names go on through one another for longer
+    /// than any workbook's would.
+    fn areas_of_name(&self, name: &str) -> Option<Vec<ASTNode>> {
+        const MOST_STEPS: usize = 1024;
+        if self.local_env.lookup(name).is_some() {
+            return None;
+        }
+        let of_name = |name: &str| self.context.named_areas_ast(name, self.current_sheet);
+        let mut ahead = vec![of_name(name)?];
+        let mut areas = Vec::new();
+        for _ in 0..MOST_STEPS {
+            let Some(node) = ahead.pop() else {
+                return Some(areas);
+            };
+            match &node.node_type {
+                ASTNodeType::BinaryOp { op, left, right } if op == "," => {
+                    ahead.extend([right, left].map(|area| area.as_ref().clone()));
+                }
+                ASTNodeType::Reference {
+                    reference: ReferenceType::NamedRange(inner),
+                    ..
+                } => match of_name(inner) {
+                    Some(several) => ahead.push(several),
+                    None => areas.push(node),
+                },
+                _ => areas.push(node),
+            }
+        }
+        None
+    }
+
+    /// [`Self::areas_of_name`] of a node that is a defined name.
+    pub(crate) fn areas_of_named(&self, node: &ASTNode) -> Option<Vec<ASTNode>> {
+        match &node.node_type {
+            ASTNodeType::Reference {
+                reference: ReferenceType::NamedRange(name),
+                ..
+            } => self.areas_of_name(name),
             _ => None,
         }
+    }
+
+    /// Arena twin of [`Self::areas_of_named`].
+    pub(crate) fn areas_of_arena_named(
+        &self,
+        node_id: AstNodeId,
+        data_store: &DataStore,
+    ) -> Option<Vec<ASTNode>> {
+        match data_store.get_node(node_id)? {
+            AstNodeData::Reference {
+                ref_type: CompactRefType::NamedRange(name),
+                ..
+            } => self.areas_of_name(data_store.resolve_ast_string(*name)),
+            _ => None,
+        }
+    }
+
+    fn references_of_areas(&self, areas: &[ASTNode]) -> Result<Vec<ReferenceType>, ExcelError> {
+        let of_name = self.for_a_name();
+        let reference = |area| of_name.evaluate_ast_as_reference(area);
+        areas.iter().map(reference).collect()
+    }
+
+    /// The areas of a name as the argument of a function, see [`Self::evaluate_union_argument`].
+    fn evaluate_areas_of_name(
+        &self,
+        areas: &[ASTNode],
+    ) -> Result<crate::traits::CalcValue<'a>, ExcelError> {
+        let of_name = self.for_a_name();
+        let mut all = crate::traits::CalcValue::Scalar(LiteralValue::Array(Vec::new()));
+        for area in areas {
+            let area = of_name.evaluate_ast(area)?;
+            all = crate::traits::CalcValue::Scalar(self.union_calc_values(all, area)?);
+        }
+        Ok(all)
     }
 
     /// Lower a structured table reference that needs row context or
@@ -388,7 +471,10 @@ impl<'a> Interpreter<'a> {
                 areas.extend(self.evaluate_ast_as_reference_areas(right)?);
                 Ok(areas)
             }
-            _ => Ok(vec![self.evaluate_ast_as_reference(node)?]),
+            _ => match self.areas_of_named(node) {
+                Some(areas) => self.references_of_areas(&areas),
+                None => Ok(vec![self.evaluate_ast_as_reference(node)?]),
+            },
         }
     }
 
@@ -414,6 +500,9 @@ impl<'a> Interpreter<'a> {
                 sheet_registry,
             )?);
             return Ok(areas);
+        }
+        if let Some(areas) = self.areas_of_arena_named(node_id, data_store) {
+            return self.references_of_areas(&areas);
         }
         Ok(vec![self.evaluate_arena_ast_as_reference(
             node_id,
@@ -852,7 +941,10 @@ impl<'a> Interpreter<'a> {
                 self.union_calc_values(left, right)
                     .map(crate::traits::CalcValue::Scalar)
             }
-            _ => self.evaluate_ast(node),
+            _ => match self.areas_of_named(node) {
+                Some(areas) => self.evaluate_areas_of_name(&areas),
+                None => self.evaluate_ast(node),
+            },
         }
     }
 
@@ -876,6 +968,9 @@ impl<'a> Interpreter<'a> {
             return self
                 .union_calc_values(left, right)
                 .map(crate::traits::CalcValue::Scalar);
+        }
+        if let Some(areas) = self.areas_of_arena_named(node_id, data_store) {
+            return self.evaluate_areas_of_name(&areas);
         }
         self.evaluate_arena_ast(node_id, data_store, sheet_registry)
     }

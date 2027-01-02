@@ -23569,6 +23569,24 @@ where
             _ => None,
         }
     }
+
+    fn named_areas_ast(
+        &self,
+        name: &str,
+        current_sheet: &str,
+    ) -> Option<formualizer_parse::parser::ASTNode> {
+        use crate::engine::named_range::NamedDefinition;
+        let sheet_id = self
+            .graph
+            .sheet_id(current_sheet)
+            .unwrap_or_else(|| self.graph.default_sheet_id());
+        match &self.graph.resolve_name_entry(name, sheet_id)?.definition {
+            NamedDefinition::Formula { ast, .. } if crate::traits::ast_is_several_areas(ast) => {
+                Some(ast.clone())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl<R> crate::traits::TableResolver for Engine<R>

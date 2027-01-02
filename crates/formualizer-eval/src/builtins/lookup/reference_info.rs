@@ -18,6 +18,12 @@ use formualizer_common::{ArgKind, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_macros::func_caps;
 use formualizer_parse::parser::ReferenceType;
 
+/// What is asked of a reference to several areas (`(A1:A2,C1:C2)`), which has no one row or column.
+fn several_areas<'b>() -> Result<crate::traits::CalcValue<'b>, ExcelError> {
+    let error = ExcelError::new(ExcelErrorKind::Ref);
+    Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(error)))
+}
+
 #[derive(Debug)]
 pub struct RowFn;
 
@@ -121,6 +127,10 @@ impl Function for RowFn {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
             )));
+        }
+
+        if args[0].is_several_areas() {
+            return several_areas();
         }
 
         // Get reference
@@ -266,6 +276,10 @@ impl Function for RowsFn {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
             )));
+        }
+
+        if args[0].is_several_areas() {
+            return several_areas();
         }
 
         // Try to get reference first, fall back to array literal
@@ -431,6 +445,10 @@ impl Function for ColumnFn {
             )));
         }
 
+        if args[0].is_several_areas() {
+            return several_areas();
+        }
+
         // Get reference
         let reference = match args[0].as_named_cells() {
             Ok(r) => r,
@@ -576,6 +594,10 @@ impl Function for ColumnsFn {
             return Ok(crate::traits::CalcValue::Scalar(LiteralValue::Error(
                 ExcelError::new(ExcelErrorKind::Value),
             )));
+        }
+
+        if args[0].is_several_areas() {
+            return several_areas();
         }
 
         // Try to get reference first, fall back to array literal
