@@ -1955,8 +1955,23 @@ impl DependencyGraph {
         col: u32,
         value: LiteralValue,
     ) -> Result<OperationSummary, ExcelError> {
-        let value = normalize_stored_literal(value);
         let sheet_id = self.sheet_id_mut(sheet);
+        let (vertex_id, created_placeholders) = self.put_cell_value(sheet_id, (row, col), value)?;
+        Ok(OperationSummary {
+            affected_vertices: self.mark_dirty(vertex_id),
+            created_placeholders,
+        })
+    }
+
+    /// [`Self::set_cell_value`] without its second half: what reads the cell is not marked. The
+    /// caller marks it ([`Self::mark_dirty_many`]), once for all the cells it puts.
+    fn put_cell_value(
+        &mut self,
+        sheet_id: SheetId,
+        (row, col): (u32, u32),
+        value: LiteralValue,
+    ) -> Result<(VertexId, Vec<CellRef>), ExcelError> {
+        let value = normalize_stored_literal(value);
         let budgets = self.self_admission_budgets();
         if crate::engine::resource_ledger::graph_admission_enabled(&budgets) {
             let usage = self.preview_value_mutation(sheet_id, row, col)?;
@@ -2017,10 +2032,7 @@ impl DependencyGraph {
         // Cell edits clear any structural #REF! marking for this vertex.
         self.ref_error_vertices.remove(&vertex_id);
 
-        Ok(OperationSummary {
-            affected_vertices: self.mark_dirty(vertex_id),
-            created_placeholders,
-        })
+        Ok((vertex_id, created_placeholders))
     }
 
     /// Reserve capacity hints for upcoming bulk cell inserts (values only for now).
@@ -2216,7 +2228,7 @@ impl DependencyGraph {
         let provider = RegistryFunctionProvider;
         let ingested = {
             let mut pipeline = self.ingest_pipeline(&provider);
-            pipeline.ingest_formula(FormulaAstInput::Tree(ast), placement, None)?
+            pipeline.plan_formula(FormulaAstInput::Tree(ast), placement)?
         };
         self.set_cell_formula_with_plan(
             sheet,
@@ -3317,9 +3329,9 @@ impl DependencyGraph {
             let mut pipeline = self.ingest_pipeline(&provider);
             let inputs = collected.into_iter().map(|(row, col, ast)| {
                 let placement = CellRef::new(sheet_id, Coord::from_excel(row, col, true, true));
-                (FormulaAstInput::Tree(ast), placement, None)
+                (FormulaAstInput::Tree(ast), placement)
             });
-            pipeline.ingest_batch(inputs)?
+            pipeline.plan_batch(inputs)?
         };
         let planned = ingested
             .into_iter()
@@ -3881,6 +3893,11 @@ impl DependencyGraph {
             ));
         }
 
+        // The cells put, those whose value moved and the others. What reads them is marked for all
+        // at once below: the formulas over a whole array were looked for again for each of its
+        // cells, which took most of the time of a first calculation where the arrays are long.
+        let (mut moved, mut unmoved) = (Vec::new(), Vec::new());
+
         // Apply with optional injected fault
         for (applied, op) in ops.iter().enumerate() {
             if let Some(n) = fault_after_ops
@@ -3900,21 +3917,29 @@ impl DependencyGraph {
             if op.sheet == anchor_sheet_name && op.row == anchor_row && op.col == anchor_col {
                 self.update_vertex_value(anchor, op.new_value.clone());
             } else {
-                let summary =
-                    self.set_cell_value(&op.sheet, op.row + 1, op.col + 1, op.new_value.clone());
-                // Readers of spilled cells reach the spill only through the
-                // child cell's vertex (no graph edge ties them to the anchor),
-                // so the dirty marks from this write are the ONLY thing that
-                // re-schedules them. Capture the affected formulas for the
-                // evaluation loop, which clears in-pass dirty flags wholesale.
-                if self.respill_capture_active
-                    && old_values[applied].1.value != op.new_value
-                    && let Ok(summary) = summary
-                {
-                    self.capture_respill_redirtied(&summary.affected_vertices);
+                let sheet_id = self.sheet_id_mut(&op.sheet);
+                let at = (op.row + 1, op.col + 1);
+                if let Ok((vertex, _)) = self.put_cell_value(sheet_id, at, op.new_value.clone()) {
+                    if old_values[applied].1.value != op.new_value {
+                        moved.push(vertex);
+                    } else {
+                        unmoved.push(vertex);
+                    }
                 }
             }
         }
+        if self.respill_capture_active && !moved.is_empty() {
+            // Readers of spilled cells reach the spill only through the
+            // child cell's vertex (no graph edge ties them to the anchor),
+            // so the dirty marks from this write are the ONLY thing that
+            // re-schedules them. Capture the affected formulas for the
+            // evaluation loop, which clears in-pass dirty flags wholesale.
+            let affected = self.mark_dirty_many(&moved);
+            self.capture_respill_redirtied(&affected);
+        } else {
+            unmoved.append(&mut moved);
+        }
+        self.mark_dirty_many(&unmoved);
 
         // Update spill ownership maps only on success
         // Clear previous ownership not reused

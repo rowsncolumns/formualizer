@@ -190,13 +190,14 @@ impl<'a> IngestPipeline<'a> {
         self
     }
 
-    pub(crate) fn ingest_formula(
+    /// Keeps `ast` in the data store, its structured references written as the ranges they stand for
+    /// at `placement`, and returns it as it was kept.
+    fn store_formula(
         &mut self,
         ast: FormulaAstInput<'_>,
         placement: CellRef,
-        formula_text: Option<Arc<str>>,
-    ) -> Result<IngestedFormula, ExcelError> {
-        let (ast_id, ast_for_oracles) = match ast {
+    ) -> Result<(AstNodeId, ASTNode), ExcelError> {
+        Ok(match ast {
             FormulaAstInput::Tree(mut tree) => {
                 self.rewrite_structured_references_for_cell(&mut tree, placement)?;
                 let ast_id = self.data_store.store_ast(&tree, self.sheet_registry);
@@ -221,7 +222,77 @@ impl<'a> IngestPipeline<'a> {
                 }
             }
             FormulaAstInput::_Lifetime(_) => unreachable!("marker variant is not constructible"),
-        };
+        })
+    }
+
+    /// What the formula reads, and whether that or its value can change by itself.
+    fn plan_dependencies(
+        &mut self,
+        ast: &ASTNode,
+        placement: CellRef,
+        dynamic: bool,
+    ) -> Result<DependencyPlanRow, ExcelError> {
+        let mut dep_plan = DependencyPlanRow::default();
+        let mut local_scopes = Vec::new();
+        self.collect_dependencies_tree(ast, placement.sheet_id, &mut dep_plan, &mut local_scopes)?;
+        dep_plan.volatile = self.ast_is_volatile(ast);
+        dep_plan.dynamic = dynamic;
+        dep_plan.dedup_and_sort();
+        Ok(dep_plan)
+    }
+
+    /// The part of [`Self::ingest_formula`] the dependency graph needs: the formula kept and its
+    /// dependencies. What the formula plane alone asks of a formula (its canonical template, its
+    /// read projections) costs several times as much, and a formula that goes straight to the
+    /// graph has no use for it.
+    pub(crate) fn plan_formula(
+        &mut self,
+        ast: FormulaAstInput<'_>,
+        placement: CellRef,
+    ) -> Result<PlannedFormula, ExcelError> {
+        let (ast_id, tree) = self.store_formula(ast, placement)?;
+        let dynamic = self.function_semantics_enabled && self.ast_is_dynamic(&tree);
+        let dep_plan = self.plan_dependencies(&tree, placement, dynamic)?;
+        Ok(PlannedFormula {
+            ast_id,
+            placement,
+            dep_plan,
+        })
+    }
+
+    /// Whether a function of the formula reads cells its text does not name, as
+    /// [`CanonicalLabels::FLAG_DYNAMIC`] says it.
+    fn ast_is_dynamic(&self, ast: &ASTNode) -> bool {
+        use crate::function_contract::FunctionDependencySemantics;
+        match &ast.node_type {
+            ASTNodeType::Function { name, args } => {
+                self.function_provider
+                    .function_semantic_identity("", name, args.len())
+                    .is_some_and(|identity| {
+                        identity.caps.contains(FnCaps::DYNAMIC_DEPENDENCY)
+                            || identity.contract.dependency == FunctionDependencySemantics::Dynamic
+                    })
+                    || args.iter().any(|arg| self.ast_is_dynamic(arg))
+            }
+            ASTNodeType::BinaryOp { .. } => {
+                ast.any_chain_operand(|operand| self.ast_is_dynamic(operand))
+            }
+            ASTNodeType::UnaryOp { expr, .. } => self.ast_is_dynamic(expr),
+            ASTNodeType::Array(rows) => rows.iter().flatten().any(|cell| self.ast_is_dynamic(cell)),
+            ASTNodeType::Call { callee, args } => {
+                self.ast_is_dynamic(callee) || args.iter().any(|arg| self.ast_is_dynamic(arg))
+            }
+            ASTNodeType::Literal(_) | ASTNodeType::Reference { .. } => false,
+        }
+    }
+
+    pub(crate) fn ingest_formula(
+        &mut self,
+        ast: FormulaAstInput<'_>,
+        placement: CellRef,
+        formula_text: Option<Arc<str>>,
+    ) -> Result<IngestedFormula, ExcelError> {
+        let (ast_id, ast_for_oracles) = self.store_formula(ast, placement)?;
 
         let metadata = compute_tree_metadata(
             &ast_for_oracles,
@@ -240,17 +311,11 @@ impl<'a> IngestPipeline<'a> {
                 self.function_semantics_enabled
                     .then_some(self.function_provider),
             );
-        let mut dep_plan = DependencyPlanRow::default();
-        let mut local_scopes = Vec::new();
-        self.collect_dependencies_tree(
+        let dep_plan = self.plan_dependencies(
             &ast_for_oracles,
-            placement.sheet_id,
-            &mut dep_plan,
-            &mut local_scopes,
+            placement,
+            metadata.labels.has_flag(CanonicalLabels::FLAG_DYNAMIC),
         )?;
-        dep_plan.volatile = self.ast_is_volatile(&ast_for_oracles);
-        dep_plan.dynamic = metadata.labels.has_flag(CanonicalLabels::FLAG_DYNAMIC);
-        dep_plan.dedup_and_sort();
 
         let (read_projections, read_projection_fallback) = match compute_read_projections(
             &ast_for_oracles,
@@ -296,20 +361,18 @@ impl<'a> IngestPipeline<'a> {
         })
     }
 
-    pub(crate) fn ingest_batch<'b, I>(
+    /// [`Self::plan_formula`] for each of `formulas`, in order.
+    pub(crate) fn plan_batch<'b, I>(
         &mut self,
         formulas: I,
-    ) -> Result<Vec<IngestedFormula>, ExcelError>
+    ) -> Result<Vec<PlannedFormula>, ExcelError>
     where
-        I: IntoIterator<Item = (FormulaAstInput<'b>, CellRef, Option<Arc<str>>)>,
+        I: IntoIterator<Item = (FormulaAstInput<'b>, CellRef)>,
     {
-        let iter = formulas.into_iter();
-        let (lower, _) = iter.size_hint();
-        let mut out = Vec::with_capacity(lower);
-        for (ast, placement, formula_text) in iter {
-            out.push(self.ingest_formula(ast, placement, formula_text)?);
-        }
-        Ok(out)
+        formulas
+            .into_iter()
+            .map(|(ast, placement)| self.plan_formula(ast, placement))
+            .collect()
     }
 
     fn ast_is_volatile(&self, ast: &ASTNode) -> bool {
@@ -908,6 +971,13 @@ pub(crate) enum FormulaAstInput<'a> {
     RawArena(AstNodeId),
     #[doc(hidden)]
     _Lifetime(PhantomData<&'a ()>),
+}
+
+/// A formula as the dependency graph takes it ([`IngestPipeline::plan_formula`]).
+pub(crate) struct PlannedFormula {
+    pub(crate) ast_id: AstNodeId,
+    pub(crate) placement: CellRef,
+    pub(crate) dep_plan: DependencyPlanRow,
 }
 
 pub(crate) struct IngestedFormula {
@@ -2082,6 +2152,50 @@ mod tests {
                 col_end: AxisProjection::Absolute { index: 0 },
             }
         );
+    }
+
+    /// The graph's own path leaves out what the formula plane asks, and nothing of the plan.
+    #[test]
+    fn a_planned_formula_depends_on_what_an_ingested_one_does() {
+        crate::builtins::load_builtins();
+        for formula in [
+            "=A1+1",
+            "=SUM(A1:B9,Sheet2!C:C)-$D$4*Sheet2!E5",
+            "=IF(A1>0,VLOOKUP(A1,Sheet2!$A$1:$D$99,2,FALSE),\"\")",
+            "=INDIRECT(\"A\"&B1)+A2",
+            "=SUM(OFFSET(A1,1,1,B2,1))",
+            "=SUM(A1:INDEX(B1:B30,C1))",
+            "=1+INDEX(A1:C9,B2,2)",
+            "=NOW()-A1",
+            "=RAND()+RANDBETWEEN(1,A3)",
+            "=LET(x,A1:A3,y,NOW(),SUM(x)+y)",
+            "=MAP(A1:A3,LAMBDA(v,INDIRECT(v)))",
+            "=LAMBDA(a,b,a+b)(A1,B2)",
+            "=SUM({1,2;3,4}*A1:B2)",
+            "=-A1%",
+            "=NoSuchFunction(A1,B1:B3)+Missing",
+            "=sumif(A1:A5,\"x\",B1)",
+            "=1+2",
+        ] {
+            let plan_of = |whole: bool| {
+                let mut engine = Engine::new(TestWorkbook::new(), EvalConfig::default());
+                let sheet = engine.graph.sheet_id_mut("Sheet1");
+                engine.graph.sheet_id_mut("Sheet2");
+                let placement = CellRef::new(sheet, Coord::from_excel(20, 8, true, true));
+                let input = FormulaAstInput::Tree(parse(formula).unwrap());
+                let mut pipeline = engine.ingest_pipeline();
+                let (at, id, plan) = if whole {
+                    let it = pipeline.ingest_formula(input, placement, None).unwrap();
+                    (it.placement, it.ast_id, it.dep_plan)
+                } else {
+                    let it = pipeline.plan_formula(input, placement).unwrap();
+                    (it.placement, it.ast_id, it.dep_plan)
+                };
+                assert_eq!(at, placement);
+                format!("{id:?} {plan:?}")
+            };
+            assert_eq!(plan_of(false), plan_of(true), "{formula}");
+        }
     }
 
     #[test]
